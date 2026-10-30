@@ -243,4 +243,4 @@ Tycho тянет target platform из локально установленно�
 
 ## Лицензия
 
-Apache License 2.0.
+Apache License 2.0 — полный текст в [`LICENSE`](LICENSE).
