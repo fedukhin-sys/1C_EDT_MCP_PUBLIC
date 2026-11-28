@@ -10,7 +10,10 @@ import org.eclipse.core.runtime.ILog;
 import org.eclipse.core.runtime.Platform;
 import org.eclipse.core.runtime.Status;
 import ru.fedukhin.edt.mcp.core.api.IMcpTool;
+import ru.fedukhin.edt.mcp.core.api.EdtErrorChain;
+import ru.fedukhin.edt.mcp.core.api.InfobaseTextToolException;
 import ru.fedukhin.edt.mcp.core.api.ToolException;
+import ru.fedukhin.edt.mcp.core.api.ToolWarnings;
 import ru.fedukhin.edt.mcp.core.privacy.ContentPatterns;
 import ru.fedukhin.edt.mcp.core.privacy.IPrivacyFilter;
 
@@ -28,9 +31,15 @@ public class ToolSpecAdapter {
     /** Прогоняет результат через слой обезличивания, если инструмент возвращает данные ИБ. */
     public Object applyPrivacy(IMcpTool tool, Map<String, Object> args, Object result) {
         if (tool.returnsInfobaseData() && privacyFilter != null) {
-            return privacyFilter.redact(tool.name(), tool.privacyInfobaseKey(args), result);
+            return privacyFilter.redact(tool.name(), tool.privacyInfobaseKey(args), result, args);
         }
         return result;
+    }
+
+    /** Fail-closed: инструмент с данными базы не запускается, если обезличить ответ нечем. */
+    private String privacyRefusal(IMcpTool tool, Map<String, Object> args) {
+        if (!tool.returnsInfobaseData() || privacyFilter == null) return null;
+        return privacyFilter.unavailableReason(tool.privacyInfobaseKey(args));
     }
 
     /**
@@ -43,48 +52,116 @@ public class ToolSpecAdapter {
         return ContentPatterns.maskInline(message);
     }
 
+    /**
+     * Текст отказа клиенту. Известный текст базы ({@link InfobaseTextToolException}) проходит
+     * через фильтр и попадает в журнал обезличивания, остальное — через {@link #maskError}.
+     */
+    private String describeForClient(IMcpTool tool, Map<String, Object> args, ToolException te) {
+        if (!(te instanceof InfobaseTextToolException ite)) {
+            return maskError(tool, describe(te));
+        }
+        return maskError(tool, EdtErrorChain.maskSecrets(ite.render(text -> {
+            if (!tool.returnsInfobaseData()) return text;
+            return privacyFilter == null ? "[текст базы скрыт]"
+                : privacyFilter.redactFreeText(tool.name(), tool.privacyInfobaseKey(args), text);
+        })));
+    }
+
+    private static McpSchema.CallToolResult errorResult(String toolName, String message) {
+        String refusal = OutputGuard.refusal(toolName, message);
+        return McpSchema.CallToolResult.builder()
+            .content(List.of(new McpSchema.TextContent(refusal == null ? message : refusal))).isError(true).build();
+    }
+
     public SyncToolSpecification adapt(IMcpTool tool) {
         McpSchema.Tool toolMeta = McpSchema.Tool.builder()
             .name(tool.name())
             .description(tool.description())
+            .annotations(new McpSchema.ToolAnnotations(null, tool.readOnly(), tool.destructive(), null, null, null))
             .inputSchema(toJsonSchema(tool.inputSchema()))
             .build();
 
         return SyncToolSpecification.builder()
             .tool(toolMeta)
-            .callHandler((McpSyncServerExchange exch, McpSchema.CallToolRequest req) -> {
-                // Клиент вправе не прислать arguments вовсе; инструменты без обязательных
-                // аргументов на null падали NPE вместо честной работы.
-                Map<String, Object> args = req.arguments() != null ? req.arguments() : Map.of();
-                try {
-                    Object result = applyPrivacy(tool, args, tool.call(args));
-                    String json = MAPPER.writeValueAsString(result);
-                    return McpSchema.CallToolResult.builder()
-                        .content(List.of(new McpSchema.TextContent(json)))
-                        .isError(false)
-                        .build();
-                } catch (ToolException te) {
-                    return McpSchema.CallToolResult.builder()
-                        .content(List.of(new McpSchema.TextContent(maskError(tool, describe(te)))))
-                        .isError(true)
-                        .build();
-                } catch (Throwable t) {
-                    // Ловим Throwable, а не RuntimeException: дрейф API EDT между версиями даёт
-                    // NoSuchMethodError/NoClassDefFoundError — это Error, и он рвал бы SSE-сессию
-                    // целиком вместо ошибки одного вызова.
-                    // Прерывание проглатывать нельзя — восстанавливаем флаг для вызывающего.
-                    if (t instanceof InterruptedException) {
-                        Thread.currentThread().interrupt();
-                    }
-                    LOG.log(Status.error("MCP tool '" + tool.name() + "' threw", t));
-                    return McpSchema.CallToolResult.builder()
-                        .content(List.of(new McpSchema.TextContent(
-                            "internal error: " + maskError(tool, describe(t)))))
-                        .isError(true)
-                        .build();
-                }
-            })
+            .callHandler((McpSyncServerExchange exch, McpSchema.CallToolRequest req) ->
+                invoke(tool, req.arguments()))
             .build();
+    }
+
+    /** Выполняет вызов инструмента и собирает ответ MCP; сбой инструмента уходит ответом с isError. */
+    public McpSchema.CallToolResult invoke(IMcpTool tool, Map<String, Object> rawArgs) {
+        // Клиент вправе не прислать arguments вовсе; инструменты без обязательных
+        // аргументов на null падали NPE вместо честной работы.
+        Map<String, Object> rawOrEmpty = rawArgs != null ? rawArgs : Map.of();
+        Map<String, Object> checkedArgs = rawOrEmpty;
+        try {
+            // Схема инструмента — источник истины: неизвестное имя отклоняется, а не теряется молча,
+            // типы приводятся в копии, поэтому инструмент и privacyInfobaseKey видят уже верный тип.
+            checkedArgs = ArgumentGuard.prepare(tool.inputSchema(), rawOrEmpty, tool::unknownArgumentHint);
+            String refusal = privacyRefusal(tool, checkedArgs);
+            if (refusal != null) return errorResult(tool.name(), refusal);
+            Object result = applyPrivacy(tool, checkedArgs, callCollectingWarnings(tool, checkedArgs));
+            String json = MAPPER.writeValueAsString(result);
+            String sizeRefusal = OutputGuard.refusal(tool.name(), json);
+            if (sizeRefusal != null) return errorResult(tool.name(), sizeRefusal);
+            return McpSchema.CallToolResult.builder()
+                .content(List.of(new McpSchema.TextContent(json)))
+                .isError(false)
+                .build();
+        } catch (ToolException te) {
+            String message = describeForClient(tool, checkedArgs, te);
+            String sizeRefusal = OutputGuard.refusal(tool.name(), message);
+            if (sizeRefusal != null) return errorResult(tool.name(), sizeRefusal);
+            var result = McpSchema.CallToolResult.builder();
+            if (te instanceof InfobaseTextToolException diagnosed && diagnosed.diagnosis() != null) {
+                result.structuredContent(Map.of("diagnosis", diagnosed.diagnosis(), "message", message));
+                message = "diagnosis=" + diagnosed.diagnosis() + ". " + message;
+            }
+            return result.content(List.of(new McpSchema.TextContent(message))).isError(true).build();
+        } catch (Throwable t) {
+            // Ловим Throwable, а не RuntimeException: дрейф API EDT между версиями даёт
+            // NoSuchMethodError/NoClassDefFoundError — это Error, и он рвал бы SSE-сессию
+            // целиком вместо ошибки одного вызова.
+            // Прерывание проглатывать нельзя — восстанавливаем флаг для вызывающего.
+            if (t instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
+            LOG.log(Status.error("MCP tool '" + tool.name() + "' threw", t));
+            return errorResult(tool.name(), "internal error: " + maskError(tool, describe(t)));
+        }
+    }
+
+    /**
+     * Вызов инструмента со сбором {@link ToolWarnings}: глубокий код (гейт редактируемости под
+     * редактором метаданных) не видит собираемого ответа. Предупреждение дописывается к полю
+     * {@code warning}, как делают сами инструменты. Ответ не {@code Map} оборачивается в
+     * {@code {result, warning}}, чтобы предупреждение не пропало: форма меняется только при его
+     * наличии. Отказ ({@code ToolException}) полем не располагает, собранное при нём отбрасывается:
+     * записи не было. Сбор привязан к потоку вызова, см. {@link ToolWarnings}.
+     */
+    private static Object callCollectingWarnings(IMcpTool tool, Map<String, Object> args) throws ToolException {
+        ToolWarnings.begin();
+        Object result;
+        try {
+            result = tool.call(args);
+        } catch (ToolException | RuntimeException | Error e) {
+            ToolWarnings.end();
+            throw e;
+        }
+        List<String> warnings = ToolWarnings.end();
+        if (warnings.isEmpty()) {
+            return result;
+        }
+        Map<Object, Object> out = new java.util.LinkedHashMap<>();
+        if (result instanceof Map<?, ?> map) {
+            out.putAll(map);
+        } else {
+            out.put("result", result);
+        }
+        for (String warning : warnings) {
+            out.merge("warning", warning, (a, b) -> a + " | " + b);
+        }
+        return out;
     }
 
     /**
@@ -94,13 +171,18 @@ public class ToolSpecAdapter {
      * sees a bare {@code "null"}.
      */
     static String describe(Throwable t) {
+        String text = null;
         for (Throwable cur = t; cur != null; cur = cur.getCause()) {
             String msg = cur.getMessage();
             if (msg != null && !msg.isBlank()) {
-                return (cur == t) ? msg : cur.getClass().getSimpleName() + ": " + msg;
+                text = (cur == t) ? msg : cur.getClass().getSimpleName() + ": " + msg;
+                break;
             }
         }
-        return t.getClass().getName();
+        if (text == null) {
+            text = t.getClass().getName();
+        }
+        return EdtErrorChain.maskSecrets(EdtErrorChain.withRootCause(text, t));
     }
 
     /**

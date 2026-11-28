@@ -20,6 +20,7 @@ import com._1c.g5.v8.dt.core.platform.IConfigurationProject;
 import com._1c.g5.v8.dt.core.platform.IExtensionProject;
 import com._1c.g5.v8.dt.metadata.mdclass.Configuration;
 import com._1c.g5.v8.dt.platform.services.model.InfobaseReference;
+import com._1c.g5.v8.dt.platform.services.model.ServerConnectionString;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Duration;
@@ -27,6 +28,7 @@ import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
 import org.eclipse.core.resources.IProject;
@@ -44,6 +46,7 @@ import ru.fedukhin.edt.mcp.core.jobs.McpJobs;
 import ru.fedukhin.edt.mcp.core.jobs.StepStatus;
 import ru.fedukhin.edt.mcp.core.privacy.PrivacyState;
 import ru.fedukhin.edt.mcp.tools.infobase.RestoreInfobaseFromDtTool;
+import ru.fedukhin.edt.mcp.tools.infobase.internal.ClusterFlags;
 import ru.fedukhin.edt.mcp.tools.infobase.internal.InfobaseJobs;
 import ru.fedukhin.edt.mcp.tools.infobase.internal.InfobaseTargets;
 import ru.fedukhin.edt.mcp.tools.infobase.internal.ProjectFromInfobaseUpdater;
@@ -59,6 +62,7 @@ public class RestoreInfobaseFromDtToolTest {
     private final SyncV2 syncV2 = mock(SyncV2.class);
     private final ProjectFromInfobaseUpdater updater = mock(ProjectFromInfobaseUpdater.class);
     private final ThickClientOps ops = mock(ThickClientOps.class);
+    private final ClusterFlags clusterFlags = mock(ClusterFlags.class);
     private final McpJobs jobs = new McpJobs(JobLauncher.synchronous(), Clock.systemUTC());
     private final IProject project = project("Demo");
     private final InfobaseReference ib = mock(InfobaseReference.class);
@@ -83,7 +87,7 @@ public class RestoreInfobaseFromDtToolTest {
     }
 
     private RestoreInfobaseFromDtTool tool() throws Exception {
-        dt = tmp.newFile("base.dt").toPath();
+        dt = DtFixtures.validDt(tmp.newFile("base.dt").toPath());
         when(ib.getName()).thenReturn(ibName);
         when(ib.getUuid()).thenReturn(UUID.randomUUID());
         when(targets.openProject("Demo")).thenReturn(project);
@@ -94,7 +98,19 @@ public class RestoreInfobaseFromDtToolTest {
         when(updater.update(any(), any(), anyBoolean(), any())).thenReturn(new ProjectFromInfobaseUpdater.Outcome("CHANGES_RESOLVED", 1L));
         when(ops.listExtensions(any(), any(), any())).thenReturn(List.of());
         return new RestoreInfobaseFromDtTool(targets, syncV2, updater, ops,
-            new InfobaseJobs(() -> jobs, Duration.ofMillis(300)));
+            new InfobaseJobs(() -> jobs, Duration.ofMillis(300)), clusterFlags);
+    }
+
+    /** Серверная база в кластере: у неё есть флаги, которые restore обязан блокировать (T14). */
+    private void serverInfobase() {
+        ServerConnectionString cs = mock(ServerConnectionString.class);
+        when(cs.getServer()).thenReturn("localhost:2541");
+        when(cs.getReference()).thenReturn("Demo");
+        when(ib.getConnectionString()).thenReturn(cs);
+    }
+
+    private static ClusterFlags.Change changed(Boolean before, boolean after) {
+        return new ClusterFlags.Change(Optional.ofNullable(before), after);
     }
 
     private Map<String, Object> args(Object... extra) {
@@ -129,6 +145,7 @@ public class RestoreInfobaseFromDtToolTest {
         verify(updater, never()).update(eq(gone.getProject()), any(), anyBoolean(), any());
         assertEquals(List.of("Новое"), job.result().get("extensionsWithoutProject"));
         assertEquals(List.of("Beta.Старое"), job.result().get("projectsWithoutExtension"));
+        assertTrue(job.result().get("projectsWithoutExtensionHint").toString().contains("deploy_project"));
         assertEquals(true, job.result().get("piiFlagReset"));
         assertTrue("флаг ПДн сброшен в fail-closed", PrivacyState.flags().containsRealPersonalData(ibName));
         List<Map<String, Object>> projects = (List<Map<String, Object>>) job.result().get("projects");
@@ -183,7 +200,9 @@ public class RestoreInfobaseFromDtToolTest {
         assertTrue(job.error(), job.error().contains("discardProjectChanges"));
         // Fix round 8 (L9): первый шаг — ожидание фоновых проверок EDT, затем проверка проектов.
         assertEquals(InfobaseJobs.EDT_CHECKS_STEP, job.steps().get(0).name());
-        assertEquals("check-projects", job.steps().get(1).name());
+        // T16: проверка файла .dt — первый шаг самого задания, до проверки проектов.
+        assertEquals("check-dt", job.steps().get(1).name());
+        assertEquals("check-projects", job.steps().get(2).name());
         ArgumentCaptor<Collection<IProject>> checked = ArgumentCaptor.forClass((Class) Collection.class);
         verify(updater).projectsAtRiskAfterModelSync(checked.capture(), eq(ib));
         assertEquals(List.of(project, sklad.getProject()), List.copyOf(checked.getValue()));
@@ -567,5 +586,258 @@ public class RestoreInfobaseFromDtToolTest {
         assertTrue(text, text.contains("Не вызывайте сейчас deploy_project"));
         assertTrue(text, text.contains("update_project_from_infobase с discardProjectChanges: true"));
         assertTrue(text, text.contains("Beta.Склад"));
+    }
+
+    // ---- T14: блокировка регламентных заданий ---------------------------------------------------------------
+
+    @Test
+    public void setsFlagBeforeLoad_andAfter() throws Exception {
+        RestoreInfobaseFromDtTool tool = tool();
+        serverInfobase();
+        when(clusterFlags.setScheduledJobsDenied(eq(ib), eq(true), any())).thenReturn(changed(false, true));
+
+        McpJob job = job(tool.call(args()));
+
+        assertEquals(job.error(), JobStatus.SUCCEEDED, job.status());
+        InOrder order = inOrder(clusterFlags, ops);
+        order.verify(clusterFlags).setScheduledJobsDenied(eq(ib), eq(true), any());
+        order.verify(ops).restoreDt(eq(project), eq(ib), eq(dt), any());
+        order.verify(clusterFlags).setScheduledJobsDenied(eq(ib), eq(true), any());
+        assertEquals(true, job.result().get("scheduledJobsDenied"));
+        assertEquals(false, job.result().get("scheduledJobsDeniedBefore"));
+        assertEquals("denied-by-this-call", job.result().get("scheduledJobsLock"));
+    }
+
+    /** Неудачная загрузка сбрасывала флаг (заметка prod-copy-restore-lock-jobs): запрет ставится снова, ошибка загрузки не теряется. */
+    @Test
+    public void setsFlagBeforeLoad_andAfter_andOnFailure() throws Exception {
+        RestoreInfobaseFromDtTool tool = tool();
+        serverInfobase();
+        when(clusterFlags.setScheduledJobsDenied(eq(ib), eq(true), any())).thenReturn(changed(false, true));
+        doThrow(new ToolException("ошибка: загрузка .dt — Ошибка формата потока")).when(ops)
+            .restoreDt(any(), any(), any(), any());
+
+        McpJob job = job(tool.call(args()));
+
+        assertEquals(JobStatus.FAILED, job.status());
+        assertTrue(job.error(), job.error().contains("Ошибка формата потока"));
+        verify(clusterFlags, org.mockito.Mockito.times(2)).setScheduledJobsDenied(eq(ib), eq(true), any());
+        assertEquals(true, job.result().get("scheduledJobsDenied"));
+        verify(updater, never()).update(any(), any(), anyBoolean(), any());
+    }
+
+    @Test
+    public void failureToRelockAfterFailedLoad_isReportedAndKeepsOriginalError() throws Exception {
+        RestoreInfobaseFromDtTool tool = tool();
+        serverInfobase();
+        when(clusterFlags.setScheduledJobsDenied(eq(ib), eq(true), any()))
+            .thenReturn(changed(false, true)).thenThrow(new ToolException("rac не ответил"));
+        doThrow(new ToolException("ошибка: загрузка .dt — оборвано")).when(ops).restoreDt(any(), any(), any(), any());
+
+        McpJob job = job(tool.call(args()));
+
+        assertEquals(JobStatus.FAILED, job.status());
+        assertTrue(job.error(), job.error().contains("оборвано"));
+        assertEquals(null, job.result().get("scheduledJobsDenied"));
+        assertTrue(String.valueOf(job.result().get("scheduledJobsWarning")).contains("rac не ответил"));
+    }
+
+    /** Не вышло поставить флаг: отказ ДО загрузки и до резервной выгрузки, совет про обход. */
+    @Test
+    public void cannotSetFlag_refusesBeforeLoad() throws Exception {
+        RestoreInfobaseFromDtTool tool = tool();
+        serverInfobase();
+        when(clusterFlags.setScheduledJobsDenied(any(), anyBoolean(), any()))
+            .thenThrow(new ToolException("rac infobase update завершился с кодом 1: нет доступа"));
+        Path backupTo = tmp.getRoot().toPath().resolve("до-загрузки.dt");
+
+        McpJob job = job(tool.call(args("backupTo", backupTo.toString())));
+
+        assertEquals(JobStatus.FAILED, job.status());
+        assertTrue(job.error(), job.error().contains("lockScheduledJobs=false"));
+        assertTrue(job.error(), job.error().contains("нет доступа"));
+        assertTrue(job.error(), job.error().contains("База не тронута") || job.error().contains("база не тронута"));
+        verify(ops, never()).backupDt(any(), any(), any(), any());
+        verify(ops, never()).restoreDt(any(), any(), any(), any());
+        verify(updater, never()).update(any(), any(), anyBoolean(), any());
+    }
+
+    @Test
+    public void lockScheduledJobsFalse_skips() throws Exception {
+        RestoreInfobaseFromDtTool tool = tool();
+        serverInfobase();
+
+        McpJob job = job(tool.call(args("lockScheduledJobs", false)));
+
+        assertEquals(job.error(), JobStatus.SUCCEEDED, job.status());
+        verifyZeroInteractions(clusterFlags);
+        assertTrue(String.valueOf(job.result().get("scheduledJobsLock")).startsWith("skipped"));
+        assertEquals(null, job.result().get("scheduledJobsDenied"));
+        verify(ops).restoreDt(eq(project), eq(ib), eq(dt), any());
+    }
+
+    @Test
+    public void fileInfobase_skips() throws Exception {
+        RestoreInfobaseFromDtTool tool = tool();
+        com._1c.g5.v8.dt.platform.services.model.FileConnectionString cs =
+            mock(com._1c.g5.v8.dt.platform.services.model.FileConnectionString.class);
+        when(ib.getConnectionString()).thenReturn(cs);
+
+        McpJob job = job(tool.call(args()));
+
+        assertEquals(job.error(), JobStatus.SUCCEEDED, job.status());
+        verifyZeroInteractions(clusterFlags);
+        assertTrue(String.valueOf(job.result().get("scheduledJobsLock")).contains("не серверная"));
+    }
+
+    /** Флаг уже стоял до вызова: оставлен как есть даже с releaseScheduledJobs, об этом сказано в ответе. */
+    @Test
+    public void flagAlreadyDenied_isKept_evenWithRelease() throws Exception {
+        RestoreInfobaseFromDtTool tool = tool();
+        serverInfobase();
+        when(clusterFlags.setScheduledJobsDenied(eq(ib), eq(true), any())).thenReturn(changed(true, true));
+
+        McpJob job = job(tool.call(args("releaseScheduledJobs", true)));
+
+        assertEquals(job.error(), JobStatus.SUCCEEDED, job.status());
+        verify(clusterFlags, never()).setScheduledJobsDenied(any(), eq(false), any());
+        assertEquals("already-denied", job.result().get("scheduledJobsLock"));
+        assertEquals(true, job.result().get("scheduledJobsDeniedBefore"));
+        assertEquals(true, job.result().get("scheduledJobsDenied"));
+    }
+
+    @Test
+    public void releaseScheduledJobs_releasesOnlyWhatThisCallDenied() throws Exception {
+        RestoreInfobaseFromDtTool tool = tool();
+        serverInfobase();
+        when(clusterFlags.setScheduledJobsDenied(eq(ib), eq(true), any())).thenReturn(changed(false, true));
+        when(clusterFlags.setScheduledJobsDenied(eq(ib), eq(false), any())).thenReturn(changed(true, false));
+
+        McpJob job = job(tool.call(args("releaseScheduledJobs", true)));
+
+        assertEquals(job.error(), JobStatus.SUCCEEDED, job.status());
+        InOrder order = inOrder(clusterFlags, ops);
+        order.verify(clusterFlags).setScheduledJobsDenied(eq(ib), eq(true), any());
+        order.verify(ops).restoreDt(eq(project), eq(ib), eq(dt), any());
+        order.verify(clusterFlags).setScheduledJobsDenied(eq(ib), eq(false), any());
+        assertEquals(false, job.result().get("scheduledJobsDenied"));
+    }
+
+    /** После успешной загрузки подтвердить запрет не вышло: загрузка не отменяется, значение «неизвестно» и предупреждение. */
+    @Test
+    public void relockAfterLoadFails_warnsAndDoesNotFailTheJob() throws Exception {
+        RestoreInfobaseFromDtTool tool = tool();
+        serverInfobase();
+        when(clusterFlags.setScheduledJobsDenied(eq(ib), eq(true), any()))
+            .thenReturn(changed(false, true)).thenThrow(new ToolException("вывод rac не разобран"));
+
+        McpJob job = job(tool.call(args()));
+
+        assertEquals(job.error(), JobStatus.SUCCEEDED, job.status());
+        assertEquals(null, job.result().get("scheduledJobsDenied"));
+        assertTrue(String.valueOf(job.result().get("scheduledJobsWarning")).contains("вывод rac не разобран"));
+        verify(updater).update(eq(project), eq(ib), anyBoolean(), any());
+    }
+
+    /** Учётка для rac: переданная вызовом, а не придуманная; пароль не попадает в результат. */
+    @Test
+    public void passesCallerCredentialsToClusterFlags_withoutEchoingThem() throws Exception {
+        RestoreInfobaseFromDtTool tool = tool();
+        serverInfobase();
+        when(clusterFlags.setScheduledJobsDenied(eq(ib), eq(true), any())).thenReturn(changed(false, true));
+
+        McpJob job = job(tool.call(args("user", "Админ", "password", "секрет-123")));
+
+        ArgumentCaptor<ClusterFlags.Access> access = ArgumentCaptor.forClass(ClusterFlags.Access.class);
+        verify(clusterFlags, org.mockito.Mockito.atLeastOnce()).setScheduledJobsDenied(eq(ib), eq(true), access.capture());
+        assertEquals("Админ", access.getValue().infobaseUser());
+        assertEquals("секрет-123", access.getValue().infobasePassword());
+        assertFalse(String.valueOf(job.result()).contains("секрет-123"));
+    }
+
+    // ---- T16: проверка файла .dt -----------------------------------------------------------------------------
+
+    /** Оборванное копирование: отказ первым шагом задания, ни проекты, ни база, ни кластер не тронуты. */
+    @Test
+    public void brokenDt_failsFirst_beforeAnythingIsTouched() throws Exception {
+        RestoreInfobaseFromDtTool tool = tool();
+        serverInfobase();
+        java.nio.file.Files.write(dt, new byte[200_000]);
+
+        McpJob job = job(tool.call(args()));
+
+        assertEquals(JobStatus.FAILED, job.status());
+        assertEquals(InfobaseJobs.EDT_CHECKS_STEP, job.steps().get(0).name());
+        assertEquals("check-dt", job.steps().get(1).name());
+        assertEquals(2, job.steps().size());
+        assertTrue(job.error(), job.error().contains("1CIBDmpF"));
+        verifyZeroInteractions(clusterFlags);
+        verify(ops, never()).restoreDt(any(), any(), any(), any());
+        verify(ops, never()).backupDt(any(), any(), any(), any());
+        verify(updater, never()).update(any(), any(), anyBoolean(), any());
+    }
+
+    /** ras не запущен: отказ до резервной выгрузки и загрузки, в тексте названы оба выхода. */
+    @Test
+    public void rasUnavailable_refusesBeforeLoad() throws Exception {
+        RestoreInfobaseFromDtTool tool = tool();
+        serverInfobase();
+        when(clusterFlags.setScheduledJobsDenied(any(), anyBoolean(), any()))
+            .thenThrow(new ToolException("ras недоступен на localhost:2545; запустите ras вручную"));
+
+        McpJob job = job(tool.call(args()));
+
+        assertEquals(JobStatus.FAILED, job.status());
+        assertTrue(job.error(), job.error().contains("ras недоступен на localhost:2545; запустите ras вручную"));
+        assertTrue(job.error(), job.error().contains("lockScheduledJobs=false"));
+        verify(ops, never()).backupDt(any(), any(), any(), any());
+        verify(ops, never()).restoreDt(any(), any(), any(), any());
+    }
+
+    /** Отмена после успешной загрузки не пропускает повторную блокировку. */
+    @Test
+    public void cancelAfterLoad_stillRelocks() throws Exception {
+        RestoreInfobaseFromDtTool tool = tool();
+        serverInfobase();
+        when(clusterFlags.setScheduledJobsDenied(eq(ib), eq(true), any())).thenReturn(changed(false, true));
+        doAnswer(inv -> {
+            ((org.eclipse.core.runtime.IProgressMonitor) inv.getArgument(3)).setCanceled(true);
+            return null;
+        }).when(ops).restoreDt(any(), any(), any(), any());
+
+        McpJob job = job(tool.call(args()));
+
+        verify(clusterFlags, org.mockito.Mockito.times(2)).setScheduledJobsDenied(eq(ib), eq(true), any());
+        assertEquals(true, job.result().get("scheduledJobsDenied"));
+    }
+
+    /** После отмены повторная блокировка упала: значение null и предупреждение. */
+    @Test
+    public void cancelAfterLoad_relockFails_nullWithWarning() throws Exception {
+        RestoreInfobaseFromDtTool tool = tool();
+        serverInfobase();
+        when(clusterFlags.setScheduledJobsDenied(eq(ib), eq(true), any()))
+            .thenReturn(changed(false, true)).thenThrow(new ToolException("rac не ответил"));
+        doAnswer(inv -> {
+            ((org.eclipse.core.runtime.IProgressMonitor) inv.getArgument(3)).setCanceled(true);
+            return null;
+        }).when(ops).restoreDt(any(), any(), any(), any());
+
+        McpJob job = job(tool.call(args()));
+
+        assertEquals(null, job.result().get("scheduledJobsDenied"));
+        assertTrue(String.valueOf(job.result().get("scheduledJobsWarning")).contains("rac не ответил"));
+    }
+
+    @Test
+    public void flagBeforeUnreadable_reportedAsUnknownBefore() throws Exception {
+        RestoreInfobaseFromDtTool tool = tool();
+        serverInfobase();
+        when(clusterFlags.setScheduledJobsDenied(eq(ib), eq(true), any())).thenReturn(changed(null, true));
+
+        McpJob job = job(tool.call(args()));
+
+        assertEquals("unknown-before", job.result().get("scheduledJobsLock"));
+        assertEquals(null, job.result().get("scheduledJobsDeniedBefore"));
     }
 }

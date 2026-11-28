@@ -11,8 +11,6 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import java.util.List;
-import java.util.Optional;
-import java.util.concurrent.CountDownLatch;
 import org.eclipse.core.runtime.IProgressMonitor;
 import org.eclipse.debug.core.ILaunch;
 import org.eclipse.debug.core.ILaunchConfiguration;
@@ -37,6 +35,27 @@ public class LaunchConfigServiceTest {
         ILaunchConfiguration cfg = mock(ILaunchConfiguration.class);
         when(cfg.getName()).thenReturn(name);
         return cfg;
+    }
+
+    @Test public void diagnosticUserFollowsInfobaseAndProfileAccessMode() throws Exception {
+        var access = mock(com._1c.g5.v8.dt.platform.services.core.infobases.IInfobaseAccessManager.class);
+        var settings = mock(com._1c.g5.v8.dt.platform.services.core.infobases.IInfobaseAccessSettings.class);
+        var ref = mock(com._1c.g5.v8.dt.platform.services.model.InfobaseReference.class);
+        var profile = mock(ILaunchConfiguration.class);
+        var service = new LaunchConfigService(mock(ILaunchManager.class), access);
+        when(profile.getAttribute(LaunchConfigService.ATTR_USE_INFOBASE_ACCESS, true)).thenReturn(true);
+        when(access.resolveSettings(ref)).thenReturn(settings);
+        when(settings.access()).thenReturn(com._1c.g5.v8.dt.platform.services.model.InfobaseAccess.INFOBASE);
+        when(settings.userName()).thenReturn("ТестовыйПользователь");
+        assertEquals("ТестовыйПользователь", service.diagnosticUser(profile, ref));
+        when(settings.access()).thenReturn(com._1c.g5.v8.dt.platform.services.model.InfobaseAccess.OS);
+        org.junit.Assert.assertNull(service.diagnosticUser(profile, ref));
+        when(profile.getAttribute(LaunchConfigService.ATTR_USE_INFOBASE_ACCESS, true)).thenReturn(false);
+        when(profile.getAttribute(LaunchConfigService.ATTR_LAUNCH_USER_NAME, "")).thenReturn("Профиль");
+        assertEquals("Профиль", service.diagnosticUser(profile, ref));
+        when(profile.getAttribute(LaunchConfigService.ATTR_OS_INFOBASE_ACCESS, false)).thenReturn(true);
+        org.junit.Assert.assertNull(service.diagnosticUser(profile, ref));
+        org.mockito.Mockito.verify(settings, org.mockito.Mockito.never()).password();
     }
 
     @Test
@@ -86,43 +105,56 @@ public class LaunchConfigServiceTest {
     }
 
     @Test
-    public void launchWithTimeout_completes_returnsLaunch() throws Exception {
+    public void launch_completes_returnsLaunch() throws Exception {
         ILaunchConfiguration cfg = named("Cfg");
         ILaunch launch = mock(ILaunch.class);
         when(cfg.launch(eq("run"), any(IProgressMonitor.class))).thenReturn(launch);
         LaunchConfigService service = new LaunchConfigService(mock(ILaunchManager.class));
 
-        Optional<ILaunch> got = service.launchWithTimeout(cfg, "run", 30);
+        ILaunch got = service.launch(cfg, "run", new org.eclipse.core.runtime.NullProgressMonitor()).launch();
 
-        assertTrue(got.isPresent());
-        assertSame(launch, got.get());
+        assertSame(launch, got);
     }
 
-    /** Таймаут не прерывает запуск (EDT может обновлять ИБ) — просто пустой результат. */
+    /** EDT отменяет монитор и возвращается без исключения (сбой обновления базы): это видно в итоге. */
     @Test
-    public void launchWithTimeout_timesOut_returnsEmpty() throws Exception {
-        ILaunchConfiguration cfg = named("Slow");
-        CountDownLatch blocker = new CountDownLatch(1);
+    public void launch_monitorCanceledByEdt_isReported() throws Exception {
+        ILaunchConfiguration cfg = named("Cancel");
         when(cfg.launch(eq("run"), any(IProgressMonitor.class))).thenAnswer(inv -> {
-            blocker.await();   // «запуск» висит дольше таймаута
+            inv.<IProgressMonitor>getArgument(1).setCanceled(true);
             return mock(ILaunch.class);
         });
         LaunchConfigService service = new LaunchConfigService(mock(ILaunchManager.class));
 
-        Optional<ILaunch> got = service.launchWithTimeout(cfg, "run", 1);
+        LaunchConfigService.Attempt attempt = service.launch(cfg, "run", new org.eclipse.core.runtime.NullProgressMonitor());
 
-        assertFalse(got.isPresent());
-        blocker.countDown();
+        org.junit.Assert.assertNotNull(attempt.launch());
+        assertTrue(attempt.monitorCanceled());
     }
 
     @Test
-    public void launchWithTimeout_delegateThrows_wrappedAsToolException() throws Exception {
+    public void cancellationRequestedByJobIsSeparateFromEdtAbandonment() throws Exception {
+        ILaunchConfiguration cfg = named("Cancel");
+        var job = new org.eclipse.core.runtime.NullProgressMonitor();
+        ILaunch launch = mock(ILaunch.class);
+        when(cfg.launch(eq("run"), any(IProgressMonitor.class))).thenAnswer(inv -> {
+            job.setCanceled(true);
+            assertTrue(inv.<IProgressMonitor>getArgument(1).isCanceled());
+            return launch;
+        });
+        var attempt = new LaunchConfigService(mock(ILaunchManager.class)).launch(cfg, "run", job);
+        assertSame(launch, attempt.launch());
+        assertFalse(attempt.monitorCanceled());
+    }
+
+    @Test
+    public void launch_delegateThrows_wrappedAsToolException() throws Exception {
         ILaunchConfiguration cfg = named("Broken");
         when(cfg.launch(eq("run"), any(IProgressMonitor.class)))
             .thenThrow(new IllegalStateException("boom"));
         LaunchConfigService service = new LaunchConfigService(mock(ILaunchManager.class));
         try {
-            service.launchWithTimeout(cfg, "run", 30);
+            service.launch(cfg, "run", new org.eclipse.core.runtime.NullProgressMonitor());
             fail("expected ToolException");
         } catch (ToolException e) {
             assertTrue(e.getMessage().contains("boom"));

@@ -33,7 +33,10 @@ import org.eclipse.core.resources.IWorkspaceRoot;
 import org.eclipse.core.resources.IWorkspaceRunnable;
 import org.eclipse.core.resources.ResourcesPlugin;
 import org.eclipse.core.runtime.CoreException;
-import org.eclipse.core.runtime.NullProgressMonitor;
+import org.eclipse.core.runtime.OperationCanceledException;
+import org.eclipse.core.runtime.IProgressMonitor;
+import ru.fedukhin.edt.mcp.core.api.ToolProperty;
+import ru.fedukhin.edt.mcp.core.api.Bounded;
 import org.w3c.dom.Document;
 import org.w3c.dom.Element;
 import org.w3c.dom.Node;
@@ -42,6 +45,17 @@ import ru.fedukhin.edt.mcp.core.api.IMcpTool;
 import ru.fedukhin.edt.mcp.core.api.ToolException;
 
 public class CreateProjectTool implements IMcpTool {
+
+    @Override public boolean readOnly() { return false; }
+
+    /** Предел создания проекта и перезагрузки: ниже обрыва транспорта нет, но зависшая платформа не держит вызов вечно. */
+    static final java.time.Duration CREATE_LIMIT = java.time.Duration.ofSeconds(600);
+
+    private static String limitText(String what) {
+        return what + " не уложилось в " + CREATE_LIMIT.toSeconds() + " с, исход неизвестен: проект мог быть создан "
+            + "частично. Проверьте list_projects и состояние проекта, вслепую не повторяйте";
+    }
+
 
     private final IWorkspace workspace;
     private final Supplier<IWorkspaceRoot> rootSupplier;
@@ -95,11 +109,12 @@ public class CreateProjectTool implements IMcpTool {
         Map<String, Object> parentProp = new LinkedHashMap<>(); parentProp.put("type", "string");
         Map<String, Object> prefixProp = new LinkedHashMap<>(); prefixProp.put("type", "string");
         Map<String, Object> properties = new LinkedHashMap<>();
-        properties.put("name", nameProp);
-        properties.put("type", typeProp);
-        properties.put("version", versionProp);
-        properties.put("parentConfigurationName", parentProp);
-        properties.put("namePrefix", prefixProp);
+        properties.put("name", ToolProperty.described(nameProp, "Name of the new EDT project"));
+        properties.put("type", ToolProperty.described(typeProp, "Kind of EDT project to create"));
+        properties.put("version", ToolProperty.described(versionProp, "1C platform version or full build"));
+        properties.put("parentConfigurationName", ToolProperty.described(parentProp,
+            "Workspace name of the extension’s parent configuration"));
+        properties.put("namePrefix", ToolProperty.described(prefixProp, "Prefix for metadata objects created in the extension"));
 
         Map<String, Object> schema = new LinkedHashMap<>();
         schema.put("type", "object");
@@ -144,24 +159,27 @@ public class CreateProjectTool implements IMcpTool {
         final Version versionFinal = version;
         final IProject[] createdHolder = new IProject[1];
 
+        IProgressMonitor limited = Bounded.deadlineMonitor(CREATE_LIMIT);
         try {
             workspace.run((IWorkspaceRunnable) monitor -> {
                 switch (type) {
                     case "configuration":
                         createdHolder[0] = cpm.create(name, versionFinal,
                                 newConfigurationSeed(configurationName(name), versionStr),
-                                new NullProgressMonitor());
+                                limited);
                         break;
                     case "extension":
-                        createdHolder[0] = epm.create(name, versionFinal, null, parentFinal, new NullProgressMonitor());
+                        createdHolder[0] = epm.create(name, versionFinal, null, parentFinal, limited);
                         break;
                     case "external-object":
-                        createdHolder[0] = xpm.create(name, versionFinal, (MdObject) null, parentFinal, new NullProgressMonitor());
+                        createdHolder[0] = xpm.create(name, versionFinal, (MdObject) null, parentFinal, limited);
                         break;
                     default:
                         throw new CoreException(org.eclipse.core.runtime.Status.error("unsupported type: " + type));
                 }
-            }, new NullProgressMonitor());
+            }, limited);
+        } catch (OperationCanceledException e) {
+            throw new ToolException(limitText("создание проекта '" + name + "'"));
         } catch (CoreException e) {
             throw new ToolException("create failed: " + e.getMessage());
         }
@@ -179,9 +197,10 @@ public class CreateProjectTool implements IMcpTool {
             // иначе deploy_project падает «Режим совместимости расширения конфигурации больше
             // режима совместимости основной конфигурации» (8.5.1 к конфигурации 8.3.27).
             String requested = String.valueOf(versionFinal);
-            String parentMode = resolveParentCompatibilityMode(parentFinal);
+            Element parentRoot = readParentConfiguration(parentFinal);
+            String parentMode = parentRoot == null ? null : childText(parentRoot, "compatibilityMode");
             extensionCompatibility = notAbove(requested, parentMode);
-            configWarning = writeExtensionConfiguration(created, parentFinal,
+            configWarning = writeExtensionConfiguration(created, parentRoot,
                     configurationName(name), namePrefix, extensionCompatibility);
             if (!extensionCompatibility.equals(requested)) {
                 String lowered = "режим совместимости расширения понижен до " + extensionCompatibility
@@ -214,6 +233,16 @@ public class CreateProjectTool implements IMcpTool {
         }
         return out;
     }
+
+    private static final List<String> CONTAINED_CLASS_IDS = List.of(
+        "9cd510cd-abfc-11d4-9434-004095e12fc7",
+        "9fcd25a0-4822-11d4-9414-008048da11f9",
+        "e3687481-0a87-462c-a166-9f34594f9bba",
+        "9de14907-ec23-4a07-96f0-85521cb6b53b",
+        "51f2d5d8-ea4d-4064-8892-82951750031e",
+        "e68182ea-4237-4383-967f-90c1e3370bc7",
+        "fb282519-d103-4dd3-bc12-cb271d631dfc"
+    );
 
     /**
      * Builds the seed {@link Configuration} EDT persists into {@code src/Configuration/Configuration.mdo}.
@@ -249,6 +278,12 @@ public class CreateProjectTool implements IMcpTool {
         lang.setLanguageCode("ru");
         cfg.getLanguages().add(lang);
         cfg.setDefaultLanguage(lang);
+        for (String classId : CONTAINED_CLASS_IDS) {
+            var slot = MdClassFactory.eINSTANCE.createContainedObject();
+            slot.setClassId(UUID.fromString(classId));
+            slot.setObjectId(UUID.randomUUID());
+            cfg.getContainedObjects().add(slot);
+        }
         return cfg;
     }
 
@@ -276,7 +311,7 @@ public class CreateProjectTool implements IMcpTool {
      * @return a warning message when the parent language could not be resolved
      *         (a placeholder uuid was used), otherwise {@code null}
      */
-    private String writeExtensionConfiguration(IProject project, IProject parent,
+    private String writeExtensionConfiguration(IProject project, Element parent,
                                                String configName, String namePrefix,
                                                String version) throws ToolException {
         IFile mdo = project.getFile("src/Configuration/Configuration.mdo");
@@ -285,6 +320,13 @@ public class CreateProjectTool implements IMcpTool {
         }
 
         ParentLanguage lang = resolveParentLanguage(parent);
+        String runMode = parent == null ? null : childText(parent, "defaultRunMode");
+        List<String> purposes = new ArrayList<>();
+        if (parent != null) {
+            for (Node node = parent.getFirstChild(); node != null; node = node.getNextSibling()) {
+                if ("usePurposes".equals(node.getNodeName())) purposes.add(node.getTextContent().trim());
+            }
+        }
         String warning = null;
         String langUuid;
         String langName;
@@ -305,15 +347,7 @@ public class CreateProjectTool implements IMcpTool {
 
         // Fixed mdclass classIds for the 7 contained-object slots an extension
         // Configuration must declare; objectIds are freshly generated.
-        String[] classIds = {
-            "9cd510cd-abfc-11d4-9434-004095e12fc7",
-            "9fcd25a0-4822-11d4-9414-008048da11f9",
-            "e3687481-0a87-462c-a166-9f34594f9bba",
-            "9de14907-ec23-4a07-96f0-85521cb6b53b",
-            "51f2d5d8-ea4d-4064-8892-82951750031e",
-            "e68182ea-4237-4383-967f-90c1e3370bc7",
-            "fb282519-d103-4dd3-bc12-cb271d631dfc"
-        };
+
         StringBuilder sb = new StringBuilder();
         sb.append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
         sb.append("<mdclass:Configuration xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"")
@@ -325,11 +359,11 @@ public class CreateProjectTool implements IMcpTool {
           .append("</value>\n  </synonym>\n");
         sb.append("  <objectBelonging>Adopted</objectBelonging>\n");
         sb.append("  <extension xsi:type=\"mdclassExtension:ConfigurationExtension\">\n");
-        sb.append("    <defaultRunMode>Checked</defaultRunMode>\n");
-        sb.append("    <usePurposes>Checked</usePurposes>\n");
+        if (runMode != null) sb.append("    <defaultRunMode>Checked</defaultRunMode>\n");
+        if (!purposes.isEmpty()) sb.append("    <usePurposes>Checked</usePurposes>\n");
         sb.append("    <defaultLanguage>Checked</defaultLanguage>\n");
         sb.append("  </extension>\n");
-        for (String classId : classIds) {
+        for (String classId : CONTAINED_CLASS_IDS) {
             sb.append("  <containedObjects classId=\"").append(classId)
               .append("\" objectId=\"").append(UUID.randomUUID()).append("\"/>\n");
         }
@@ -341,8 +375,10 @@ public class CreateProjectTool implements IMcpTool {
         sb.append("  <configurationExtensionCompatibilityMode>").append(version)
           .append("</configurationExtensionCompatibilityMode>\n");
         sb.append("  <configurationExtensionPurpose>Customization</configurationExtensionPurpose>\n");
-        sb.append("  <defaultRunMode>ManagedApplication</defaultRunMode>\n");
-        sb.append("  <usePurposes>PersonalComputer</usePurposes>\n");
+        if (runMode != null) sb.append("  <defaultRunMode>").append(xmlText(runMode)).append("</defaultRunMode>\n");
+        for (String purpose : purposes) {
+            sb.append("  <usePurposes>").append(xmlText(purpose)).append("</usePurposes>\n");
+        }
         sb.append("  <scriptVariant>Russian</scriptVariant>\n");
         sb.append("  <defaultLanguage>Language.").append(langName).append("</defaultLanguage>\n");
         sb.append("  <languages uuid=\"").append(UUID.randomUUID())
@@ -358,6 +394,7 @@ public class CreateProjectTool implements IMcpTool {
         sb.append("</mdclass:Configuration>\n");
 
         byte[] bytes = sb.toString().getBytes(StandardCharsets.UTF_8);
+        IProgressMonitor limited = Bounded.deadlineMonitor(CREATE_LIMIT);
         try {
             workspace.run((IWorkspaceRunnable) monitor -> {
                 IFolder src = project.getFolder("src");
@@ -369,10 +406,13 @@ public class CreateProjectTool implements IMcpTool {
                     cfgDir.create(true, true, monitor);
                 }
                 mdo.create(new ByteArrayInputStream(bytes), true, monitor);
-            }, new NullProgressMonitor());
+            }, limited);
             // Reload so EDT parses the new Configuration.mdo into the BM model.
-            project.close(new NullProgressMonitor());
-            project.open(new NullProgressMonitor());
+            project.close(limited);
+            project.open(limited);
+        } catch (OperationCanceledException e) {
+            throw new ToolException(limitText("запись Configuration.mdo и перезагрузка расширения '"
+                + project.getName() + "'"));
         } catch (CoreException e) {
             throw new ToolException("extension project created, but writing "
                     + "Configuration.mdo failed: " + e.getMessage());
@@ -397,50 +437,28 @@ public class CreateProjectTool implements IMcpTool {
      * {@code src/Configuration/Configuration.mdo}. Returns {@code null} when the file
      * is missing or cannot be parsed.
      */
-    private ParentLanguage resolveParentLanguage(IProject parent) {
-        if (parent == null) {
+    private static ParentLanguage resolveParentLanguage(Element parent) {
+        if (parent == null) return null;
+        NodeList langs = parent.getElementsByTagName("languages");
+        if (langs.getLength() == 0) {
             return null;
         }
-        IFile cfg = parent.getFile("src/Configuration/Configuration.mdo");
-        try {
-            if (!cfg.exists()) {
-                return null;
-            }
-            DocumentBuilderFactory factory = DocumentBuilderFactory.newInstance();
-            factory.setNamespaceAware(false);
-            try {
-                factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
-            } catch (Exception ignore) {
-                // feature unsupported by this parser — the parsed file is trusted project metadata
-            }
-            Document doc;
-            try (InputStream in = cfg.getContents()) {
-                doc = factory.newDocumentBuilder().parse(in);
-            }
-            NodeList langs = doc.getElementsByTagName("languages");
-            if (langs.getLength() == 0) {
-                return null;
-            }
-            Element lang = (Element) langs.item(0);
-            String uuid = lang.getAttribute("uuid");
-            if (uuid == null || uuid.isEmpty()) {
-                return null;
-            }
-            String name = childText(lang, "name");
-            String code = childText(lang, "languageCode");
-            return new ParentLanguage(uuid,
-                    name == null || name.isEmpty() ? "Русский" : name,
-                    code == null || code.isEmpty() ? "ru" : code);
-        } catch (Exception e) {
+        Element lang = (Element) langs.item(0);
+        String uuid = lang.getAttribute("uuid");
+        if (uuid == null || uuid.isEmpty()) {
             return null;
         }
+        String name = childText(lang, "name");
+        String code = childText(lang, "languageCode");
+        return new ParentLanguage(uuid,
+                name == null || name.isEmpty() ? "Русский" : name,
+                code == null || code.isEmpty() ? "ru" : code);
     }
 
     /**
-     * Режим совместимости родительской конфигурации ({@code <compatibilityMode>} корня её
-     * {@code Configuration.mdo}) или {@code null}, если прочитать не удалось или он не задан.
+     * Корневой элемент метаданных родителя для заимствования языка и контролируемых свойств.
      */
-    private String resolveParentCompatibilityMode(IProject parent) {
+    private Element readParentConfiguration(IProject parent) {
         if (parent == null) {
             return null;
         }
@@ -460,8 +478,7 @@ public class CreateProjectTool implements IMcpTool {
             try (InputStream in = cfg.getContents()) {
                 doc = factory.newDocumentBuilder().parse(in);
             }
-            String mode = childText(doc.getDocumentElement(), "compatibilityMode");
-            return mode == null || mode.isEmpty() ? null : mode;
+            return doc.getDocumentElement();
         } catch (Exception e) {
             return null;
         }
@@ -504,6 +521,10 @@ public class CreateProjectTool implements IMcpTool {
     }
 
     /** Text of the first direct child element {@code <tag>} of {@code parent}, or {@code null}. */
+    private static String xmlText(String text) {
+        return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
+    }
+
     private static String childText(Element parent, String tag) {
         NodeList nl = parent.getElementsByTagName(tag);
         for (int i = 0; i < nl.getLength(); i++) {

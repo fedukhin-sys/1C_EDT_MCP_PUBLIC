@@ -410,6 +410,8 @@ public class ProjectFromInfobaseUpdaterTest {
         }).when(delegate).forceEdtSynchronization(ref, project);
         doAnswer(inv -> modelSynchronized()).when(models).waitModelSynchronization(project);
 
+        when(project.isSynchronized(IResource.DEPTH_INFINITE)).thenReturn(true);
+        when(project.getFile(any(String.class))).thenReturn(mock(org.eclipse.core.resources.IFile.class));
         projectDir = tmp.newFolder("project").toPath();
         mergeDir = tmp.newFolder("dt-mrg").toPath();
         write(projectDir, "src/Configuration/Configuration.mdo", "<mdclass:Configuration>v1");
@@ -1002,6 +1004,36 @@ public class ProjectFromInfobaseUpdaterTest {
             assertTrue(e.getMessage(), e.getMessage().contains("Ошибка получения списка изменений"));
         }
         verify(rechecked).settleDumpInfo(eq(project), eq(ref), any(), eq(false));
+    }
+
+    @Test public void repairFullReloadChecksLocalEditsAgainBeforeRetrieval() throws Exception {
+        var updater = pulling(true, false);
+        doReturn(new SyncV2.Recheck(true, null, MOVED)).when(v2).forceRecheck(project, ref, true);
+        doReturn(new SyncV2.DumpInfoSettlement(SyncV2.DumpInfoFate.RESTORED, null))
+            .when(v2).settleDumpInfo(eq(project), eq(ref), any(), eq(false));
+        doAnswer(inv -> { pendingEdit.set(true); return null; }).when(ops).releaseDesignerSession(any(), any(), any());
+        org.junit.Assert.assertThrows(ProjectsAtRiskException.class, () -> updater.fullResync(project, ref, false, monitor));
+        verify(sync, never()).retrieveInfobaseChanges(any(), any(), any(), anyBoolean(), any());
+        verify(v2, never()).forceRecheck(any(), any(), anyBoolean());
+    }
+
+    @Test public void repairFullReloadProtectsUnimportedBslOnDisk() throws Exception {
+        var updater = pulling(true, false);
+        doNothing().when(models).waitModelSynchronization(project);
+        doReturn(new SyncV2.Recheck(true, null)).when(v2).forceRecheck(project, ref, true);
+        write(projectDir, "src/CommonModules/Нетронутый/Module.bsl", "// внешняя правка");
+        var failure = org.junit.Assert.assertThrows(ToolException.class,
+            () -> updater.fullResync(project, ref, false, monitor));
+        assertTrue(failure.getMessage(), failure.getMessage().contains("на диске"));
+        verify(sync, never()).retrieveInfobaseChanges(any(), any(), any(), anyBoolean(), any());
+    }
+
+    @Test public void repairFullReloadRejectsIncrementalResult() throws Exception {
+        var updater = pulling(false, false);
+        doReturn(new SyncV2.Recheck(true, null)).when(v2).forceRecheck(project, ref, true);
+        var failure = org.junit.Assert.assertThrows(ToolException.class,
+            () -> updater.fullResync(project, ref, false, monitor));
+        assertTrue(failure.getMessage(), failure.getMessage().contains("не подтвердила полную загрузку"));
     }
 
     /** Fix round 9 (рекомендация 1): полная перезагрузка прошла — отложенная копия выбрасывается. */

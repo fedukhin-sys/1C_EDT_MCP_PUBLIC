@@ -58,6 +58,28 @@ public class McpHttpServiceConnectorTest {
                 idleTimeout >= 120_000L);
     }
 
+    @Test
+    public void nonLocalBindHostWarnsInEclipseLog() throws Exception {
+        var prefs = org.mockito.Mockito.mock(McpPreferences.class);
+        org.mockito.Mockito.when(prefs.getBindHost()).thenReturn("0.0.0.0");
+        var lifecycle = org.mockito.Mockito.mock(McpServerLifecycle.class);
+        var stopBeforeBind = new IllegalStateException("test");
+        org.mockito.Mockito.when(lifecycle.workspaceIdentity()).thenThrow(stopBeforeBind);
+        var log = org.eclipse.core.runtime.Platform.getLog(McpHttpService.class);
+        var entries = new java.util.ArrayList<org.eclipse.core.runtime.IStatus>();
+        org.eclipse.core.runtime.ILogListener listener = (status, plugin) -> entries.add(status);
+        log.addLogListener(listener);
+        try {
+            var service = new McpHttpService(lifecycle, new BearerAuthFilter(() -> "t"), prefs);
+            org.junit.Assert.assertSame(stopBeforeBind, org.junit.Assert.assertThrows(
+                    IllegalStateException.class, service::start));
+            assertTrue(entries.stream().anyMatch(status -> status.getSeverity() == org.eclipse.core.runtime.IStatus.WARNING
+                    && status.getMessage().contains("0.0.0.0")));
+        } finally {
+            log.removeLogListener(listener);
+        }
+    }
+
     /** White-box: read the live Jetty connector's idle timeout after start(). */
     private static long connectorIdleTimeout(McpHttpService service) throws Exception {
         Field f = McpHttpService.class.getDeclaredField("server");

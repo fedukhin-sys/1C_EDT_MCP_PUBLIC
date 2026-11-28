@@ -71,7 +71,8 @@ public class UpdateExtensionsFromCfeToolTest {
     }
 
     /** @param belongs проект расширения принадлежит базе: без своей связи или связан с ней (L2) */
-    private IExtensionProject extensionProject(String projectName, String extensionName, boolean belongs) {
+    private IExtensionProject extensionProject(String projectName, String extensionName, boolean belongs)
+            throws Exception {
         IExtensionProject ext = mock(IExtensionProject.class);
         IProject p = mock(IProject.class);
         when(p.getName()).thenReturn(projectName);
@@ -104,11 +105,13 @@ public class UpdateExtensionsFromCfeToolTest {
         InOrder order = inOrder(ops, updater);
         order.verify(ops).loadExtension(eq(project), eq(ib), eq(sklad), eq("Beta_Склад"), any());
         order.verify(ops).applyExtension(eq(project), eq(ib), eq("Beta_Склад"), any());
+        order.verify(ops).clearExtensionProtections(eq(project), eq(ib), eq("Beta_Склад"), any());
         order.verify(updater).update(eq(skladProject.getProject()), eq(ib), anyBoolean(), any());
         order.verify(ops).loadExtension(eq(project), eq(ib), eq(fresh), eq("Новое"), any());
         List<Map<String, Object>> results = results(job);
         assertEquals("OK", results.get(0).get("status"));
         assertEquals(true, results.get(0).get("projectUpdated"));
+        assertEquals(Map.of("safeMode", false, "unsafeActionProtection", false), results.get(0).get("extensionProtections"));
         assertEquals("WARNING", results.get(1).get("status"));
         assertTrue(String.valueOf(results.get(1).get("message")).contains("создайте пустой проект"));
     }
@@ -481,6 +484,20 @@ public class UpdateExtensionsFromCfeToolTest {
      * конфигурации базы. Подсказка: name должно совпадать с собственным именем расширения; что делать с оставшимся.
      */
     @Test
+    public void appliedExtensionIsKeptWhenProtectionCheckFails() throws Exception {
+        Path file = tmp.newFile("Audit.cfe").toPath();
+        doThrow(new ToolException("флаги не подтверждены")).when(ops)
+            .clearExtensionProtections(any(), any(), eq("Audit"), any());
+        McpJob job = job(tool().call(Map.of("project", "Beta", "updateProjects", false,
+            "extensions", List.of(Map.of("file", file.toString())))));
+        Map<String, Object> r = results(job).get(0);
+        assertEquals(true, r.get("applied"));
+        assertEquals("FAILED", r.get("status"));
+        assertFalse(r.containsKey("extensionProtections"));
+        verify(ops, never()).deleteExtension(any(), any(), any(), any());
+    }
+
+    @Test
     public void applyFails_extensionNameClash_hintsAboutName() throws Exception {
         UpdateExtensionsFromCfeTool tool = tool();
         Path file = tmp.newFile("SmokeCopy.cfe").toPath();
@@ -498,5 +515,199 @@ public class UpdateExtensionsFromCfeToolTest {
         assertTrue(text, text.contains("собственным именем расширения"));
         assertTrue(text, text.contains("'SmokeCopy'"));
         assertTrue(text, text.contains("удалите его в конфигураторе"));
+    }
+
+    // ---- T15 (dep.F2): сбой не оставляет заготовку расширения -----------------------------------------------
+
+    private Map<String, Object> failedItem(Path file) {
+        return Map.of("project", "Beta", "extensions", List.of(Map.of("file", file.toString())));
+    }
+
+    /** Расширения не было до вызова, сбой применения оставил заготовку: она удалена, и это подтверждено перечитыванием. */
+    @Test
+    public void failedLoad_newExtension_removedAfter() throws Exception {
+        UpdateExtensionsFromCfeTool tool = tool();
+        Path cfe = tmp.newFile("Новое.cfe").toPath();
+        when(ops.listExtensions(any(), any(), any()))
+            .thenReturn(List.of("Старое"))
+            .thenReturn(List.of("Старое", "Новое"))
+            .thenReturn(List.of("Старое"));
+        org.mockito.Mockito.doThrow(new ToolException("ошибка: загрузка расширения Новое — формат не тот"))
+            .when(ops).loadExtension(any(), any(), any(), eq("Новое"), any());
+
+        McpJob job = job(tool.call(failedItem(cfe)));
+
+        assertEquals(JobStatus.FAILED, job.status());
+        Map<String, Object> r = results(job).get(0);
+        assertEquals("FAILED", r.get("status"));
+        assertEquals("stub-removed", r.get("cleanup"));
+        String message = String.valueOf(r.get("message"));
+        assertTrue(message, message.contains("формат не тот"));
+        assertTrue(message, message.contains("удалена из базы"));
+        verify(ops).deleteExtension(eq(project), eq(ib), eq("Новое"), any());
+        verify(ops, never()).applyExtension(any(), any(), any(), any());
+    }
+
+    @Test
+    public void failedApply_newExtension_removedAfter() throws Exception {
+        UpdateExtensionsFromCfeTool tool = tool();
+        Path cfe = tmp.newFile("Новое.cfe").toPath();
+        when(ops.listExtensions(any(), any(), any()))
+            .thenReturn(List.of())
+            .thenReturn(List.of("Новое"))
+            .thenReturn(List.of());
+        org.mockito.Mockito.doThrow(new ToolException("ошибка: применение расширения Новое — отказ"))
+            .when(ops).applyExtension(any(), any(), eq("Новое"), any());
+
+        McpJob job = job(tool.call(failedItem(cfe)));
+
+        assertEquals("stub-removed", results(job).get(0).get("cleanup"));
+        verify(ops).deleteExtension(eq(project), eq(ib), eq("Новое"), any());
+    }
+
+    /** Расширение уже было в базе: чужое не удаляется, даже если загрузка поверх него упала. */
+    @Test
+    public void failedLoad_existingExtension_kept() throws Exception {
+        UpdateExtensionsFromCfeTool tool = tool();
+        Path cfe = tmp.newFile("Новое.cfe").toPath();
+        when(ops.listExtensions(any(), any(), any())).thenReturn(List.of("новое"));
+        org.mockito.Mockito.doThrow(new ToolException("ошибка: загрузка расширения Новое — отказ"))
+            .when(ops).loadExtension(any(), any(), any(), eq("Новое"), any());
+
+        McpJob job = job(tool.call(failedItem(cfe)));
+
+        Map<String, Object> r = results(job).get(0);
+        assertEquals("FAILED", r.get("status"));
+        assertEquals("existed-before-kept", r.get("cleanup"));
+        assertTrue(String.valueOf(r.get("message")), String.valueOf(r.get("message")).contains("оставлено как есть"));
+        verify(ops, never()).deleteExtension(any(), any(), any(), any());
+    }
+
+    /** Удалить не вышло: сбой не замалчивается, исходная причина сохранена, состояние названо. */
+    @Test
+    public void removalFailure_isReportedHonestly() throws Exception {
+        UpdateExtensionsFromCfeTool tool = tool();
+        Path cfe = tmp.newFile("Новое.cfe").toPath();
+        when(ops.listExtensions(any(), any(), any()))
+            .thenReturn(List.of())
+            .thenReturn(List.of("Новое"));
+        org.mockito.Mockito.doThrow(new ToolException("ошибка: загрузка расширения Новое — исходный сбой"))
+            .when(ops).loadExtension(any(), any(), any(), eq("Новое"), any());
+        org.mockito.Mockito.doThrow(new ToolException("база занята сеансом"))
+            .when(ops).deleteExtension(any(), any(), eq("Новое"), any());
+
+        McpJob job = job(tool.call(failedItem(cfe)));
+
+        Map<String, Object> r = results(job).get(0);
+        assertEquals("FAILED", r.get("status"));
+        assertEquals("stub-removal-failed", r.get("cleanup"));
+        String message = String.valueOf(r.get("message"));
+        assertTrue(message, message.contains("исходный сбой"));
+        assertTrue(message, message.contains("убрать не удалось"));
+        assertTrue(message, message.contains("база занята сеансом"));
+    }
+
+    /** Удаление «прошло», но перечитанный список всё ещё содержит расширение: не выдаётся за успех. */
+    @Test
+    public void removalNotConfirmedByRereading_isReported() throws Exception {
+        UpdateExtensionsFromCfeTool tool = tool();
+        Path cfe = tmp.newFile("Новое.cfe").toPath();
+        when(ops.listExtensions(any(), any(), any()))
+            .thenReturn(List.of())
+            .thenReturn(List.of("Новое"))
+            .thenReturn(List.of("Новое"));
+        org.mockito.Mockito.doThrow(new ToolException("ошибка: загрузка расширения Новое — сбой"))
+            .when(ops).loadExtension(any(), any(), any(), eq("Новое"), any());
+
+        McpJob job = job(tool.call(failedItem(cfe)));
+
+        Map<String, Object> r = results(job).get(0);
+        assertEquals("stub-removal-failed", r.get("cleanup"));
+        assertTrue(String.valueOf(r.get("message")), String.valueOf(r.get("message")).contains("не удалена"));
+    }
+
+    /** Список «до» получить не удалось: ничего не удаляется, об этом сказано. */
+    @Test
+    public void listBeforeFails_nothingDeleted_andSaid() throws Exception {
+        UpdateExtensionsFromCfeTool tool = tool();
+        Path cfe = tmp.newFile("Новое.cfe").toPath();
+        when(ops.listExtensions(any(), any(), any())).thenThrow(new ToolException("агент не отвечает"));
+        org.mockito.Mockito.doThrow(new ToolException("ошибка: загрузка расширения Новое — сбой"))
+            .when(ops).loadExtension(any(), any(), any(), eq("Новое"), any());
+
+        McpJob job = job(tool.call(failedItem(cfe)));
+
+        Map<String, Object> r = results(job).get(0);
+        assertEquals("FAILED", r.get("status"));
+        assertEquals("not-attempted", r.get("cleanup"));
+        String message = String.valueOf(r.get("message"));
+        assertTrue(message, message.contains("агент не отвечает"));
+        assertTrue(message, message.contains("не удалялось"));
+        verify(ops, never()).deleteExtension(any(), any(), any(), any());
+    }
+
+    @Test
+    public void successfulLoad_deletesNothing() throws Exception {
+        UpdateExtensionsFromCfeTool tool = tool();
+        Path cfe = tmp.newFile("Новое.cfe").toPath();
+
+        McpJob job = job(tool.call(failedItem(cfe)));
+
+        assertEquals("WARNING", results(job).get(0).get("status"));
+        verify(ops, never()).deleteExtension(any(), any(), any(), any());
+        assertEquals(null, results(job).get(0).get("cleanup"));
+    }
+
+    /** Список "до" вернул null: как сбой, удаления нет. */
+    @Test
+    public void listBeforeNull_nothingDeleted() throws Exception {
+        UpdateExtensionsFromCfeTool tool = tool();
+        Path cfe = tmp.newFile("Новое.cfe").toPath();
+        when(ops.listExtensions(any(), any(), any())).thenReturn(null);
+        org.mockito.Mockito.doThrow(new ToolException("ошибка: загрузка расширения Новое — сбой"))
+            .when(ops).loadExtension(any(), any(), any(), eq("Новое"), any());
+
+        McpJob job = job(tool.call(failedItem(cfe)));
+
+        assertEquals("not-attempted", results(job).get(0).get("cleanup"));
+        verify(ops, never()).deleteExtension(any(), any(), any(), any());
+    }
+
+    /** Список "сейчас" не получен: удаления нет, состояние названо. */
+    @Test
+    public void listNowFails_nothingDeleted() throws Exception {
+        UpdateExtensionsFromCfeTool tool = tool();
+        Path cfe = tmp.newFile("Новое.cfe").toPath();
+        when(ops.listExtensions(any(), any(), any()))
+            .thenReturn(List.of("Старое"))
+            .thenThrow(new ToolException("агент не отвечает"));
+        org.mockito.Mockito.doThrow(new ToolException("ошибка: загрузка расширения Новое — сбой"))
+            .when(ops).loadExtension(any(), any(), any(), eq("Новое"), any());
+
+        McpJob job = job(tool.call(failedItem(cfe)));
+
+        Map<String, Object> r = results(job).get(0);
+        assertEquals("stub-removal-failed", r.get("cleanup"));
+        assertTrue(String.valueOf(r.get("message")), String.valueOf(r.get("message")).contains("агент не отвечает"));
+        verify(ops, never()).deleteExtension(any(), any(), any(), any());
+    }
+
+    /** Отмена посреди загрузки: cleanup=not-attempted с причиной, результат сохранён. */
+    @Test
+    public void cancelledDuringLoad_recordsNotAttempted() throws Exception {
+        UpdateExtensionsFromCfeTool tool = tool();
+        Path cfe = tmp.newFile("Новое.cfe").toPath();
+        when(ops.listExtensions(any(), any(), any())).thenReturn(List.of());
+        org.mockito.Mockito.doAnswer(inv -> {
+            ((org.eclipse.core.runtime.IProgressMonitor) inv.getArgument(4)).setCanceled(true);
+            throw new ToolException("ошибка: загрузка расширения Новое — прервано");
+        }).when(ops).loadExtension(any(), any(), any(), eq("Новое"), any());
+
+        McpJob job = job(tool.call(failedItem(cfe)));
+
+        Map<String, Object> r = results(job).get(0);
+        assertEquals("not-attempted", r.get("cleanup"));
+        assertTrue(String.valueOf(r.get("message")), String.valueOf(r.get("message")).contains("отменено"));
+        verify(ops, never()).deleteExtension(any(), any(), any(), any());
     }
 }

@@ -77,7 +77,25 @@ public class TypeStringParser {
         for (String s : arr) {
             out.add(parseOne(s));
         }
+        requireBoundedStringInComposite(java.util.Arrays.asList(arr));
         return out;
+    }
+
+    /**
+     * Строка без длины допустима только как единственный тип: в составном типе платформа требует ограничить
+     * длину ({@code String(N)}). Неограниченная строка среди нескольких типов ломает объект при загрузке.
+     */
+    public static void requireBoundedStringInComposite(List<String> typeExprs) throws ToolException {
+        if (typeExprs == null || typeExprs.size() < 2) {
+            return;
+        }
+        for (String t : typeExprs) {
+            if (t != null && ("String".equals(t.trim()) || "String(0)".equals(t.trim()))) {
+                throw new ToolException("composite type with unbounded 'String': give the string a length, "
+                    + "for example String(100); a string without length is allowed only as the sole type. "
+                    + "Nothing was written");
+            }
+        }
     }
 
     private static ToolException bad(String s) {

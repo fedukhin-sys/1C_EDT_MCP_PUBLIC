@@ -17,6 +17,12 @@ import static org.mockito.Mockito.when;
 
 import com._1c.g5.v8.dt.platform.services.core.dump.IExternalObjectDumper;
 import java.nio.file.Files;
+import java.nio.charset.StandardCharsets;
+import java.io.ByteArrayInputStream;
+import org.eclipse.core.resources.IFolder;
+import org.eclipse.core.resources.IResource;
+import com._1c.g5.v8.dt.platform.services.core.dump.IExternalObjectRestorer;
+import ru.fedukhin.edt.mcp.tools.md.internal.ExternalObjectImporter;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
@@ -51,7 +57,16 @@ public class BuildExternalObjectToolTest {
     private IExternalObjectDumper               dumper;
     private ExternalObjectBuilder.ObjectResolver resolver;
     private Path                                outFile;
+    private Path                                dumpFile;
     private EObject                             externalObject;
+    private static final String OBJECT_DIR = "src/ExternalDataProcessors/Печать";
+    private ru.fedukhin.edt.mcp.tools.quality.internal.ModelReadiness readiness;
+    private boolean declaredForm;
+    private boolean formOnDisk;
+    private boolean htmlTemplate;
+    private boolean sourceModule = true;
+    private String exportCode = "Процедура ПриОткрытии(Отказ)\nКонецПроцедуры";
+    private IExternalObjectRestorer restorer;
 
     /**
      * Собирает инструмент на моках. {@code markers} — что вернёт MarkerReader;
@@ -74,6 +89,7 @@ public class BuildExternalObjectToolTest {
         if (producesEpf) {
             doAnswer(inv -> {
                 Path target = inv.getArgument(2);
+                dumpFile = target;
                 Files.createDirectories(target.getParent());
                 Files.writeString(target, "epf-bytes");
                 return null;
@@ -82,17 +98,49 @@ public class BuildExternalObjectToolTest {
 
         IWorkspaceRoot root = root();
         return new BuildExternalObjectTool(() -> root, markerReader,
-            new ExternalObjectBuilder(dumper, resolver));
+            new ExternalObjectBuilder(dumper, resolver), () -> new ExternalObjectImporter(restorer, null, project -> { throw new AssertionError("Импорт в проект не ожидается"); }), readiness);
     }
 
-    private IWorkspaceRoot root() {
+    private IWorkspaceRoot root() throws Exception {
         IFile mdoFile = mock(IFile.class);
+        String xml = "<ExternalDataProcessor><name>Печать</name>" +
+            (declaredForm ? "<forms><name>Форма</name></forms>" : "") + (htmlTemplate ? "<templates><name>Справка</name></templates>" : "") + "</ExternalDataProcessor>";
+        when(mdoFile.getContents()).thenAnswer(inv -> new ByteArrayInputStream(xml.getBytes(StandardCharsets.UTF_8)));
         when(mdoFile.exists()).thenReturn(true);
         IProject project = mock(IProject.class);
         when(project.exists()).thenReturn(true);
         when(project.isOpen()).thenReturn(true);
         when(project.getName()).thenReturn("ВнешниеОбработки");
         when(project.getFile("src/ExternalDataProcessors/Печать/Печать.mdo")).thenReturn(mdoFile);
+        IFile objectModule = mock(IFile.class);
+        when(project.getFile(OBJECT_DIR + "/ObjectModule.bsl")).thenReturn(objectModule);
+        if (htmlTemplate) {
+            IFolder template = mock(IFolder.class);
+            IFile document = mock(IFile.class);
+            when(project.getFolder(OBJECT_DIR + "/Templates/Справка")).thenReturn(template);
+            when(template.exists()).thenReturn(true);
+            when(template.members()).thenReturn(new IResource[]{document});
+            when(document.getName()).thenReturn("Template.htmldoc");
+            when(document.getContents()).thenAnswer(inv -> new ByteArrayInputStream(
+                "<doc><pages lang='ru'/></doc>".getBytes(StandardCharsets.UTF_8)));
+        }
+        IFolder forms = mock(IFolder.class);
+        when(project.getFolder(OBJECT_DIR + "/Forms")).thenReturn(forms);
+        when(forms.exists()).thenReturn(formOnDisk);
+        if (formOnDisk) {
+            IFolder form = mock(IFolder.class);
+            when(forms.members()).thenReturn(new IResource[]{form});
+            when(form.getName()).thenReturn("Форма");
+            IFile layout = mock(IFile.class);
+            when(form.getFile("Form.oform")).thenReturn(mock(IFile.class));
+            when(form.getFile("Form.form")).thenReturn(layout);
+            when(layout.exists()).thenReturn(true);
+            IFile module = mock(IFile.class);
+            when(form.getFile("Module.bsl")).thenReturn(module);
+            when(module.exists()).thenReturn(sourceModule);
+            when(module.getContents()).thenAnswer(inv -> new ByteArrayInputStream(
+                "Процедура ПриОткрытии(Отказ)\nКонецПроцедуры".getBytes(StandardCharsets.UTF_8)));
+        }
         IWorkspaceRoot root = mock(IWorkspaceRoot.class);
         when(root.getProject("ВнешниеОбработки")).thenReturn(project);
         return root;
@@ -106,6 +154,89 @@ public class BuildExternalObjectToolTest {
             "outPath", outFile.toString()));
     }
 
+    @Test public void pendingChecksRefuseExport() throws Exception {
+        readiness = mock(ru.fedukhin.edt.mcp.tools.quality.internal.ModelReadiness.class);
+        var tool = toolFor(List.of(), true);
+        var e = org.junit.Assert.assertThrows(ToolException.class, () -> call(tool));
+        assertTrue(e.getMessage().contains("modelReady"));
+        verify(dumper, never()).dump(any(), any(), any(), any());
+    }
+
+    @Test public void mdoFormMissingOnDisk_refused() throws Exception {
+        declaredForm = true;
+        var tool = toolFor(List.of(), true);
+        var e = org.junit.Assert.assertThrows(ToolException.class, () -> call(tool));
+        assertTrue(e.getMessage(), e.getMessage().contains("Форма"));
+        verify(dumper, never()).dump(any(), any(), any(), any());
+    }
+
+    private BuildExternalObjectTool verifiedTool(boolean exportModule) throws Exception {
+        declaredForm = true;
+        formOnDisk = true;
+        restorer = mock(IExternalObjectRestorer.class);
+        doAnswer(inv -> {
+            Path tmp = inv.getArgument(2);
+            String manifest = """
+                <MetaDataObject><ExternalDataProcessor><Properties><Name>Печать</Name></Properties>
+                <ChildObjects><Form>Форма</Form></ChildObjects></ExternalDataProcessor></MetaDataObject>
+                """;
+            if (htmlTemplate) {
+                manifest = manifest.replace("</ChildObjects>", "<Template>Справка</Template></ChildObjects>");
+                Files.createDirectories(tmp.resolve("Templates/Справка/Ext"));
+                Files.writeString(tmp.resolve("Templates/Справка.xml"), "<MetaDataObject/>");
+                Files.writeString(tmp.resolve("Templates/Справка/Ext/Template.xml"), "<HTMLDocument/>");
+            }
+            Files.writeString(tmp.resolveSibling(tmp.getFileName() + ".xml"), manifest);
+            Path ext = Files.createDirectories(tmp.resolve("Forms/Форма/Ext/Form"));
+            Files.writeString(ext.getParent().resolve("Form.xml"), "<Form/>");
+            Files.writeString(tmp.resolve("Forms/Форма.xml"), "<MetaDataObject/>");
+            if (exportModule) Files.writeString(ext.resolve("Module.bsl"), exportCode);
+            return null;
+        }).when(restorer).restore(any(), any(), any(), any());
+        return toolFor(List.of(), true);
+    }
+
+    private Map<?, ?> verifyBuild(BuildExternalObjectTool tool) throws Exception {
+        return (Map<?, ?>) tool.call(Map.of("project", "ВнешниеОбработки", "fqn", "ExternalDataProcessor.Печать",
+            "outPath", outFile.toString(), "verify", true));
+    }
+
+    @Test public void verify_returnsComposition() throws Exception {
+        var composition = (Map<?, ?>) verifyBuild(verifiedTool(true)).get("composition");
+        assertEquals(List.of(Map.of("name", "Форма", "type", "managed", "hasModule", true)), composition.get("forms"));
+        verify(restorer).restore(any(), eq(dumpFile), any(), any());
+    }
+
+    @Test public void verify_formWithoutModule_flagged() throws Exception {
+        var tool = verifiedTool(false);
+        Files.writeString(outFile, "предыдущий файл");
+        var e = org.junit.Assert.assertThrows(ToolException.class, () -> verifyBuild(tool));
+        assertTrue(e.getMessage(), e.getMessage().contains("Module.bsl"));
+        assertEquals("предыдущий файл", Files.readString(outFile));
+    }
+
+    @Test public void verify_missingHtmlPageRefused() throws Exception {
+        htmlTemplate = true;
+        var tool = verifiedTool(true);
+        var e = org.junit.Assert.assertThrows(ToolException.class, () -> verifyBuild(tool));
+        assertTrue(e.getMessage(), e.getMessage().contains("ru.html"));
+        assertFalse(Files.exists(outFile));
+    }
+
+    @Test public void verify_staleModuleRefused() throws Exception {
+        sourceModule = false;
+        var tool = verifiedTool(true);
+        var e = org.junit.Assert.assertThrows(ToolException.class, () -> verifyBuild(tool));
+        assertTrue(e.getMessage(), e.getMessage().contains("Module.bsl"));
+    }
+
+    @Test public void verify_bomOnlyModuleRefused() throws Exception {
+        exportCode = "\uFEFF\r\n";
+        var tool = verifiedTool(true);
+        var e = org.junit.Assert.assertThrows(ToolException.class, () -> verifyBuild(tool));
+        assertTrue(e.getMessage(), e.getMessage().contains("Module.bsl"));
+    }
+
     // --- happy path -------------------------------------------------------
 
     @Test
@@ -114,23 +245,28 @@ public class BuildExternalObjectToolTest {
 
         assertEquals(outFile.toString(), result.get("epfPath"));
         assertEquals("ExternalDataProcessor.Печать", result.get("fqn"));
+        assertEquals(Files.size(outFile), result.get("sizeBytes"));
+        assertEquals(Files.getLastModifiedTime(outFile).toInstant().toString(), result.get("modifiedAt"));
+        assertEquals(64, result.get("sha256").toString().length());
         verify(resolver).resolve(any(IProject.class), eq("ExternalDataProcessor.Печать"));
-        verify(dumper).dump(any(IProject.class), eq(externalObject), eq(outFile),
+        verify(dumper).dump(any(IProject.class), eq(externalObject), eq(dumpFile),
             any(IProgressMonitor.class));
     }
 
     /**
-     * Файл мог остаться от прошлой сборки: без удаления «dump отработал вхолостую»
-     * выглядел бы как успех.
+     * Прежний файл не удаляется до сборки: dump пишет во временный {@code .part}, а цель
+     * остаётся на месте (T73). Если dump ничего не создал — это ошибка, прежний файл цел.
      */
     @Test
-    public void staleOutputFile_isRemovedBeforeDump() throws Exception {
+    public void previousFile_isKeptWhileDumpRuns_andOnSilentFailure() throws Exception {
         BuildExternalObjectTool tool = toolFor(List.of(), false);
         Files.createDirectories(outFile.getParent());
         Files.writeString(outFile, "старый epf");
 
         doAnswer(inv -> {
-            assertFalse("прошлый .epf обязан быть удалён до dump", Files.exists(outFile));
+            assertTrue("прежний .epf обязан жить до подмены", Files.exists(outFile));
+            Path target = inv.getArgument(2);
+            assertFalse("dump обязан писать не в цель", target.equals(outFile));
             return null;
         }).when(dumper).dump(any(), any(), any(), any());
 
@@ -140,6 +276,7 @@ public class BuildExternalObjectToolTest {
         } catch (ToolException expected) {
             assertTrue(expected.getMessage(), expected.getMessage().contains("не создан"));
         }
+        assertEquals("старый epf", Files.readString(outFile));
     }
 
     // --- precheck ---------------------------------------------------------
@@ -159,6 +296,29 @@ public class BuildExternalObjectToolTest {
         }
 
         verify(dumper, never()).dump(any(), any(), any(), any());
+    }
+
+    /** {@code force=true}: сборка идёт мимо блокеров, обойдённые маркеры перечислены в ответе. */
+    @Test
+    public void force_bypassesBlockers_listsThem() throws Exception {
+        BuildExternalObjectTool tool = toolFor(
+            List.of(new CheckMarker("m1", "ВнешниеОбработки", "", 12, "error", "BslEditor",
+                "edt", "Ожидается выражение", null)), true);
+
+        @SuppressWarnings("unchecked")
+        Map<String, Object> result = (Map<String, Object>) tool.call(Map.of(
+            "project", "ВнешниеОбработки",
+            "fqn",     "ExternalDataProcessor.Печать",
+            "outPath", outFile.toString(),
+            "force",   true));
+
+        assertEquals(outFile.toString(), result.get("epfPath"));
+        @SuppressWarnings("unchecked")
+        List<String> bypassed = (List<String>) result.get("bypassedMarkers");
+        assertEquals(1, bypassed.size());
+        assertTrue(bypassed.get(0), bypassed.get(0).contains("Ожидается выражение"));
+        verify(dumper).dump(any(IProject.class), eq(externalObject), eq(dumpFile),
+            any(IProgressMonitor.class));
     }
 
     /**
@@ -357,9 +517,40 @@ public class BuildExternalObjectToolTest {
         assertEquals(Boolean.FALSE, schema.get("additionalProperties"));
         @SuppressWarnings("unchecked")
         Map<String, Object> props = (Map<String, Object>) schema.get("properties");
-        assertEquals(List.of("project", "fqn", "outPath", "timeoutSeconds"),
+        assertEquals(List.of("project", "fqn", "outPath", "timeoutSeconds", "force", "verify"),
             List.copyOf(props.keySet()));
         assertFalse("служебная ИБ больше не параметр: её даёт ассоциация проекта",
             props.containsKey("serviceInfobase"));
+    }
+
+    /** Живой факт: отказ EDT о приложении; предусловие названо, текст EDT сохранён. */
+    @Test
+    public void noDevelopingApplication_preconditionExplained() throws Exception {
+        BuildExternalObjectTool tool = toolFor(List.of(), false);
+        doThrow(new org.eclipse.core.runtime.CoreException(org.eclipse.core.runtime.Status.error(
+            "Не найдено разрабатываемых приложений информационной базы для проекта \"Base\", поэтому...")))
+            .when(dumper).dump(any(), any(), any(), any());
+        try {
+            call(tool);
+            fail("ожидался отказ");
+        } catch (ToolException expected) {
+            assertTrue(expected.getMessage(), expected.getMessage().contains("Не найдено разрабатываемых приложений"));
+            assertTrue(expected.getMessage(), expected.getMessage().contains("Предусловие"));
+            assertTrue(expected.getMessage(), expected.getMessage().contains("associate_infobase"));
+        }
+    }
+
+    @Test
+    public void noDevelopingApplication_englishText_preconditionExplained() throws Exception {
+        BuildExternalObjectTool tool = toolFor(List.of(), false);
+        doThrow(new org.eclipse.core.runtime.CoreException(org.eclipse.core.runtime.Status.error(
+            "There are no developing infobase applications for the project \"Base\", so...")))
+            .when(dumper).dump(any(), any(), any(), any());
+        try {
+            call(tool);
+            fail("ожидался отказ");
+        } catch (ToolException expected) {
+            assertTrue(expected.getMessage(), expected.getMessage().contains("Предусловие"));
+        }
     }
 }

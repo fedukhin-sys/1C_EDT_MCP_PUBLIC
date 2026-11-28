@@ -6,6 +6,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import ru.fedukhin.edt.mcp.core.api.ToolProperty;
 import ru.fedukhin.edt.mcp.core.api.IMcpTool;
 import ru.fedukhin.edt.mcp.core.api.ToolException;
 import ru.fedukhin.edt.mcp.tools.debug.internal.DebugArgs;
@@ -29,6 +30,8 @@ import ru.fedukhin.edt.mcp.tools.debug.internal.EvaluationService;
  */
 public class SetVariableTool implements IMcpTool {
 
+    @Override public boolean destructive() { return true; }
+
     private static final int TIMEOUT_SECONDS = 30;
 
     private final DebugSessionRegistry registry;
@@ -49,10 +52,10 @@ public class SetVariableTool implements IMcpTool {
     @Override public Map<String, Object> inputSchema() {
         Map<String, Object> str = new LinkedHashMap<>(); str.put("type", "string");
         Map<String, Object> properties = new LinkedHashMap<>();
-        properties.put("debugSessionId", new LinkedHashMap<>(str));
-        properties.put("frameId", new LinkedHashMap<>(str));
-        properties.put("variableName", new LinkedHashMap<>(str));
-        properties.put("valueExpression", new LinkedHashMap<>(str));
+        properties.put("debugSessionId", ToolProperty.described(new LinkedHashMap<>(str), "Identifier of the active EDT debug session"));
+        properties.put("frameId", ToolProperty.described(new LinkedHashMap<>(str), "Identifier of the suspended stack frame"));
+        properties.put("variableName", ToolProperty.described(new LinkedHashMap<>(str), "Name of the variable in the selected frame"));
+        properties.put("valueExpression", Map.of("type", "string", "description", "Evaluate the BSL expression and assign its value in the selected frame"));
         Map<String, Object> schema = new LinkedHashMap<>();
         schema.put("type", "object");
         schema.put("properties", properties);
@@ -83,4 +86,8 @@ public class SetVariableTool implements IMcpTool {
 
     /** Поле error приходит от debug-движка и содержит фрагменты значений базы. */
     @Override public boolean returnsInfobaseData() { return true; }
+
+    @Override public String privacyInfobaseKey(Map<String, Object> args) {
+        return DebugArgs.sessionInfobaseKey(registry, args);
+    }
 }

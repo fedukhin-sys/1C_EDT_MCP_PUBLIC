@@ -8,15 +8,15 @@ import java.util.Set;
 import java.util.function.Supplier;
 import org.eclipse.core.resources.IFile;
 import org.eclipse.core.resources.IProject;
-import org.eclipse.core.resources.IResource;
 import org.eclipse.core.resources.IWorkspaceRoot;
 import org.eclipse.core.resources.ResourcesPlugin;
-import org.eclipse.core.runtime.CoreException;
-import org.eclipse.core.runtime.NullProgressMonitor;
+import ru.fedukhin.edt.mcp.core.api.ToolProperty;
 import ru.fedukhin.edt.mcp.core.api.IMcpTool;
+import ru.fedukhin.edt.mcp.core.api.PostWriteMarkers;
 import ru.fedukhin.edt.mcp.core.api.ToolException;
 import ru.fedukhin.edt.mcp.tools.md.internal.MdObjectRegistry;
 import ru.fedukhin.edt.mcp.tools.md.internal.MdoFileEditor;
+import ru.fedukhin.edt.mcp.tools.md.internal.BmSyncWaiter;
 
 /**
  * {@code add_tabular_section} — добавляет inline TabularSection в parent
@@ -30,12 +30,14 @@ import ru.fedukhin.edt.mcp.tools.md.internal.MdoFileEditor;
  */
 public final class AddTabularSectionTool implements IMcpTool {
 
+    @Override public boolean readOnly() { return false; }
+
     /**
      * Kind'ы с табличными частями. Имя папки — из {@link MdObjectRegistry#folderName};
      * здесь только «у кого вообще есть ТЧ» (у регистров и перечислений их нет).
      */
     static final Set<String> KINDS_WITH_TABULAR_SECTIONS = Set.of(
-            "Catalog", "Document", "BusinessProcess", "Task",
+            "Catalog", "Document", "DataProcessor", "Report", "BusinessProcess", "Task",
             "ChartOfAccounts", "ChartOfCalculationTypes", "ChartOfCharacteristicTypes");
 
     private final Supplier<IWorkspaceRoot> rootSupplier;
@@ -53,17 +55,17 @@ public final class AddTabularSectionTool implements IMcpTool {
 
     @Override public String name()        { return "add_tabular_section"; }
     @Override public String description() {
-        return "Add a TabularSection to a parent MdObject (Catalog/Document/BusinessProcess/Task/ChartOfX). "
-             + "Columns are added via add_tabular_section_attribute.";
+        return "Add a metadata tabular section. Add columns with add_tabular_section_attribute.";
     }
 
     @Override
     public Map<String, Object> inputSchema() {
         Map<String, Object> str = Map.of("type", "string");
         Map<String, Object> props = new LinkedHashMap<>();
-        props.put("project",  str);
-        props.put("ownerFqn", str);
-        props.put("name",     str);
+        props.put("waitMarkers", PostWriteMarkers.option());
+        props.put("project",  ToolProperty.described(str, "EDT workspace project name"));
+        props.put("ownerFqn", ToolProperty.described(str, "Fully qualified metadata owner name"));
+        props.put("name",     ToolProperty.described(str, "Name of the metadata item"));
         Map<String, Object> schema = new LinkedHashMap<>();
         schema.put("type", "object");
         schema.put("properties", props);
@@ -100,8 +102,7 @@ public final class AddTabularSectionTool implements IMcpTool {
         // пишет .mdo напрямую через FS bypass'я workspace cache. Без refreshLocal
         // следующий вызов после create_md_object получит mdoFile.exists()=false
         // даже если файл реально на диске (Stage 1.9.0 smoke 2026-05-18 показал).
-        try { project.refreshLocal(IResource.DEPTH_INFINITE, new NullProgressMonitor()); }
-        catch (CoreException ignored) { /* best-effort */ }
+        BmSyncWaiter.refresh(project);
 
         String mdoPath = "src/" + folder + "/" + ownerName + "/" + ownerName + ".mdo";
         IFile mdoFile = project.getFile(mdoPath);
@@ -116,6 +117,7 @@ public final class AddTabularSectionTool implements IMcpTool {
         result.put("tabularSectionFqn", ownerFqn + ".TabularSection." + tsName);
         result.put("name",              tsName);
         result.put("mdoPath",           mdoPath);
+        if (Boolean.TRUE.equals(args.get("waitMarkers"))) PostWriteMarkers.collect(mdoFile, result);
         return result;
     }
 

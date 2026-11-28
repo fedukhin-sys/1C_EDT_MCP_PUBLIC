@@ -5,6 +5,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import ru.fedukhin.edt.mcp.core.api.ToolProperty;
 import ru.fedukhin.edt.mcp.core.api.IMcpTool;
 import ru.fedukhin.edt.mcp.core.api.ToolException;
 import ru.fedukhin.edt.mcp.tools.debug.internal.DebugArgs;
@@ -15,6 +16,8 @@ import ru.fedukhin.edt.mcp.tools.debug.internal.DebugSessionRegistry;
 
 /** {@code debug_step} — step a thread (over / into / out); blocks until the step completes or times out. */
 public class DebugStepTool implements IMcpTool {
+
+    @Override public boolean destructive() { return true; }
 
     private final DebugSessionRegistry registry;
 
@@ -37,10 +40,10 @@ public class DebugStepTool implements IMcpTool {
         Map<String, Object> timeout = new LinkedHashMap<>();
         timeout.put("type", "integer"); timeout.put("minimum", 1); timeout.put("maximum", 300);
         Map<String, Object> properties = new LinkedHashMap<>();
-        properties.put("debugSessionId", new LinkedHashMap<>(str));
-        properties.put("threadId", new LinkedHashMap<>(str));
-        properties.put("kind", kind);
-        properties.put("timeoutSeconds", timeout);
+        properties.put("debugSessionId", ToolProperty.described(new LinkedHashMap<>(str), "Identifier of the active EDT debug session"));
+        properties.put("threadId", ToolProperty.described(new LinkedHashMap<>(str), "Identifier of the suspended debugger thread"));
+        properties.put("kind", ToolProperty.described(kind, "Debugger step direction"));
+        properties.put("timeoutSeconds", ToolProperty.described(timeout, "Overall operation timeout in seconds"));
         Map<String, Object> schema = new LinkedHashMap<>();
         schema.put("type", "object");
         schema.put("properties", properties);
@@ -63,5 +66,12 @@ public class DebugStepTool implements IMcpTool {
         };
         DebugSession session = registry.require(id);
         return DebugJson.stateToMap(session.step(threadId, kind, timeoutSeconds));
+    }
+
+    /** Имя потока и {@code location.method} приходят из живого сеанса: это канал данных базы. */
+    @Override public boolean returnsInfobaseData() { return true; }
+
+    @Override public String privacyInfobaseKey(Map<String, Object> args) {
+        return DebugArgs.sessionInfobaseKey(registry, args);
     }
 }

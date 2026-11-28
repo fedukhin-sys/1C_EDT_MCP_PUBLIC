@@ -7,15 +7,15 @@ import java.util.Map;
 import java.util.function.Supplier;
 import org.eclipse.core.resources.IFile;
 import org.eclipse.core.resources.IProject;
-import org.eclipse.core.resources.IResource;
 import org.eclipse.core.resources.IWorkspaceRoot;
 import org.eclipse.core.resources.ResourcesPlugin;
-import org.eclipse.core.runtime.CoreException;
-import org.eclipse.core.runtime.NullProgressMonitor;
+import ru.fedukhin.edt.mcp.core.api.ToolProperty;
 import ru.fedukhin.edt.mcp.core.api.IMcpTool;
+import ru.fedukhin.edt.mcp.core.api.PostWriteMarkers;
 import ru.fedukhin.edt.mcp.core.api.ToolException;
 import ru.fedukhin.edt.mcp.tools.md.internal.MdObjectRegistry;
 import ru.fedukhin.edt.mcp.tools.md.internal.MdoFileEditor;
+import ru.fedukhin.edt.mcp.tools.md.internal.BmSyncWaiter;
 
 /**
  * {@code add_tabular_section_attribute} — добавляет column в существующую
@@ -27,6 +27,8 @@ import ru.fedukhin.edt.mcp.tools.md.internal.MdoFileEditor;
  * Date, Boolean, CatalogRef.X, DocumentRef.X, EnumRef.X, etc.
  */
 public final class AddTabularSectionAttributeTool implements IMcpTool {
+
+    @Override public boolean readOnly() { return false; }
 
     private final Supplier<IWorkspaceRoot> rootSupplier;
     private final MdoFileEditor            editor;
@@ -43,18 +45,18 @@ public final class AddTabularSectionAttributeTool implements IMcpTool {
 
     @Override public String name()        { return "add_tabular_section_attribute"; }
     @Override public String description() {
-        return "Add a column (attribute) to an existing TabularSection. "
-             + "tsFqn = 'Kind.Owner.TabularSection.Name'. Type examples: String(50), CatalogRef.X.";
+        return "Add a typed column to Kind.Owner.TabularSection.Name.";
     }
 
     @Override
     public Map<String, Object> inputSchema() {
         Map<String, Object> str = Map.of("type", "string");
         Map<String, Object> props = new LinkedHashMap<>();
-        props.put("project", str);
-        props.put("tsFqn",   str);
-        props.put("name",    str);
-        props.put("type",    str);
+        props.put("waitMarkers", PostWriteMarkers.option());
+        props.put("project", ToolProperty.described(str, "EDT workspace project name"));
+        props.put("tsFqn",   ToolProperty.described(str, "Fully qualified tabular section name"));
+        props.put("name",    ToolProperty.described(str, "Name of the metadata item"));
+        props.put("type",    ToolProperty.described(str, "1C type expression"));
         Map<String, Object> schema = new LinkedHashMap<>();
         schema.put("type", "object");
         schema.put("properties", props);
@@ -92,8 +94,7 @@ public final class AddTabularSectionAttributeTool implements IMcpTool {
             throw new ToolException("project '" + projectName + "' not found or not open");
         }
 
-        try { project.refreshLocal(IResource.DEPTH_INFINITE, new NullProgressMonitor()); }
-        catch (CoreException ignored) { /* best-effort */ }
+        BmSyncWaiter.refresh(project);
 
         String mdoPath = "src/" + folder + "/" + ownerName + "/" + ownerName + ".mdo";
         IFile mdoFile = project.getFile(mdoPath);
@@ -109,6 +110,7 @@ public final class AddTabularSectionAttributeTool implements IMcpTool {
         result.put("name",    colName);
         result.put("type",    type);
         result.put("mdoPath", mdoPath);
+        if (Boolean.TRUE.equals(args.get("waitMarkers"))) PostWriteMarkers.collect(mdoFile, result);
         return result;
     }
 

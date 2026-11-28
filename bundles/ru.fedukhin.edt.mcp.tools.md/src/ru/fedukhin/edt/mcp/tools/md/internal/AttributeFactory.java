@@ -199,7 +199,7 @@ public final class AttributeFactory {
      * <p>Primitive types (BOOLEAN, DATE) и REF-типы требуют {@code IEObjectTypeContainer} для
      * наполнения {@code getTypes()} — отложено, реализуется в smoke step 6 при необходимости.
      */
-    private static TypeDescription buildTypeDescription(List<ParsedType> types) {
+    static TypeDescription buildTypeDescription(List<ParsedType> types) {
         TypeDescription td = McoreFactory.eINSTANCE.createTypeDescription();
         if (types == null) {
             return td;

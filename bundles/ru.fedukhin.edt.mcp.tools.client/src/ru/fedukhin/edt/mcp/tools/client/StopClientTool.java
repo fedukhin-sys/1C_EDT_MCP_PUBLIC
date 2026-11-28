@@ -6,12 +6,15 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import ru.fedukhin.edt.mcp.core.api.ToolProperty;
 import ru.fedukhin.edt.mcp.core.api.IMcpTool;
 import ru.fedukhin.edt.mcp.core.api.ToolException;
 import ru.fedukhin.edt.mcp.tools.client.internal.ClientProcessRegistry;
 import ru.fedukhin.edt.mcp.tools.client.internal.ClientProcessRegistry.ClientSession;
 
 public class StopClientTool implements IMcpTool {
+
+    @Override public boolean destructive() { return true; }
 
     private final ClientProcessRegistry registry;
 
@@ -29,9 +32,10 @@ public class StopClientTool implements IMcpTool {
         Map<String, Object> timeout = new LinkedHashMap<>();
         timeout.put("type", "integer"); timeout.put("minimum", 1); timeout.put("maximum", 60);
         Map<String, Object> properties = new LinkedHashMap<>();
-        properties.put("sessionId", sessionId);
+        properties.put("sessionId", ToolProperty.described(sessionId, "Identifier of a running 1C client session"));
+        force.put("description", "Permit forced termination of the client process");
         properties.put("force", force);
-        properties.put("gracefulTimeoutSeconds", timeout);
+        properties.put("gracefulTimeoutSeconds", ToolProperty.described(timeout, "Seconds to wait for a graceful exit"));
         Map<String, Object> schema = new LinkedHashMap<>();
         schema.put("type", "object");
         schema.put("properties", properties);

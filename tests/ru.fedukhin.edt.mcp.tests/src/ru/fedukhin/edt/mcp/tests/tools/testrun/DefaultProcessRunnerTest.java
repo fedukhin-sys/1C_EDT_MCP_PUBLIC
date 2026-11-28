@@ -105,6 +105,32 @@ public class DefaultProcessRunnerTest {
         assertFalse("процесс обязан быть убит", runner.started.isAlive());
     }
 
+    @Test public void interruptedWaitJoinsOwnedProcessBeforeReturning() throws Exception {
+        var runner = new SpyingRunner(20);
+        var waiting = new java.util.concurrent.CountDownLatch(1);
+        Thread worker = new Thread(() -> {
+            try {
+                runner.run(List.of("ping", "-n", "30", "127.0.0.1"), Map.of(), 60,
+                    () -> { waiting.countDown(); return null; });
+            } catch (InterruptedException expected) {
+                Thread.currentThread().interrupt();
+            } catch (Exception failure) {
+                throw new AssertionError(failure);
+            }
+        });
+        worker.start();
+        try {
+            assertTrue(waiting.await(5, TimeUnit.SECONDS));
+            worker.interrupt();
+            worker.join(5000);
+            assertFalse(worker.isAlive());
+            assertFalse(runner.started.isAlive());
+        } finally {
+            worker.interrupt();
+            if (runner.started != null && runner.started.isAlive()) runner.started.destroyForcibly();
+        }
+    }
+
     @Test
     public void watch_processExitsByItself_notKilled() throws Exception {
         RunOutcome outcome = new DefaultProcessRunner(100).run(List.of("cmd", "/c", "echo", "hi"),

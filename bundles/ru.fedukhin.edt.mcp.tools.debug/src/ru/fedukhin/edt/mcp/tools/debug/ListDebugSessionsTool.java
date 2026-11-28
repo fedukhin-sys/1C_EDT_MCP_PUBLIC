@@ -13,6 +13,8 @@ import ru.fedukhin.edt.mcp.tools.debug.internal.DebugSessionRegistry;
 /** {@code list_debug_sessions} — list active debug sessions (prunes terminated ones). */
 public class ListDebugSessionsTool implements IMcpTool {
 
+    @Override public boolean readOnly() { return true; }
+
     private final DebugSessionRegistry registry;
 
     @Inject

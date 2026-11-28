@@ -32,9 +32,19 @@ public final class QualityJson {
         out.put("line",      m.line());
         out.put("severity",  m.severity());
         out.put("checkId",   m.checkId());
+        if (m.code() != null) out.put("code", m.code());
+        if (m.rawSeverity() != null) out.put("rawSeverity", m.rawSeverity());
+        out.put("syntaxError", m.syntaxError());
+        if (m.createdAt() != null) out.put("createdAt", m.createdAt());
+        out.put("stale", m.stale());
         out.put("source",    m.source());
         out.put("message",   m.message());
         if (m.issueType() != null) out.put("issueType", m.issueType());
+        MarkerClassifier.Classified c = MarkerClassifier.classify(m);
+        out.put("category",     c.category().wire());
+        out.put("blocksCompile", c.blocksCompile());
+        out.put("blocksDeploy", c.blocksDeploy());
+        out.put("blocksBuild", c.blocksBuild());
         return out;
     }
 
@@ -55,6 +65,7 @@ public final class QualityJson {
         m.put("major",    s.major());
         m.put("minor",    s.minor());
         m.put("trivial",  s.trivial());
+        m.put("compileBlockers", s.compileBlockers());
         return m;
     }
 
@@ -63,5 +74,45 @@ public final class QualityJson {
         List<Map<String, Object>> out = new ArrayList<>();
         for (CheckMarker m : markers) out.add(checkMarkerToMap(m));
         return out;
+    }
+
+    /** Предел {@code limit} по умолчанию и максимальный: ответ не должен раздувать контекст клиента. */
+    public static final int DEFAULT_LIMIT = 500;
+    public static final int MAX_LIMIT = 5000;
+
+    /**
+     * Кладёт в {@code out} маркеры постранично: сначала блокирующие компиляцию (иначе срез
+     * {@code limit} мог бы отрезать самое важное), порядок внутри группы сохраняется.
+     * {@code summary} считается по всем маркерам, а не по странице.
+     *
+     * @param summaryOnly {@code true} - только счётчики ({@code byCategory}, {@code summary}), без списка
+     */
+    public static void putPage(Map<String, Object> out, List<CheckMarker> all, int limit, int offset,
+                               boolean summaryOnly) {
+        List<CheckMarker> ordered = new ArrayList<>(all.size());
+        for (CheckMarker m : all) if (MarkerClassifier.classify(m).blocksCompile()) ordered.add(m);
+        for (CheckMarker m : all) if (!MarkerClassifier.classify(m).blocksCompile()) ordered.add(m);
+
+        Map<String, Integer> byCategory = new LinkedHashMap<>();
+        for (CheckMarker m : ordered) byCategory.merge(MarkerClassifier.classify(m).category().wire(), 1, Integer::sum);
+
+        out.put("total", ordered.size());
+        int stale = 0;
+        for (CheckMarker m : ordered) if (m.stale()) stale++;
+        out.put("staleMarkers", stale);
+        out.put("byCategory", byCategory);
+        if (summaryOnly) {
+            out.put("markers", List.of());
+            out.put("offset", offset);
+            out.put("limit", limit);
+            return;
+        }
+        int from = Math.min(offset, ordered.size());
+        int to = (int) Math.min((long) from + limit, ordered.size());
+        out.put("markers", markersToList(ordered.subList(from, to)));
+        out.put("offset", offset);
+        out.put("limit", limit);
+        out.put("truncated", to < ordered.size());
+        if (to < ordered.size()) out.put("nextOffset", to);
     }
 }

@@ -8,17 +8,18 @@ import java.util.Set;
 import java.util.function.Supplier;
 import org.eclipse.core.resources.IFile;
 import org.eclipse.core.resources.IProject;
-import org.eclipse.core.resources.IResource;
 import org.eclipse.core.resources.IWorkspaceRoot;
 import org.eclipse.core.resources.ResourcesPlugin;
-import org.eclipse.core.runtime.CoreException;
-import org.eclipse.core.runtime.NullProgressMonitor;
+import ru.fedukhin.edt.mcp.core.api.ToolProperty;
 import ru.fedukhin.edt.mcp.core.api.IMcpTool;
+import ru.fedukhin.edt.mcp.core.api.PostWriteMarkers;
 import ru.fedukhin.edt.mcp.core.api.ToolException;
+import ru.fedukhin.edt.mcp.tools.md.internal.MdNames;
 import ru.fedukhin.edt.mcp.tools.md.internal.MdObjectRegistry;
 import ru.fedukhin.edt.mcp.tools.md.internal.MdoFileEditor;
 import ru.fedukhin.edt.mcp.tools.md.internal.ParsedType;
 import ru.fedukhin.edt.mcp.tools.md.internal.TypeStringParser;
+import ru.fedukhin.edt.mcp.tools.md.internal.BmSyncWaiter;
 
 /**
  * {@code add_attribute} — добавляет attribute/dimension/resource к MdObject.
@@ -31,6 +32,8 @@ import ru.fedukhin.edt.mcp.tools.md.internal.TypeStringParser;
  * т.к. для REF-типов Dimension она писала пустой {@code <type/>} (Bug #2).
  */
 public final class AddAttributeTool implements IMcpTool {
+
+    @Override public boolean readOnly() { return false; }
 
     /** Register-kinds — для них роль обязательна и определяет XML-tag. */
     private static final Set<String> REGISTER_KINDS =
@@ -56,27 +59,34 @@ public final class AddAttributeTool implements IMcpTool {
     }
 
     @Override public String name()        { return "add_attribute"; }
+
+    @Override
+    public String unknownArgumentHint(String argumentName) {
+        return ("synonym".equals(argumentName) || "comment".equals(argumentName))
+            ? "add_attribute не записывает synonym/comment: после создания задайте их через set_md_property"
+            : null;
+    }
     @Override public String description() {
-        return "Add an attribute/dimension/resource to an MdObject. "
-             + "To set synonym/comment on the new attribute, call set_md_property afterwards.";
+        return "Add an attribute, dimension or resource. Set captions with set_md_property.";
     }
 
     /**
      * {@code synonym}/{@code comment} здесь НЕ объявлены намеренно: они были в схеме, но
      * {@link #call} их никогда не читал — клиент передавал значения и молча их терял.
      * Рабочий путь — {@code set_md_property} (умеет synonym/comment на
-     * Attribute/Dimension/Resource через BM). Если аргументы всё же пришли — не глотаем
-     * молча, а возвращаем warning в результате.
+     * Attribute/Dimension/Resource через BM). Если аргументы всё же пришли, ArgumentGuard отказывает
+     * на неизвестное имя ещё до вызова, а {@link #unknownArgumentHint} называет рабочий путь.
      */
     @Override
     public Map<String, Object> inputSchema() {
         Map<String, Object> strType = Map.of("type", "string");
         Map<String, Object> props = new LinkedHashMap<>();
-        props.put("project", strType);
-        props.put("fqn",     strType);
-        props.put("name",    strType);
-        props.put("type",    Map.of());
-        props.put("role",    strType);
+        props.put("waitMarkers", PostWriteMarkers.option());
+        props.put("project", ToolProperty.described(strType, "EDT workspace project name"));
+        props.put("fqn",     ToolProperty.described(strType, "Fully qualified metadata name"));
+        props.put("name",    ToolProperty.described(strType, "Name of the metadata item"));
+        props.put("type",    ToolProperty.described(Map.of(), "1C type expression"));
+        props.put("role",    ToolProperty.described(strType, "Attribute role, such as a dimension or resource"));
         Map<String, Object> schema = new LinkedHashMap<>();
         schema.put("type", "object");
         schema.put("properties", props);
@@ -138,6 +148,9 @@ public final class AddAttributeTool implements IMcpTool {
         }
 
         List<String> typeExprList = collectTypeExpressions(typeArg, parsed);
+        // Составной тип с неограниченной строкой отказ до записи; ссылка на объект, которого нет в проекте, предупреждение.
+        TypeStringParser.requireBoundedStringInComposite(typeExprList);
+        MdNames.warnUnresolvedRefs(project, registry, typeExprList);
         String effectiveRole;
         if (REGISTER_KINDS.contains(kind)) {
             if (role == null) {
@@ -158,16 +171,18 @@ public final class AddAttributeTool implements IMcpTool {
                     new MdoFileEditor.MdAttributeSpec(name, typeExprList));
             effectiveRole = "Attribute";
         }
+        mdoEditor.warnIfNotInModel(project, fqn, switch (effectiveRole) {
+            case "Dimension" -> "getDimensions";
+            case "Resource" -> "getResources";
+            default -> "getAttributes";
+        }, name);
 
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("fqn",           fqn);
         result.put("attributeName", name);
         result.put("role",          effectiveRole);
         result.put("type",          typeArg);
-        if (args.get("synonym") != null || args.get("comment") != null) {
-            result.put("warning", "add_attribute does not write synonym/comment — the arguments "
-                + "were ignored. Set them with set_md_property on '" + fqn + "." + name + "'.");
-        }
+        if (Boolean.TRUE.equals(args.get("waitMarkers"))) PostWriteMarkers.collect(mdoFile, result);
         return result;
     }
 
@@ -181,8 +196,7 @@ public final class AddAttributeTool implements IMcpTool {
         long sleep = 50L;
         IFile file;
         while (true) {
-            try { project.refreshLocal(IResource.DEPTH_INFINITE, new NullProgressMonitor()); }
-            catch (CoreException ignored) { /* best-effort */ }
+            BmSyncWaiter.refresh(project);
             file = project.getFile(relPath);
             if (file != null && file.exists()) return file;
             long remaining = deadline - System.currentTimeMillis();

@@ -24,6 +24,8 @@ import ru.fedukhin.edt.mcp.tools.infobase.internal.ToolArgs;
  */
 public class UpdateProjectFromInfobaseTool implements IMcpTool {
 
+    @Override public boolean destructive() { return true; }
+
     static final int DEFAULT_TIMEOUT_MINUTES = 180;
 
     private final InfobaseTargets targets;
@@ -45,30 +47,19 @@ public class UpdateProjectFromInfobaseTool implements IMcpTool {
     @Override public String name() { return "update_project_from_infobase"; }
 
     @Override public String description() {
-        return "Pull the configuration of the associated infobase INTO the project: project content is "
-            + "replaced with the infobase version. Configuration or extension projects only. Before the pull the "
-            + "tool closes EDT's designer agent session on the infobase and resets EDT's quick «infobase "
-            + "unchanged» check, so that EDT compares the infobase with the project even if the infobase was "
-            + "changed outside EDT (.dt or .cfe load, designer); if either step fails, a «no changes» result "
-            + "carries a warning with the reason. Refuses while the "
-            + "project has changes not deployed to the infobase, or EDT has no synchronization state for it "
-            + "(e.g. a new project), unless discardProjectChanges=true. discardProjectChanges=true is a full "
-            + "replacement: the whole configuration is exported from the infobase, and whatever the infobase "
-            + "does not have is deleted from the project; if EDT still answers «no changes», the result says the "
-            + "project was not replaced. Runs as a background job: returns jobId, poll get_job_status. Requires "
-            + "1C:EDT 2026.1+.";
+        return "Pull the infobase into the EDT project (2026.1+). Refuses while the project has changes not "
+            + "deployed to the infobase, or EDT has no synchronization state for it (e.g. a new project), "
+            + "unless discardProjectChanges=true. Full replacement deletes objects absent from the infobase. "
+            + "Poll get_job_status.";
     }
 
     @Override public Map<String, Object> inputSchema() {
         return SchemaBuilder.object()
             .string("project", "Project to update: configuration or extension", true)
-            .string("infobase", "Infobase name; default is the project's default associated infobase (an extension "
-                + "project without its own association uses its parent configuration's infobase)", false)
+            .string("infobase", "An unbound extension uses its parent configuration's infobase.", false)
             .string("user", "Infobase user for the designer; saved to EDT access settings of the infobase", false)
             .string("password", "Password of the infobase user", false)
-            .bool("discardProjectChanges", "Full replacement: export the whole configuration from the infobase and "
-                + "delete from the project whatever the infobase does not have, even if the project has changes not "
-                + "deployed to the infobase or no synchronization state yet (a new project)")
+            .bool("discardProjectChanges", "Replace local sources, deleting objects absent from the infobase.")
             .bool("allowForeignInfobase", "Allow an infobase the project is not associated with")
             .integer("timeoutMinutes", "Job time limit, minutes (default 180)", 1, 1440)
             .build();

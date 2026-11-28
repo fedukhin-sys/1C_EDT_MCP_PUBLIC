@@ -58,6 +58,7 @@ public class AddEnumValueToolTest {
 
     private AddEnumValueTool toolFor(String mdoXml) throws Exception {
         mdoFile = mock(IFile.class);
+        when(mdoFile.getFullPath()).thenReturn(new org.eclipse.core.runtime.Path("/P/src/Enums/E/E.mdo"));
         when(mdoFile.exists()).thenReturn(true);
         when(mdoFile.getContents()).thenAnswer(inv ->
             new ByteArrayInputStream(mdoXml.getBytes(StandardCharsets.UTF_8)));

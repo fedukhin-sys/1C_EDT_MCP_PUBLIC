@@ -1,0 +1,215 @@
+# Реестр рефлексивного доступа плагина к API EDT.
+#
+# Собран по коду bundles/*/src: вызовы getMethod / getDeclaredMethod / loadClass / Class.forName
+# со строковым именем и FQN-литералы com._1c.* / com.e1c.*. Читает scripts/check-edt-api.py:
+# нехватка из этого файла НЕ считается поломкой (код ловит NoSuchMethodException / ClassNotFoundException /
+# LinkageError и отвечает понятным отказом), в отчёте она помечена «закрыто рефлексией».
+# Нехватка типа из обычного `import` в реестр не попадает и всегда настоящая поломка.
+#
+# Формат строки: <директива> <значение>   (после значения — необязательный комментарий через два пробела)
+#   class  <fqn>          класс, загружаемый по имени (Class.forName / loadClass); вложенные — через $
+#   method <fqn>#<имя>    метод/поле класса, вызываемое рефлексией (проверяется только имя, не сигнатура)
+#   internal <fqn>#<имя>  как method, но для внутреннего члена с фолбэком «API нет»: при живом классе нехватка - ПОЛОМКА,
+#                          иначе переименование в EDT молча дало бы фолбэк. Нет самого класса (старая ветка) - не поломка
+#   field  <fqn>#<имя>    то же для поля: проверяется именно поле, а не метод с тем же именем
+#   dyn    <пакет>.*#<имя>   получатель неизвестен статически (obj.getClass().getMethod(...)), проверяется,
+#                          что имя есть хотя бы в одном классе пакета в бандле
+#   bundle <symbolic-name>  бандл EDT, чей идентификатор плагин использует строкой
+#   lazy   <Файл.java>    класс плагина, чьи импорты API EDT резолвятся лениво (class-литералы и вызовы только в телах
+#                          методов, класс в Guice не биндится) и вызываются лишь после проверки доступности API:
+#                          нехватка типа, импортируемого ТОЛЬКО такими файлами, не поломка. Основание в коде -
+#                          javadoc HeadlessInfobaseChangesResolver и тест ProjectFromInfobaseUpdaterLinkageTest.
+#   id     <строка>       идентификатор EDT (тип запуска, атрибут конфигурации, природа проекта):
+#                          не класс, не проверяется; перечислен, чтобы сканер литералов не считал его пропуском
+# Строки с # в начале — комментарии.
+
+# --- Класс по имени: внутренние и версионно-хрупкие классы ---
+class com._1c.g5.v8.dt.internal.platform.services.core.runtimes.execution.DesignerSessionOperationSupport$IConnectionAction
+class com._1c.g5.v8.dt.internal.platform.services.core.runtimes.execution.DesignerAgentConnection
+internal com._1c.g5.v8.dt.internal.platform.services.core.runtimes.execution.DesignerAgentConnection#getSession
+internal com._1c.g5.v8.dt.internal.platform.services.core.runtimes.execution.DesignerSessionOperationSupport#execInExistingDesignerSession
+field com._1c.g5.v8.dt.platform.services.core.runtimes.execution.impl.DesignerSessionThickClientLauncher#designerSessionOperationSupport
+class com._1c.g5.v8.dt.core.model.IModelEditingSupport  гейт редактируемости, EditGate; нет на ветке: разрешить с предупреждением
+class com._1c.g5.v8.dt.core.model.EditingMode
+class com._1c.g5.v8.dt.internal.core.V8CorePlugin
+class com._1c.g5.v8.dt.platform.services.core.infobases.IInfobaseAssociationContextProvider  контекст (git-ветка) связей проекта с базами, BranchContext; нет на ветке: контекст по умолчанию
+bundle com._1c.g5.v8.dt.core
+class com._1c.g5.v8.dt.common.StringUtils  правило имени 1С, MdNames; нет на ветке: собственная реализация
+method com._1c.g5.v8.dt.common.StringUtils#isValidName
+bundle com._1c.g5.v8.dt.common
+method com.google.inject.Injector#getInstance  EditGate: вызов рефлексией, Guice у ядра может быть другой сборки
+method com._1c.g5.v8.dt.platform.services.core.infobases.IInfobaseAssociationContextProvider#get
+method com._1c.g5.v8.dt.core.model.IModelEditingSupport#canEdit
+method com._1c.g5.v8.dt.core.model.IModelEditingSupport#canDelete
+internal com._1c.g5.v8.dt.internal.core.V8CorePlugin#getDefault
+internal com._1c.g5.v8.dt.internal.core.V8CorePlugin#getInjector
+class com._1c.g5.v8.dt.internal.debug.core.model.breakpoints.BslExceptionBreakpoint
+class com.e1c.g5.dt.applications.IApplicationManager
+class com.e1c.g5.dt.applications.IApplicationType
+class com.e1c.g5.dt.internal.applications.infobases.InfobaseApplication
+class com._1c.g5.v8.dt.internal.platform.services.core.infobases.sync.InfobaseSynchronizationManager$ProjectSynchronizationStateUpdateScheduler$SynchronizationStateUpdateJob
+class com._1c.g5.v8.dt.metadata.mdclass.RegisterWriteMode
+
+# --- Ленивые классы API v2 синхронизации (EDT 2026.x; на core 18-21 SyncV2.UNAVAILABLE отказывает до загрузки) ---
+lazy HeadlessInfobaseChangesResolver.java
+lazy SyncV2.java
+
+# --- Снимок синхронизации: UUID Configuration для режима загрузки деплоя (EdtSyncSnapshot.previous) ---
+class com._1c.g5.v8.dt.internal.platform.services.core.infobases.sync.v2.InfobaseSynchronizationStateStore
+method com._1c.g5.v8.dt.internal.platform.services.core.infobases.sync.v2.InfobaseSyncState#getConfigurationUUID
+internal com._1c.g5.v8.dt.internal.platform.services.core.infobases.sync.v2.InfobaseSynchronizationStateManagerDelegate#calculateStoreProject
+internal com._1c.g5.v8.dt.internal.platform.services.core.infobases.sync.v2.InfobaseSynchronizationStateManagerDelegate#findProjectInfobaseSynchronizationStateHolder
+internal com._1c.g5.v8.dt.internal.platform.services.core.infobases.sync.v2.InfobaseSynchronizationStateManagerDelegate#resolveInfobaseSsStoreLocation
+field com._1c.g5.v8.dt.internal.platform.services.core.infobases.sync.v2.InfobaseSynchronizationStateManagerDelegate#configDumpInfoParser
+field com._1c.g5.v8.dt.internal.platform.services.core.infobases.sync.v2.InfobaseSynchronizationStateManagerDelegate#lock
+field com._1c.g5.v8.dt.internal.platform.services.core.infobases.sync.v2.InfobaseSynchronizationStateManagerDelegate#closed
+field com._1c.g5.v8.dt.internal.platform.services.core.infobases.sync.v2.InfobaseSynchronizationStateManagerDelegate#dtProjectManager
+field com._1c.g5.v8.dt.internal.platform.services.core.infobases.sync.v2.InfobaseSynchronizationStateManagerDelegate#resourceStoreManager
+field com._1c.g5.v8.dt.internal.platform.services.core.infobases.sync.v2.InfobaseSynchronizationStateManagerDelegate$ProjectInfobaseSynchronizationStateHolder#state
+field com._1c.g5.v8.dt.internal.platform.services.core.infobases.sync.v2.InfobaseSynchronizationStateManagerDelegate$ProjectInfobaseSynchronizationStateHolder#synchronizationStore
+
+# --- Бандлы по идентификатору ---
+bundle com._1c.g5.v8.dt.platform.services.core  квалификатор настройки fullUpdateOnIncrementalFailureEnabled, FullLoadFallback
+bundle com.e1c.g5.dt.applications.infobases
+
+# --- Идентификаторы EDT (строки, не классы) ---
+id com._1c.g5.v8.dt.platform.services.core.runtimeType.EnterprisePlatform
+id com._1c.g5.v8.dt.launching.core.RuntimeClient
+id com._1c.g5.v8.dt.debug.core.LocalRuntime
+id com._1c.g5.v8.dt.debug.core.ATTR_PROJECT_NAME
+id com._1c.g5.v8.dt.debug.core.ATTR_APPLICATION_ID
+id com._1c.g5.v8.dt.debug.core.ATTR_RUNTIME_INSTALLATION
+id com._1c.g5.v8.dt.launching.core.ATTR_CLIENT_TYPE
+id com._1c.g5.v8.dt.launching.core.ATTR_CLIENT_AUTO_SELECT
+id com._1c.g5.v8.dt.launching.core.ATTR_LAUNCH_USER_NAME
+id com._1c.g5.v8.dt.launching.core.ATTR_LAUNCH_USER_PASSWORD
+id com._1c.g5.v8.dt.launching.core.ATTR_LAUNCH_OS_INFOBASE_ACCESS
+id com.e1c.g5.dt.applications.type.infobase
+id com._1c.g5.v8.dt.core.V8ExtensionNature
+id com.e1c.v8codestyle.bsl
+id com.e1c.v8codestyle
+id com.e1c.dt.check.md
+id com.e1c.dt.check
+id com.e1c.g5.v8.dt.bsl.check
+id com.e1c.g5.v8.dt.check.checks
+id com._1c.g5.v8.dt.
+id com.e1c.g5.v8.dt.
+id com.e1c.g5.dt.
+
+# --- Методы с известным владельцем ---
+# Синхронизация с базой: IInfobaseSynchronizationManager (InfobaseDeployer, SyncStateProbe) —
+# изменения сигнатур между ветками, ЕДИНСТВЕННЫЙ допустимый путь вызова — рефлексия.
+method com._1c.g5.v8.dt.platform.services.core.infobases.sync.IInfobaseSynchronizationManager#isConnected
+method com._1c.g5.v8.dt.platform.services.core.infobases.sync.IInfobaseSynchronizationManager#updateInfobase
+method com._1c.g5.v8.dt.platform.services.core.infobases.sync.IInfobaseSynchronizationManager#reloadInfobase
+method com._1c.g5.v8.dt.platform.services.core.infobases.sync.IInfobaseSynchronizationManager#getEqualityState
+method com._1c.g5.v8.dt.platform.services.core.infobases.sync.IInfobaseChangesResolver#resolveInfobaseChanges
+# v2: SyncV2.delegateOf / markEdtSynchronized — сервис отдаёт делегат, делегат принимает forceEdtSynchronization.
+method com._1c.g5.v8.dt.internal.platform.services.core.infobases.sync.v2.InfobaseSynchronizationStateManager#getDelegate
+method com._1c.g5.v8.dt.internal.platform.services.core.infobases.sync.v2.InfobaseSynchronizationStateManagerDelegate#forceEdtSynchronization
+# Состояние синхронизации (EdtSyncSnapshot / EdtSyncStateRecheck): getters InfobaseSyncState и хранилища.
+method com._1c.g5.v8.dt.internal.platform.services.core.infobases.sync.v2.InfobaseSynchronizationStateStore#readState
+method com._1c.g5.v8.dt.internal.platform.services.core.infobases.sync.v2.InfobaseSynchronizationStateStore#writeEdtSyncrhonizationState
+method com._1c.g5.v8.dt.internal.platform.services.core.infobases.sync.v2.InfobaseSynchronizationStateStore#getMainPlatformResourceVersionsPath
+method com._1c.g5.v8.dt.internal.platform.services.core.infobases.sync.v2.InfobaseSynchronizationStateStore#getExtensionPlatformResourceVersionsPath
+method com._1c.g5.v8.dt.internal.platform.services.core.infobases.sync.v2.InfobaseSyncState#getExtensionSyncStates
+method com._1c.g5.v8.dt.internal.platform.services.core.infobases.sync.v2.InfobaseSyncState#getEdtResourceMetadata
+method com._1c.g5.v8.dt.internal.platform.services.core.infobases.sync.v2.InfobaseSyncState#getTimestamp
+method com._1c.g5.v8.dt.internal.platform.services.core.infobases.sync.v2.InfobaseSyncState#getPlatformResourceVersions
+method com._1c.g5.v8.dt.internal.platform.services.core.infobases.sync.v2.InfobaseSyncState#getGenerationId
+method com._1c.g5.v8.dt.core.resource.EdtResourceMetadata#getSignature
+# Реестр приложений EDT (EdtApplicationState).
+method com.e1c.g5.dt.applications.IApplicationManager#getApplicationTypes
+method com.e1c.g5.dt.applications.IApplicationManager#getUpdateState
+method com.e1c.g5.dt.applications.IApplicationType#getId
+
+# Фабрика модели метаданных: create<Вид>() по имени вида (MdObjectFactory, AttributeFactory, CreateFormTool).
+method com._1c.g5.v8.dt.metadata.mdclass.MdClassFactory#createCatalog
+method com._1c.g5.v8.dt.metadata.mdclass.MdClassFactory#createDocument
+method com._1c.g5.v8.dt.metadata.mdclass.MdClassFactory#createInformationRegister
+method com._1c.g5.v8.dt.metadata.mdclass.MdClassFactory#createAccumulationRegister
+method com._1c.g5.v8.dt.metadata.mdclass.MdClassFactory#createConstant
+method com._1c.g5.v8.dt.metadata.mdclass.MdClassFactory#createEnum
+method com._1c.g5.v8.dt.metadata.mdclass.MdClassFactory#createCommonModule
+method com._1c.g5.v8.dt.metadata.mdclass.MdClassFactory#createRole
+method com._1c.g5.v8.dt.metadata.mdclass.MdClassFactory#createSubsystem
+method com._1c.g5.v8.dt.metadata.mdclass.MdClassFactory#createDataProcessor
+method com._1c.g5.v8.dt.metadata.mdclass.MdClassFactory#createReport
+method com._1c.g5.v8.dt.metadata.mdclass.MdClassFactory#createBusinessProcess
+method com._1c.g5.v8.dt.metadata.mdclass.MdClassFactory#createTask
+method com._1c.g5.v8.dt.metadata.mdclass.MdClassFactory#createChartOfAccounts
+method com._1c.g5.v8.dt.metadata.mdclass.MdClassFactory#createChartOfCalculationTypes
+method com._1c.g5.v8.dt.metadata.mdclass.MdClassFactory#createChartOfCharacteristicTypes
+method com._1c.g5.v8.dt.metadata.mdclass.MdClassFactory#createExchangePlan
+method com._1c.g5.v8.dt.metadata.mdclass.MdClassFactory#createDocumentJournal
+method com._1c.g5.v8.dt.metadata.mdclass.MdClassFactory#createCommonForm
+method com._1c.g5.v8.dt.metadata.mdclass.MdClassFactory#createCommonPicture
+method com._1c.g5.v8.dt.metadata.mdclass.MdClassFactory#createCatalogAttribute
+method com._1c.g5.v8.dt.metadata.mdclass.MdClassFactory#createDocumentAttribute
+method com._1c.g5.v8.dt.metadata.mdclass.MdClassFactory#createCatalogForm
+method com._1c.g5.v8.dt.metadata.mdclass.MdClassFactory#createDocumentForm
+method com._1c.g5.v8.dt.metadata.mdclass.MdClassFactory#createDataProcessorForm
+method com._1c.g5.v8.dt.metadata.mdclass.MdClassFactory#createReportForm
+method com._1c.g5.v8.dt.metadata.mdclass.MdClassFactory#createInformationRegisterForm
+method com._1c.g5.v8.dt.metadata.mdclass.MdClassFactory#createAccumulationRegisterForm
+method com._1c.g5.v8.dt.metadata.mdclass.RegisterWriteMode#get
+method com._1c.g5.v8.dt.metadata.mdclass.RegisterWriteMode#getByName
+
+# --- Динамический получатель (EMF-объект, класс известен только во время работы) ---
+# Модель метаданных: com._1c.g5.v8.dt.metadata.mdclass (бандл com._1c.g5.v8.dt.metadata)
+dyn com._1c.g5.v8.dt.metadata.mdclass.*#getName
+dyn com._1c.g5.v8.dt.metadata.mdclass.*#setName
+dyn com._1c.g5.v8.dt.metadata.mdclass.*#getSynonym
+dyn com._1c.g5.v8.dt.metadata.mdclass.*#getComment
+dyn com._1c.g5.v8.dt.metadata.mdclass.*#setComment
+dyn com._1c.g5.v8.dt.metadata.mdclass.*#setUuid
+dyn com._1c.g5.v8.dt.metadata.mdclass.*#setThisNode
+dyn com._1c.g5.v8.dt.metadata.mdclass.*#setWriteMode
+dyn com._1c.g5.v8.dt.metadata.mdclass.*#getAttributes
+dyn com._1c.g5.v8.dt.metadata.mdclass.*#getDimensions
+dyn com._1c.g5.v8.dt.metadata.mdclass.*#getResources
+dyn com._1c.g5.v8.dt.metadata.mdclass.*#getTabularSections
+dyn com._1c.g5.v8.dt.metadata.mdclass.*#getEnumValues
+dyn com._1c.g5.v8.dt.metadata.mdclass.*#getForms
+dyn com._1c.g5.v8.dt.metadata.mdclass.*#getType
+dyn com._1c.g5.v8.dt.metadata.mdclass.*#getCatalogs
+dyn com._1c.g5.v8.dt.metadata.mdclass.*#getDocuments
+dyn com._1c.g5.v8.dt.metadata.mdclass.*#getInformationRegisters
+dyn com._1c.g5.v8.dt.metadata.mdclass.*#getAccumulationRegisters
+dyn com._1c.g5.v8.dt.metadata.mdclass.*#getConstants
+dyn com._1c.g5.v8.dt.metadata.mdclass.*#getEnums
+dyn com._1c.g5.v8.dt.metadata.mdclass.*#getCommonModules
+dyn com._1c.g5.v8.dt.metadata.mdclass.*#getCommonForms
+dyn com._1c.g5.v8.dt.metadata.mdclass.*#getCommonPictures
+dyn com._1c.g5.v8.dt.metadata.mdclass.*#getRoles
+dyn com._1c.g5.v8.dt.metadata.mdclass.*#getSubsystems
+dyn com._1c.g5.v8.dt.metadata.mdclass.*#getDataProcessors
+dyn com._1c.g5.v8.dt.metadata.mdclass.*#getReports
+dyn com._1c.g5.v8.dt.metadata.mdclass.*#getBusinessProcesses
+dyn com._1c.g5.v8.dt.metadata.mdclass.*#getTasks
+dyn com._1c.g5.v8.dt.metadata.mdclass.*#getChartsOfAccounts
+dyn com._1c.g5.v8.dt.metadata.mdclass.*#getChartsOfCalculationTypes
+dyn com._1c.g5.v8.dt.metadata.mdclass.*#getChartsOfCharacteristicTypes
+dyn com._1c.g5.v8.dt.metadata.mdclass.*#getExchangePlans
+dyn com._1c.g5.v8.dt.metadata.mdclass.*#getDocumentJournals
+dyn com._1c.g5.v8.dt.metadata.mdclass.*#setClientManagedApplication
+dyn com._1c.g5.v8.dt.metadata.mdclass.*#setServerCall
+dyn com._1c.g5.v8.dt.metadata.mdclass.*#setFormType
+dyn com._1c.g5.v8.dt.metadata.mdclass.*#setTask
+# Типы mcore (McoreTypeReader)
+dyn com._1c.g5.v8.dt.mcore.*#getTypes
+dyn com._1c.g5.v8.dt.mcore.*#getStringQualifiers
+dyn com._1c.g5.v8.dt.mcore.*#getNumberQualifiers
+dyn com._1c.g5.v8.dt.mcore.*#getLength
+dyn com._1c.g5.v8.dt.mcore.*#getPrecision
+dyn com._1c.g5.v8.dt.mcore.*#getScale
+# Модель формы (FormReader / GetFormItemTool)
+dyn com._1c.g5.v8.dt.form.model.*#getItems
+dyn com._1c.g5.v8.dt.form.model.*#getDataPath
+dyn com._1c.g5.v8.dt.form.model.*#getTitle
+dyn com._1c.g5.v8.dt.form.model.*#getFormCommands
+dyn com._1c.g5.v8.dt.form.model.*#getValueType
+
+# Перечитывание списка ИБ и изменение версии регистрации через штатный менеджер EDT.
+method com._1c.g5.v8.dt.platform.services.core.infobases.IInfobaseManager#reload
+method com._1c.g5.v8.dt.platform.services.core.infobases.IInfobaseManager#update

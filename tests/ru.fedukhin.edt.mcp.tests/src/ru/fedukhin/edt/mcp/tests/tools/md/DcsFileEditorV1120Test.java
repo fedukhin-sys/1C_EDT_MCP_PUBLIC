@@ -90,9 +90,34 @@ public class DcsFileEditorV1120Test {
     @Test
     public void addTotalField_idempotent() throws Exception {
         Document doc = parse(SKELETON);
-        DcsFileEditor.applyAddTotalField(doc, "X", "expr", null);
-        boolean again = DcsFileEditor.applyAddTotalField(doc, "X", "other", List.of("K"));
+        DcsFileEditor.applyAddTotalField(doc, "X", "expr", List.of("K"));
+        boolean again = DcsFileEditor.applyAddTotalField(doc, "X", "expr", List.of("K"));
         assertFalse(again);
+    }
+
+    @Test
+    public void totalField_sameExpressionDifferentGroupKeys_addsSecond() throws Exception {
+        Document doc = parse(SKELETON);
+        assertTrue(DcsFileEditor.applyAddTotalField(doc, "X", "Сумма(X)", null));
+        assertTrue("те же поле и формула, но группы другие - отдельный ресурс",
+                DcsFileEditor.applyAddTotalField(doc, "X", "Сумма(X)", List.of("K")));
+        assertFalse(DcsFileEditor.applyAddTotalField(doc, "X", "Сумма(X)", List.of("K")));
+    }
+
+    @Test
+    public void totalField_sameDataPathDifferentExpression_addsSecond() throws Exception {
+        Document doc = parse(SKELETON);
+        assertTrue(DcsFileEditor.applyAddTotalField(doc, "Сумма", "Сумма(Сумма)", null));
+        assertTrue("другая формула - отдельный ресурс",
+                DcsFileEditor.applyAddTotalField(doc, "Сумма", "Максимум(Сумма)", List.of("Контрагент")));
+        assertFalse("та же пара - повтор",
+                DcsFileEditor.applyAddTotalField(doc, "Сумма", "Максимум(Сумма)", List.of("Контрагент")));
+        int n = 0;
+        NodeList kids = doc.getDocumentElement().getChildNodes();
+        for (int i = 0; i < kids.getLength(); i++) {
+            if ("totalField".equals(kids.item(i).getNodeName())) n++;
+        }
+        assertEquals(2, n);
     }
 
     // ----- dataSetLink -----
@@ -102,14 +127,15 @@ public class DcsFileEditorV1120Test {
         // Build .dcs with two DataSets
         Document doc = parse(SKELETON);
         // Skeleton имеет один DataSetObject 'НаборДанных1'; добавим второй.
+        DcsFileEditor.applyAddDataSetQuery(doc, "НаборДанных0", null, "SELECT 0");
         DcsFileEditor.applyAddDataSetQuery(doc, "НаборДанных2", null, "SELECT 1");
 
-        boolean added = DcsFileEditor.applyAddDataSetLink(doc, "НаборДанных1", "НаборДанных2",
+        boolean added = DcsFileEditor.applyAddDataSetLink(doc, "НаборДанных0", "НаборДанных2",
                 "Поле1", "Поле2", "Param1");
         assertTrue(added);
         Element link = firstChild(doc.getDocumentElement(), "dataSetLink");
         assertNotNull(link);
-        assertEquals("НаборДанных1",  firstChild(link, "sourceDataSet").getTextContent());
+        assertEquals("НаборДанных0",  firstChild(link, "sourceDataSet").getTextContent());
         assertEquals("НаборДанных2",  firstChild(link, "destinationDataSet").getTextContent());
         assertEquals("Поле1",         firstChild(link, "sourceExpression").getTextContent());
         assertEquals("Поле2",         firstChild(link, "destinationExpression").getTextContent());
@@ -120,8 +146,9 @@ public class DcsFileEditorV1120Test {
     @Test
     public void addDataSetLink_noParameter_doesNotAddParameterListAllowed() throws Exception {
         Document doc = parse(SKELETON);
+        DcsFileEditor.applyAddDataSetQuery(doc, "Ds1", null, "");
         DcsFileEditor.applyAddDataSetQuery(doc, "Ds2", null, "");
-        DcsFileEditor.applyAddDataSetLink(doc, "НаборДанных1", "Ds2", "A", "B", null);
+        DcsFileEditor.applyAddDataSetLink(doc, "Ds1", "Ds2", "A", "B", null);
         Element link = firstChild(doc.getDocumentElement(), "dataSetLink");
         assertNull("parameter must be absent",            firstChild(link, "parameter"));
         assertNull("parameterListAllowed must be absent", firstChild(link, "parameterListAllowed"));
@@ -130,9 +157,10 @@ public class DcsFileEditorV1120Test {
     @Test
     public void addDataSetLink_idempotent() throws Exception {
         Document doc = parse(SKELETON);
+        DcsFileEditor.applyAddDataSetQuery(doc, "Ds1", null, "");
         DcsFileEditor.applyAddDataSetQuery(doc, "Ds2", null, "");
-        DcsFileEditor.applyAddDataSetLink(doc, "НаборДанных1", "Ds2", "A", "B", null);
-        boolean again = DcsFileEditor.applyAddDataSetLink(doc, "НаборДанных1", "Ds2", "A", "B", "ignore");
+        DcsFileEditor.applyAddDataSetLink(doc, "Ds1", "Ds2", "A", "B", null);
+        boolean again = DcsFileEditor.applyAddDataSetLink(doc, "Ds1", "Ds2", "A", "B", "ignore");
         assertFalse(again);
     }
 

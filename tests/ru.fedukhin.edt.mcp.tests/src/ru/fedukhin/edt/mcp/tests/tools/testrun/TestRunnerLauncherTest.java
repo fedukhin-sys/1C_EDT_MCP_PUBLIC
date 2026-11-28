@@ -1,6 +1,7 @@
 package ru.fedukhin.edt.mcp.tests.tools.testrun;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
@@ -13,6 +14,7 @@ import java.util.List;
 import java.util.Map;
 import org.junit.After;
 import org.junit.Test;
+import ru.fedukhin.edt.mcp.core.api.InfobaseTextToolException;
 import ru.fedukhin.edt.mcp.core.api.ToolException;
 import ru.fedukhin.edt.mcp.tools.testrun.internal.TestRunResult;
 import ru.fedukhin.edt.mcp.tools.testrun.internal.TestRunnerLauncher;
@@ -117,6 +119,7 @@ public class TestRunnerLauncherTest {
         } catch (ToolException e) {
             assertTrue("пароль не должен попадать в сообщение: " + e.getMessage(),
                 !e.getMessage().contains("s3cret"));
+            assertFalse(e.getMessage(), e.getMessage().contains("Админ"));
         }
     }
 
@@ -310,6 +313,11 @@ public class TestRunnerLauncherTest {
             assertTrue(e.getMessage(), e.getMessage().contains("_$PerformError$_"));
             assertTrue("сообщение не должно выглядеть как таймаут: " + e.getMessage(),
                 !e.getMessage().contains("timeout"));
+            // Текст журнала обезличивается отдельно от подсказки плагина.
+            String rendered = ((InfobaseTextToolException) e).render(text -> "[скрыто]");
+            assertTrue(rendered, rendered.contains("[скрыто]"));
+            assertFalse(rendered, rendered.contains("Неопознанный оператор"));
+            assertTrue(rendered, rendered.contains("_$PerformError$_"));
         }
     }
 
@@ -323,6 +331,29 @@ public class TestRunnerLauncherTest {
             null, null, () -> COMPILE_ERROR);
 
         assertEquals(1, r.passed());
+    }
+
+    /**
+     * Ошибка чужого сеанса прогон не снимает: результат отдаётся, в warning только свой текст,
+     * текст журнала лежит отдельно, чтобы слой обезличивания мог скрыть именно его.
+     */
+    @Test
+    public void foreignErrorNote_keptApartFromWarning_runNotAborted() throws Exception {
+        WatchedFake fake = new WatchedFake(null, rf -> Files.writeString(rf, ONE_PASSED), 5);
+        launcher = new TestRunnerLauncher(fake, Duration.ZERO, Duration.ZERO, Duration.ZERO);
+        TestRunnerLauncher.FailureProbe probe = new TestRunnerLauncher.FailureProbe() {
+            @Override public String unhandledError() { return null; }
+            @Override public String foreignErrorNote() { return "сеанс 9: чужая ошибка"; }
+        };
+
+        TestRunResult r = launcher.runWithTimeout("1cv8.exe", "File=\"E:\\IB\";", selector(), 600,
+            null, null, probe);
+
+        assertEquals(1, r.passed());
+        assertNotNull(r.warning());
+        assertTrue(r.warning(), r.warning().contains("foreignSessionErrors"));
+        assertFalse(r.warning(), r.warning().contains("чужая ошибка"));
+        assertEquals("сеанс 9: чужая ошибка", r.foreignErrors());
     }
 
     /** Журнал читается не на каждом шаге ожидания, а с интервалом. */
@@ -396,5 +427,132 @@ public class TestRunnerLauncherTest {
     private static String systemTempJson() {
         return System.getProperty("java.io.tmpdir") + "/edt-mcp-test-results/"
             + java.util.UUID.randomUUID() + ".json";
+    }
+
+    // ---- F3: 1cv8 повторяет пароль в выводе ----
+
+    private String failureText(ProcessRunner fake, TestRunnerLauncher.FailureProbe probe) {
+        launcher = new TestRunnerLauncher(fake, Duration.ZERO, Duration.ZERO, Duration.ZERO);
+        try {
+            launcher.runWithTimeout("1cv8.exe", "File=\"E:\\IB\";", selector(), 30, "Админ", "s3cret", probe);
+            fail("expected ToolException");
+            return null;
+        } catch (ToolException e) {
+            return e.getMessage();
+        }
+    }
+
+    @Test public void diagnosisUsesRuntimeEvidence() {
+        assertEquals("auth_failed", diagnosis(new ProcessRunner.RunOutcome(1, "", "Неверное имя или пароль"), null));
+        assertEquals("safe_mode", diagnosis(new ProcessRunner.RunOutcome(1, "", "Вызов запрещен в безопасном режиме"), null));
+        assertEquals("auth_failed", diagnosis(new ProcessRunner.RunOutcome(1, "", "Неправильное имя или пароль пользователя"), null));
+        assertEquals("safe_mode", diagnosis(new ProcessRunner.RunOutcome(1, "", "Расширение модуля запрещено из-за того, что расширение 'Демо' подключено в безопасном режиме"), null));
+        assertEquals("compile_error", diagnosis(new ProcessRunner.RunOutcome(1, "", ""), () -> "Ошибка компиляции"));
+        var empty = new TestRunnerLauncher.FailureProbe() {
+            public String unhandledError() { return null; }
+            public Boolean sessionStarted() { return false; }
+        };
+        assertEquals("no_session", diagnosis(new ProcessRunner.RunOutcome(-1, "", "", true), empty));
+        assertNull(diagnosis(new ProcessRunner.RunOutcome(-1, "", "", true), null));
+        assertNull(diagnosis(new ProcessRunner.RunOutcome(1, "", ""), empty));
+        assertEquals("modal_dialog", diagnosis(new ProcessRunner.RunOutcome(-1, "", "", true, null,
+            java.util.List.of("Информационная база перемещена")), empty));
+    }
+
+    @Test public void arbitraryDialogTitleIsNeverSentToTheClient() {
+        var outcome = new ProcessRunner.RunOutcome(-1, "", "", true, null,
+            java.util.List.of("Карточка пациента Иванов Иван Иванович"));
+        String message = failureText((cmd, env, timeout) -> outcome, null);
+        assertFalse(message, message.contains("Иванов"));
+        assertTrue(message, message.contains("окон: 1"));
+    }
+
+    private String diagnosis(ProcessRunner.RunOutcome outcome, TestRunnerLauncher.FailureProbe probe) {
+        var testLauncher = new TestRunnerLauncher((cmd, env, timeout) -> outcome);
+        try {
+            var ex = org.junit.Assert.assertThrows(ru.fedukhin.edt.mcp.core.api.InfobaseTextToolException.class,
+                () -> testLauncher.runWithTimeout("1cv8.exe", "File=Demo;", selector(), 30, null, null, probe));
+            return ex.diagnosis();
+        } finally { testLauncher.shutdown(); }
+    }
+
+    @Test public void cancellationPreservesResultWrittenBeforeStop() throws Exception {
+        var monitor = new org.eclipse.core.runtime.NullProgressMonitor();
+        var fake = new WatchedFake(path -> {
+            Files.writeString(path, ONE_PASSED);
+            monitor.setCanceled(true);
+        }, null, 1);
+        launcher = new TestRunnerLauncher(fake);
+        var result = launcher.run("1cv8.exe", "File=Demo;", selector(), 600, null, null, null, monitor);
+        assertEquals(1, result.passed());
+        assertTrue(result.warning().contains("до отмены"));
+    }
+
+    @Test public void backgroundCancellationStopsWatchedProcess() throws Exception {
+        var monitor = new org.eclipse.core.runtime.NullProgressMonitor();
+        var fake = new WatchedFake(path -> monitor.setCanceled(true), null, 1);
+        launcher = new TestRunnerLauncher(fake);
+        org.junit.Assert.assertThrows(org.eclipse.core.runtime.OperationCanceledException.class,
+            () -> launcher.run("1cv8.exe", "File=Demo;", selector(), 14400, null, null, null, monitor));
+        assertEquals("cancelled", fake.stopReason);
+    }
+
+    @Test
+    public void timeoutReportsObservedSession() {
+        var probe = new TestRunnerLauncher.FailureProbe() {
+            @Override public String unhandledError() { return null; }
+            @Override public Long matchedSession() { return 42L; }
+        };
+        String message = failureText((cmd, env, t) -> new ProcessRunner.RunOutcome(-1, "", "", true), probe);
+        assertTrue(message, message.contains("подходящий сеанс в журнале: 42"));
+    }
+
+    @Test
+    public void passwordLiteral_cutFromStderrStdoutOutAndLog() throws Exception {
+        String text = failureText((cmd, env, timeoutSec) -> {
+            int out = cmd.indexOf("/Out");
+            Files.writeString(Path.of(cmd.get(out + 1)), "out s3cret end");
+            return new ProcessRunner.RunOutcome(1, "stdout s3cret end", "stderr s3cret end");
+        }, () -> null);
+        assertFalse(text, text.contains("s3cret"));
+        assertTrue(text, text.contains("stdout *** end"));
+        assertTrue(text, text.contains("stderr *** end"));
+        assertTrue(text, text.contains("out *** end"));
+    }
+
+    @Test
+    public void passwordLiteral_cutBeforeTail_noPartialLeft() {
+        String tail = "x".repeat(497);
+        String text = failureText((cmd, env, timeoutSec) ->
+            new ProcessRunner.RunOutcome(1, "", "s3cret" + tail), () -> null);
+        assertFalse("хвост в 500 символов не должен резать пароль пополам: " + text, text.contains("ret" + tail));
+    }
+
+    @Test
+    public void passwordLiteral_cutFromEventLogText_noResultFile() {
+        String text = failureText((cmd, env, timeoutSec) -> new ProcessRunner.RunOutcome(1, "", ""),
+            () -> "журнал s3cret конец");
+        assertFalse(text, text.contains("s3cret"));
+        assertTrue(text, text.contains("журнал *** конец"));
+    }
+
+    @Test
+    public void passwordLiteral_cutFromEventLogText_stoppedByError() {
+        String text = failureText(new WatchedFake(null, null, 5), () -> "журнал s3cret конец");
+        assertFalse(text, text.contains("s3cret"));
+        assertTrue(text, text.contains("журнал *** конец"));
+    }
+
+    /** Как в RuntimeCli: пароль короче 4 символов совпал бы с кусками обычного текста и изуродовал его. */
+    @Test
+    public void shortPassword_notCutLiterally() {
+        ProcessRunner fake = (cmd, env, timeoutSec) -> new ProcessRunner.RunOutcome(1, "", "abc ошибка abc");
+        launcher = new TestRunnerLauncher(fake, Duration.ZERO, Duration.ZERO, Duration.ZERO);
+        try {
+            launcher.runWithTimeout("1cv8.exe", "File=\"E:\\IB\";", selector(), 30, "Админ", "abc", () -> null);
+            fail("expected ToolException");
+        } catch (ToolException e) {
+            assertTrue(e.getMessage(), e.getMessage().contains("abc ошибка abc"));
+        }
     }
 }

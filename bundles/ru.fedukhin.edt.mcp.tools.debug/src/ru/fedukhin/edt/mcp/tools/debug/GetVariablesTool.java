@@ -7,6 +7,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import ru.fedukhin.edt.mcp.core.api.ToolProperty;
 import ru.fedukhin.edt.mcp.core.api.IMcpTool;
 import ru.fedukhin.edt.mcp.core.api.ToolException;
 import ru.fedukhin.edt.mcp.tools.debug.internal.DebugArgs;
@@ -18,6 +19,8 @@ import ru.fedukhin.edt.mcp.tools.debug.internal.VariableDto;
 
 /** {@code get_variables} — the variables of a frame in a suspended debug session. */
 public class GetVariablesTool implements IMcpTool {
+
+    @Override public boolean readOnly() { return true; }
 
     /** Variable evaluation round-trips to the dbgs server; 30s is generous for a frame's locals. */
     private static final int TIMEOUT_SECONDS = 30;
@@ -40,8 +43,8 @@ public class GetVariablesTool implements IMcpTool {
     @Override public Map<String, Object> inputSchema() {
         Map<String, Object> str = new LinkedHashMap<>(); str.put("type", "string");
         Map<String, Object> properties = new LinkedHashMap<>();
-        properties.put("debugSessionId", new LinkedHashMap<>(str));
-        properties.put("frameId", new LinkedHashMap<>(str));
+        properties.put("debugSessionId", ToolProperty.described(new LinkedHashMap<>(str), "Identifier of the active EDT debug session"));
+        properties.put("frameId", ToolProperty.described(new LinkedHashMap<>(str), "Identifier of the suspended stack frame"));
         Map<String, Object> schema = new LinkedHashMap<>();
         schema.put("type", "object");
         schema.put("properties", properties);
@@ -66,4 +69,8 @@ public class GetVariablesTool implements IMcpTool {
     }
 
     @Override public boolean returnsInfobaseData() { return true; }
+
+    @Override public String privacyInfobaseKey(Map<String, Object> args) {
+        return DebugArgs.sessionInfobaseKey(registry, args);
+    }
 }

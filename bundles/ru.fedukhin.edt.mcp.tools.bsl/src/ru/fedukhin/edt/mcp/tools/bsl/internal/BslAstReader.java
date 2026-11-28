@@ -7,23 +7,17 @@ import java.io.InputStreamReader;
 import java.nio.charset.Charset;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.eclipse.core.resources.IFile;
 import org.eclipse.core.runtime.CoreException;
 import org.eclipse.emf.common.util.URI;
+import ru.fedukhin.edt.mcp.core.api.ToolException;
+import ru.fedukhin.edt.mcp.tools.quality.internal.BslLint;
 
-/**
- * Regex-based BSL reader. Parses BSL modules to extract methods (procedures and
- * functions) and infers ModuleType from the path inside an EDT-layout project.
- *
- * <p>Known limitations: the regex parser treats `Процедура`/`Функция` keywords
- * literally — comments and string literals that contain those words may produce
- * false positives. For typical BSL modules this is sufficient. A future stage may
- * replace this with full Xtext parsing once we resolve the runtime integration
- * issues.
- */
+/** Чтение структуры модулей по тексту и проверка синтаксиса штатным парсером BSL. */
 public class BslAstReader {
 
     // Буква Ё/ё перечислена отдельно: в Unicode она лежит ВНЕ диапазона А-Я/а-я
@@ -33,12 +27,21 @@ public class BslAstReader {
     // Экспорт: ищем только на той же строке ([ \t] вместо \s, иначе перевод строки
     // проглатывается) и с \b на конце, иначе слово «Экспортировать» со следующей строки
     // помечало метод экспортным.
+    //
+    // Флаги (?imU): U (UNICODE_CHARACTER_CLASS) включает и регистронезависимость кириллицы, и
+    // Unicode-границу \b (с JDK 19 \b без U считает по ASCII). Асинхронные методы — префикс
+    // Асинх/Async. Разбор идёт по тексту после BslMasker: строки и комментарии не дают ложных
+    // заголовков и концов.
     private static final Pattern METHOD_HEADER = Pattern.compile(
-        "(?im)^[ \\t]*(Процедура|Procedure|Функция|Function)\\s+([A-Za-zА-ЯЁа-яё_][A-Za-zА-ЯЁа-яё0-9_]*)"
+        "(?imU)^[ \\t]*(?:(?:Асинх|Async)\\s+)?(Процедура|Procedure|Функция|Function)\\s+([A-Za-zА-ЯЁа-яё_][A-Za-zА-ЯЁа-яё0-9_]*)"
       + "\\s*\\(([^)]*)\\)(?:[ \\t]*(Экспорт|Export)\\b)?");
 
     private static final Pattern METHOD_END = Pattern.compile(
-        "(?im)^[ \\t]*(КонецПроцедуры|EndProcedure|КонецФункции|EndFunction)\\b");
+        "(?imU)^[ \\t]*(КонецПроцедуры|EndProcedure|КонецФункции|EndFunction)\\b");
+
+    // Ключевое слово объявления в замаскированном тексте (вне строк и комментариев).
+    private static final Pattern METHOD_WORD = Pattern.compile(
+        "(?iU)\\b(Процедура|Procedure|Функция|Function)\\b");
 
     @Inject
     public BslAstReader() {
@@ -93,8 +96,8 @@ public class BslAstReader {
         String path = file.getFullPath().toString().replace('\\', '/');
         String name = file.getName();
 
-        if (path.contains("/Forms/") && "Module.bsl".equals(name)) return "FORM_MODULE";
-        if (path.contains("/Commands/") && "CommandModule.bsl".equals(name)) return "COMMAND_MODULE";
+        if ((path.contains("/Forms/") || path.contains("/CommonForms/")) && "Module.bsl".equals(name)) return "FORM_MODULE";
+        if ((path.contains("/Commands/") || path.contains("/CommonCommands/")) && "CommandModule.bsl".equals(name)) return "COMMAND_MODULE";
         if (path.contains("/CommonModules/") && "Module.bsl".equals(name)) return "COMMON_MODULE";
         if (path.contains("/WebServices/") && "Module.bsl".equals(name)) return "WEB_SERVICE_MODULE";
         if (path.contains("/HTTPServices/") && "Module.bsl".equals(name)) return "HTTP_SERVICE_MODULE";
@@ -128,7 +131,7 @@ public class BslAstReader {
             List<MethodInfo> methods = parse(content);
             // parse() throws BslParseException on unbalanced begin/end; if we got here,
             // structure is OK.
-            if (methods.isEmpty() && content.contains("Процедура")) {
+            if (methods.isEmpty() && METHOD_WORD.matcher(BslMasker.mask(content)).find()) {
                 // Defensive: someone wrote Процедура but parser didn't pick it up
                 // (likely missing parentheses).
                 errors.add("0:0: method declaration syntax error (no method recognised)");
@@ -139,10 +142,28 @@ public class BslAstReader {
         return errors;
     }
 
+    public static final int MAX_LINT_FINDINGS = BslLint.MAX_LINT_FINDINGS;
+
+    /** Синхронный разбор текста до записи. Линковка имён и маркеры проекта выполняются EDT отдельно. */
+    public List<String> syntaxErrors(String content) throws ToolException {
+        return inspectModule(content, null, null);
+    }
+
+    public List<String> inspectModule(String content, String path, List<Map<String, Object>> lint) throws ToolException {
+        return BslLint.inspectModule(content, path, lint);
+    }
+
+    /** Методы текста модуля (для сравнения «до и после» записи). */
+    public static List<MethodInfo> parseText(String content) throws BslParseException {
+        return parse(content);
+    }
+
     /** Internal: regex-parse content into MethodInfo list. */
     private static List<MethodInfo> parse(String content) throws BslParseException {
         List<MethodInfo> out = new ArrayList<>();
-        Matcher header = METHOD_HEADER.matcher(content);
+        // Маска сохраняет длину и переводы строк: смещения и номера строк те же, что в исходнике.
+        String masked = BslMasker.mask(content);
+        Matcher header = METHOD_HEADER.matcher(masked);
         int searchFrom = 0;
 
         while (header.find(searchFrom)) {
@@ -153,7 +174,7 @@ public class BslAstReader {
             boolean isFunction = keyword.equalsIgnoreCase("Функция") || keyword.equalsIgnoreCase("Function");
 
             // Find matching end starting right after the header.
-            Matcher end = METHOD_END.matcher(content);
+            Matcher end = METHOD_END.matcher(masked);
             if (!end.find(header.end())) {
                 throw new BslParseException("unterminated method '" + name + "' starting at offset " + headerStart);
             }

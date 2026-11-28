@@ -2,6 +2,8 @@ package ru.fedukhin.edt.mcp.tools.md;
 
 import com._1c.g5.v8.dt.core.platform.IBmModelManager;
 import jakarta.inject.Inject;
+import ru.fedukhin.edt.mcp.core.api.ToolProperty;
+import ru.fedukhin.edt.mcp.tools.md.internal.MdFqnResolver;
 import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
@@ -12,13 +14,13 @@ import java.util.function.Supplier;
 import org.eclipse.core.resources.IFile;
 import org.eclipse.core.resources.IFolder;
 import org.eclipse.core.resources.IProject;
-import org.eclipse.core.resources.IResource;
 import org.eclipse.core.resources.IWorkspaceRoot;
 import org.eclipse.core.resources.ResourcesPlugin;
 import org.eclipse.core.runtime.CoreException;
 import org.eclipse.core.runtime.NullProgressMonitor;
 import ru.fedukhin.edt.mcp.core.api.IMcpTool;
 import ru.fedukhin.edt.mcp.core.api.ToolException;
+import ru.fedukhin.edt.mcp.tools.md.internal.BmSyncWaiter;
 
 /**
  * {@code create_external_object} — создаёт новый внешний объект
@@ -43,6 +45,8 @@ import ru.fedukhin.edt.mcp.core.api.ToolException;
  * <p>Result: {@code { fqn, kind, name, mdoPath, modulePath }}.
  */
 public final class CreateExternalObjectTool implements IMcpTool {
+
+    @Override public boolean readOnly() { return false; }
 
     /** classId соответствующего MdClass (см. MdClass.xcore @MdClass(^id=...)). */
     private static final String CLASS_ID_DATA_PROCESSOR = "c3831ec8-d8d5-4f93-8a22-f9bfae07327f";
@@ -80,11 +84,11 @@ public final class CreateExternalObjectTool implements IMcpTool {
         kindProp.put("type", "string");
         kindProp.put("enum", List.of("ExternalDataProcessor", "ExternalReport"));
         Map<String, Object> props = new LinkedHashMap<>();
-        props.put("project", str);
-        props.put("kind",    kindProp);
-        props.put("name",    str);
-        props.put("synonym", str);
-        props.put("comment", str);
+        props.put("project", ToolProperty.described(str, "EDT workspace project name"));
+        props.put("kind",    ToolProperty.described(kindProp, "External object type to create"));
+        props.put("name",    ToolProperty.described(str, "Name of the metadata item"));
+        props.put("synonym", ToolProperty.described(str, "Localized display name"));
+        props.put("comment", ToolProperty.described(str, "Metadata comment"));
         Map<String, Object> schema = new LinkedHashMap<>();
         schema.put("type", "object");
         schema.put("properties", props);
@@ -101,20 +105,16 @@ public final class CreateExternalObjectTool implements IMcpTool {
         String synonym     = args.get("synonym") instanceof String s && !s.isEmpty() ? s : null;
         String comment     = args.get("comment") instanceof String s && !s.isEmpty() ? s : null;
 
-        String folder;
-        String classId;
-        switch (kind) {
-            case "ExternalDataProcessor" -> { folder = "ExternalDataProcessors"; classId = CLASS_ID_DATA_PROCESSOR; }
-            case "ExternalReport"        -> { folder = "ExternalReports";         classId = CLASS_ID_REPORT; }
-            default -> throw new ToolException("kind must be ExternalDataProcessor or ExternalReport, got: " + kind);
-        }
+        var owner = MdFqnResolver.parse(kind + "." + name);
+        if (!owner.external() || owner.formName() != null) throw new ToolException("kind must be ExternalDataProcessor or ExternalReport");
+        String folder = owner.folder();
+        String classId = "ExternalReport".equals(kind) ? CLASS_ID_REPORT : CLASS_ID_DATA_PROCESSOR;
 
         IProject project = rootSupplier.get().getProject(projectName);
         if (project == null || !project.exists() || !project.isOpen()) {
             throw new ToolException("project '" + projectName + "' not found or not open");
         }
-        try { project.refreshLocal(IResource.DEPTH_INFINITE, new NullProgressMonitor()); }
-        catch (CoreException ignored) { /* best-effort */ }
+        BmSyncWaiter.refresh(project);
 
         String objDirRel  = "src/" + folder + "/" + name;
         String mdoRel     = objDirRel + "/" + name + ".mdo";
@@ -139,10 +139,7 @@ public final class CreateExternalObjectTool implements IMcpTool {
             throw new ToolException("failed to create external object '" + name + "': " + e.getMessage());
         }
 
-        if (bmModelManager != null) {
-            try { bmModelManager.waitModelSynchronization(project); }
-            catch (Throwable ignored) { /* best-effort */ }
-        }
+        BmSyncWaiter.awaitModelOrWarnNoRefresh(bmModelManager, project);
 
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("fqn",        kind + "." + name);

@@ -29,14 +29,16 @@ import ru.fedukhin.edt.mcp.tools.tests.internal.TestModuleHeuristic;
  */
 public final class GetTestMethodsTool implements IMcpTool {
 
+    @Override public boolean readOnly() { return true; }
+
     private static final Pattern RU_TEST_PROC = Pattern.compile(
-            "(?im)^\\s*Процедура\\s+(Тест_[\\w\\p{L}]+)\\s*\\(");
+            "(?imU)^\\s*Процедура\\s+(Тест_[\\w\\p{L}]+)\\s*\\(");
     private static final Pattern EN_TEST_PROC = Pattern.compile(
-            "(?im)^\\s*Procedure\\s+(Test_[\\w\\p{L}]+)\\s*\\(");
+            "(?imU)^\\s*Procedure\\s+(Test_[\\w\\p{L}]+)\\s*\\(");
     private static final Pattern RU_REGISTERED = Pattern.compile(
-            "(?im)ЮнитТесты\\.ДобавитьТест\\(\"(Тест_[\\w\\p{L}]+)\"\\)");
+            "(?imU)ЮнитТесты\\.ДобавитьТест\\(\"(Тест_[\\w\\p{L}]+)\"\\)");
     private static final Pattern EN_REGISTERED = Pattern.compile(
-            "(?im)UnitTests\\.AddTest\\(\"(Test_[\\w\\p{L}]+)\"\\)");
+            "(?imU)UnitTests\\.AddTest\\(\"(Test_[\\w\\p{L}]+)\"\\)");
 
     private final Supplier<IWorkspaceRoot> rootSupplier;
     private final TestModuleHeuristic heuristic;
@@ -60,8 +62,8 @@ public final class GetTestMethodsTool implements IMcpTool {
 
     @Override public Map<String, Object> inputSchema() {
         Map<String, Object> properties = new LinkedHashMap<>();
-        properties.put("project",   Map.of("type", "string"));
-        properties.put("moduleFqn", Map.of("type", "string"));
+        properties.put("project",   Map.of("type", "string", "description", "EDT workspace project name"));
+        properties.put("moduleFqn", Map.of("type", "string", "description", "Fully qualified test module name"));
         Map<String, Object> schema = new LinkedHashMap<>();
         schema.put("type", "object");
         schema.put("properties", properties);

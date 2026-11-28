@@ -1,0 +1,21 @@
+EDT_MCP
+Copyright 2026 Fedukhin
+
+Этот продукт распространяется по лицензии Apache License 2.0 (см. файл LICENSE).
+
+Сторонний код, включённый в EDT_MCP с сохранением его лицензии, перечисляется ниже:
+заголовок источника, лицензия и отметка об изменениях.
+- bundles/ru.fedukhin.edt.mcp.core/src/ru/fedukhin/edt/mcp/core/internal/protocol/ArgumentGuard.java:
+  идея и расстояние редактирования из ArgumentNames проекта edt-bridge
+  (https://github.com/keyfire/edt-bridge, Copyright 2026 edt-bridge contributors),
+  Apache License 2.0. Изменения: тексты на русском, проверка по схеме Map, приведение типов,
+  экранирование чужого ввода в тексте отказа.
+- bundles/ru.fedukhin.edt.mcp.tools.md/src/ru/fedukhin/edt/mcp/tools/md/internal/EditGate.java:
+  приём получения IModelEditingSupport из инжектора ядра EDT и режим DIRECT из FormWriteGateway и
+  SupportStatusGateway проекта edt-bridge (https://github.com/keyfire/edt-bridge, Copyright 2026
+  edt-bridge contributors), Apache License 2.0. Изменения: код написан заново на рефлексии, отказ
+  при сбое проверки, разрешение с предупреждением при отсутствии сервиса, сопоставление файла с объектом.
+
+- QueryLiterals.java и TempTableFlow.java в tools.bslsem адаптированы из keyfire/edt-bridge
+  (https://github.com/keyfire/edt-bridge/tree/b851c894e791b2bf3e8ee7c754ded1e57b8fb2d4, Copyright 2026 edt-bridge contributors, Apache License 2.0).
+  Изменены пакет и определение динамически собираемых литералов запросов.

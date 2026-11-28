@@ -28,12 +28,26 @@ public class RemoveBreakpointToolTest {
     public void call_happy_delegatesToServiceAndReturnsRemoved() throws Exception {
         Map<String, Object> args = new LinkedHashMap<>();
         args.put("breakpointId", "101");
+        org.mockito.Mockito.when(service.remove("101")).thenReturn(true);
 
         @SuppressWarnings("unchecked")
         Map<String, Object> out = (Map<String, Object>) tool.call(args);
 
         verify(service).remove("101");
         assertEquals(Boolean.TRUE, out.get("removed"));
+    }
+
+    @Test
+    public void removeUnknown_reportsNotFound() throws Exception {
+        org.mockito.Mockito.when(service.remove("999")).thenReturn(false);
+        Map<String, Object> args = new LinkedHashMap<>();
+        args.put("breakpointId", "999");
+
+        @SuppressWarnings("unchecked")
+        Map<String, Object> out = (Map<String, Object>) tool.call(args);
+
+        assertEquals("несуществующая точка: removed=false, а не ложный успех", Boolean.FALSE, out.get("removed"));
+        assertTrue(String.valueOf(out.get("reason")), String.valueOf(out.get("reason")).contains("'999' not found"));
     }
 
     @Test

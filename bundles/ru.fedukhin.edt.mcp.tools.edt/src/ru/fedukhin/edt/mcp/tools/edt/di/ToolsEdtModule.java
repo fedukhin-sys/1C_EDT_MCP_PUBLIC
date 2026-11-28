@@ -38,11 +38,14 @@ public class ToolsEdtModule extends AbstractServiceAwareModule {
         bind(CreateProjectTool.class);
         bind(GetProjectTool.class);
         bind(GetWorkspaceInfoTool.class);
+        bind(ru.fedukhin.edt.mcp.tools.edt.workspace.GetEdtLogTool.class);
         bind(ListProjectFilesTool.class);
         bind(ListProjectsTool.class);
         bind(ListRuntimeVersionsTool.class);
         bind(OpenProjectTool.class);
         bind(GetJobStatusTool.class);
+        bind(ru.fedukhin.edt.mcp.tools.edt.jobs.AnswerEdtDialogTool.class);
         bind(ListJobsTool.class);
+        bind(ru.fedukhin.edt.mcp.tools.edt.jobs.CancelJobTool.class);
     }
 }

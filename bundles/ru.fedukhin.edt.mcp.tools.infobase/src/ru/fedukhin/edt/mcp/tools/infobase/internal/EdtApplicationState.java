@@ -5,6 +5,11 @@ import java.lang.reflect.Constructor;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import org.eclipse.core.resources.IProject;
+import org.osgi.framework.Bundle;
+import org.osgi.framework.BundleContext;
+import org.osgi.framework.BundleException;
+import org.osgi.framework.FrameworkUtil;
+import org.osgi.framework.ServiceReference;
 import ru.fedukhin.edt.mcp.core.jobs.McpJobs;
 
 /**
@@ -74,6 +79,89 @@ public final class EdtApplicationState {
         } catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
             return new Result(null, "API приложений EDT недоступен: " + McpJobs.describe(e));
         }
+    }
+
+    /**
+     * Итог обновления приложения базы у самой EDT через OSGi-контекст бандла {@code tools.infobase} (не вызывающего:
+     * только у этого бандла {@code Bundle-ActivationPolicy: lazy}; у бандла без неё EDT не активирует его и
+     * {@code getBundleContext()} = {@code null}). Общий вход для запуска клиента и диагностики.
+     */
+    public static Result queryOwn(IProject configuration, InfobaseReference infobase) {
+        BundleContext context;
+        try {
+            context = ownContext();
+        } catch (RuntimeException | LinkageError e) {
+            return new Result(null, "нет OSGi-контекста бандла: " + McpJobs.describe(e));
+        }
+        return queryFromContext(context, configuration, infobase);
+    }
+
+    /** Контекст бандла, которому принадлежит этот класс; {@code null} — вне OSGi или бандл не запустить. */
+    public static BundleContext ownContext() {
+        return contextOf(FrameworkUtil.getBundle(EdtApplicationState.class));
+    }
+
+    /**
+     * Контекст бандла; у не активированного бандла он {@code null} — тогда его один раз запускают
+     * ({@code START_TRANSIENT}, настройку автозапуска не меняет). Сбой запуска — {@code null}, не исключение.
+     */
+    public static BundleContext contextOf(Bundle bundle) {
+        if (bundle == null) return null;
+        BundleContext context = bundle.getBundleContext();
+        if (context != null) return context;
+        try {
+            bundle.start(Bundle.START_TRANSIENT);
+        } catch (BundleException | RuntimeException e) {
+            return null;
+        }
+        return bundle.getBundleContext();
+    }
+
+    /**
+     * Итог обновления приложения базы у самой EDT: сервис {@link #MANAGER} берётся из OSGi-реестра по {@code context},
+     * после вызова освобождается. Общий вход для {@code get_infobase_sync_state} и запуска клиента по launch-конфигурации.
+     */
+    public static Result queryFromContext(BundleContext context, IProject configuration, InfobaseReference infobase) {
+        if (context == null) return new Result(null, "нет OSGi-контекста бандла");
+        ServiceReference<?> reference;
+        Object manager;
+        try {
+            reference = context.getServiceReference(MANAGER);
+            if (reference == null) {
+                return new Result(null, "сервис приложений EDT (IApplicationManager) не зарегистрирован");
+            }
+            manager = context.getService(reference);
+        } catch (RuntimeException e) {
+            return new Result(null, "сервис приложений EDT недоступен: " + McpJobs.describe(e));
+        }
+        try {
+            return query(manager, infobaseApplicationClass(context), configuration, infobase);
+        } finally {
+            if (manager != null) {
+                try {
+                    context.ungetService(reference);
+                } catch (RuntimeException e) {
+                    // бандл уже остановлен — освобождать нечего
+                }
+            }
+        }
+    }
+
+    /**
+     * Внутренний класс приложения-базы — загрузчиком бандла {@link #INFOBASES_BUNDLE}: пакет не экспортируется. Нет
+     * бандла или класса — {@code null}, чего не хватает, скажет {@link #query}.
+     */
+    private static Class<?> infobaseApplicationClass(BundleContext context) {
+        try {
+            for (Bundle bundle : context.getBundles()) {
+                if (INFOBASES_BUNDLE.equals(bundle.getSymbolicName())) {
+                    return bundle.loadClass(INFOBASE_APPLICATION);
+                }
+            }
+        } catch (ClassNotFoundException | RuntimeException | LinkageError e) {
+            // класса нет в этой версии EDT
+        }
+        return null;
     }
 
     /** Элемент {@code getApplicationTypes()} с {@code getId()} = {@link #INFOBASE_TYPE}. */

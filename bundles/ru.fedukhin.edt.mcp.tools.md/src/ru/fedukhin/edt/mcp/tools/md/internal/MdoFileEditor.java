@@ -6,9 +6,11 @@ import jakarta.inject.Singleton;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.Callable;
 import javax.xml.parsers.DocumentBuilder;
 import javax.xml.parsers.DocumentBuilderFactory;
 import javax.xml.parsers.ParserConfigurationException;
@@ -19,6 +21,7 @@ import javax.xml.transform.TransformerFactory;
 import javax.xml.transform.dom.DOMSource;
 import javax.xml.transform.stream.StreamResult;
 import org.eclipse.core.resources.IFile;
+import org.eclipse.core.resources.IProject;
 import org.eclipse.core.runtime.CoreException;
 import org.eclipse.core.runtime.NullProgressMonitor;
 import org.w3c.dom.Document;
@@ -27,6 +30,7 @@ import org.w3c.dom.Node;
 import org.w3c.dom.NodeList;
 import org.xml.sax.SAXException;
 import ru.fedukhin.edt.mcp.core.api.ToolException;
+import ru.fedukhin.edt.mcp.core.api.ToolWarnings;
 
 /**
  * DOM-based editor для <code>&lt;Owner&gt;.mdo</code> файлов (Catalog/Document/etc).
@@ -82,14 +86,31 @@ public class MdoFileEditor {
     }
 
     private final IBmModelManager bmModelManager;
+    private final EditGate gate;
 
     @Inject
     public MdoFileEditor(IBmModelManager bmModelManager) {
-        this.bmModelManager = bmModelManager;
+        this(bmModelManager, bmModelManager == null ? null : EditGate.forModel(bmModelManager));
     }
 
     /** Test seam. */
     public MdoFileEditor() { this(null); }
+
+    /** Test seam. */
+    public MdoFileEditor(IBmModelManager bmModelManager, EditGate gate) {
+        this.bmModelManager = bmModelManager;
+        this.gate = gate;
+    }
+
+    /**
+     * Гейт для инструмента, который пишет соседние файлы до правки {@code .mdo}: отказ обязан прийти
+     * раньше первой записи, иначе рядом с объектом на поддержке остался бы осиротевший файл.
+     */
+    public void requireEditable(IFile mdoFile) throws ToolException {
+        if (gate != null) {
+            gate.requireEditable(mdoFile.getProject(), mdoFile);
+        }
+    }
 
     /**
      * Добавить inline {@code <tabularSections>} block в parent .mdo.
@@ -97,45 +118,42 @@ public class MdoFileEditor {
      * иначе append at end.
      */
     public void addTabularSection(IFile mdoFile, TabularSectionSpec spec) throws ToolException {
-        Document doc = load(mdoFile);
-        Element root = doc.getDocumentElement();
+        edit(mdoFile, () -> {
+            Document doc = load(mdoFile);
+            Element root = doc.getDocumentElement();
 
-        // Dup check
-        NodeList existing = root.getElementsByTagName("tabularSections");
-        for (int i = 0; i < existing.getLength(); i++) {
-            Element ts = (Element) existing.item(i);
-            if (ts.getParentNode() != root) continue;
-            if (spec.name.equals(childText(ts, "name"))) {
-                throw new ToolException("tabular section '" + spec.name + "' already exists");
-            }
-        }
+            // Имя: идентификатор 1С, единственное в области имён объекта (T97).
+            MdNames.requireValid(spec.name);
+            MdNames.requireUniqueIn(doc, spec.name);
 
-        Element ts = doc.createElement("tabularSections");
-        ts.setAttribute("uuid", UUID.randomUUID().toString());
+            Element ts = doc.createElement("tabularSections");
+            ts.setAttribute("uuid", UUID.randomUUID().toString());
 
-        // producedTypes: objectType + rowType (для TabularSection)
-        Element pt = doc.createElement("producedTypes");
-        Element objType = doc.createElement("objectType");
-        objType.setAttribute("typeId",      UUID.randomUUID().toString());
-        objType.setAttribute("valueTypeId", UUID.randomUUID().toString());
-        pt.appendChild(objType);
-        Element rowType = doc.createElement("rowType");
-        rowType.setAttribute("typeId",      UUID.randomUUID().toString());
-        rowType.setAttribute("valueTypeId", UUID.randomUUID().toString());
-        pt.appendChild(rowType);
-        ts.appendChild(pt);
+            // producedTypes: objectType + rowType (для TabularSection)
+            Element pt = doc.createElement("producedTypes");
+            Element objType = doc.createElement("objectType");
+            objType.setAttribute("typeId",      UUID.randomUUID().toString());
+            objType.setAttribute("valueTypeId", UUID.randomUUID().toString());
+            pt.appendChild(objType);
+            Element rowType = doc.createElement("rowType");
+            rowType.setAttribute("typeId",      UUID.randomUUID().toString());
+            rowType.setAttribute("valueTypeId", UUID.randomUUID().toString());
+            pt.appendChild(rowType);
+            ts.appendChild(pt);
 
-        appendText(doc, ts, "name", spec.name);
+            appendText(doc, ts, "name", spec.name);
 
-        // Anchor
-        Node anchor = firstChildByName(root, "forms");
-        if (anchor == null) anchor = firstChildByName(root, "commands");
-        if (anchor == null) anchor = firstChildByName(root, "commandInterface");
-        if (anchor == null) anchor = firstChildByName(root, "extInfo");
-        if (anchor != null) root.insertBefore(ts, anchor);
-        else                root.appendChild(ts);
+            // Anchor
+            Node anchor = firstChildByName(root, "forms");
+            if (anchor == null) anchor = firstChildByName(root, "commands");
+            if (anchor == null) anchor = firstChildByName(root, "commandInterface");
+            if (anchor == null) anchor = firstChildByName(root, "extInfo");
+            if (anchor != null) root.insertBefore(ts, anchor);
+            else                root.appendChild(ts);
 
-        save(mdoFile, doc);
+            save(mdoFile, doc);
+            return null;
+        });
     }
 
     /**
@@ -143,31 +161,28 @@ public class MdoFileEditor {
      * type-выражения те же что в add_attribute (String(N), Number(P,S), CatalogRef.X, ...).
      */
     public void addTabularSectionAttribute(IFile mdoFile, TsAttributeSpec spec) throws ToolException {
-        Document doc = load(mdoFile);
-        Element root = doc.getDocumentElement();
+        edit(mdoFile, () -> {
+            Document doc = load(mdoFile);
+            Element root = doc.getDocumentElement();
 
-        Element ts = findTabularSection(root, spec.tsName);
-        if (ts == null) {
-            throw new ToolException("tabular section '" + spec.tsName + "' not found in " + mdoFile.getName());
-        }
-
-        // Dup check на колонки в этой TS
-        NodeList attrs = ts.getElementsByTagName("attributes");
-        for (int i = 0; i < attrs.getLength(); i++) {
-            Element a = (Element) attrs.item(i);
-            if (a.getParentNode() != ts) continue;
-            if (spec.name.equals(childText(a, "name"))) {
-                throw new ToolException("column '" + spec.name + "' already exists in '" + spec.tsName + "'");
+            Element ts = findTabularSection(root, spec.tsName);
+            if (ts == null) {
+                throw new ToolException("tabular section '" + spec.tsName + "' not found in " + mdoFile.getName());
             }
-        }
 
-        Element attr = doc.createElement("attributes");
-        attr.setAttribute("uuid", UUID.randomUUID().toString());
-        attr.appendChild(buildType(doc, spec.type));
-        appendText(doc, attr, "name", spec.name);
+            // Колонка: идентификатор 1С, единственная в табличной части (T97).
+            MdNames.requireValid(spec.name);
+            MdNames.requireUniqueIn(ts, spec.name, false);
 
-        ts.appendChild(attr);
-        save(mdoFile, doc);
+            Element attr = doc.createElement("attributes");
+            attr.setAttribute("uuid", UUID.randomUUID().toString());
+            attr.appendChild(buildType(doc, spec.type));
+            appendText(doc, attr, "name", spec.name);
+
+            ts.appendChild(attr);
+            save(mdoFile, doc);
+            return null;
+        });
     }
 
     /**
@@ -181,36 +196,34 @@ public class MdoFileEditor {
      * вручную с правильным {@code <types>X</types>}, как делает каноник.
      */
     public void addMdObjectAttribute(IFile mdoFile, MdAttributeSpec spec) throws ToolException {
-        Document doc = load(mdoFile);
-        Element root = doc.getDocumentElement();
+        edit(mdoFile, () -> {
+            Document doc = load(mdoFile);
+            Element root = doc.getDocumentElement();
 
-        // Dup check на root-level <attributes>
-        NodeList existing = root.getElementsByTagName("attributes");
-        for (int i = 0; i < existing.getLength(); i++) {
-            Element a = (Element) existing.item(i);
-            if (a.getParentNode() != root) continue;
-            if (spec.name.equals(childText(a, "name"))) {
-                throw new ToolException("attribute '" + spec.name + "' already exists on " + mdoFile.getName());
-            }
-        }
+            // Имя: идентификатор 1С, единственное в области имён объекта: реквизиты, измерения, ресурсы,
+            // табличные части и стандартные реквизиты без учёта регистра (T97).
+            MdNames.requireValid(spec.name);
+            MdNames.requireUniqueIn(doc, spec.name);
 
-        Element attr = doc.createElement("attributes");
-        attr.setAttribute("uuid", UUID.randomUUID().toString());
-        // buildMultiType, а не buildType: раньше брался только первый тип, и составной тип
-        // реквизита молча превращался в одиночный — при том, что для регистров он писался честно.
-        attr.appendChild(buildMultiType(doc, spec.types));
-        appendText(doc, attr, "name", spec.name);
+            Element attr = doc.createElement("attributes");
+            attr.setAttribute("uuid", UUID.randomUUID().toString());
+            // buildMultiType, а не buildType: раньше брался только первый тип, и составной тип
+            // реквизита молча превращался в одиночный — при том, что для регистров он писался честно.
+            attr.appendChild(buildMultiType(doc, spec.types));
+            appendText(doc, attr, "name", spec.name);
 
-        // Anchor: insert before tabularSections/forms/commands/commandInterface/extInfo
-        Node anchor = firstChildByName(root, "tabularSections");
-        if (anchor == null) anchor = firstChildByName(root, "forms");
-        if (anchor == null) anchor = firstChildByName(root, "commands");
-        if (anchor == null) anchor = firstChildByName(root, "commandInterface");
-        if (anchor == null) anchor = firstChildByName(root, "extInfo");
-        if (anchor != null) root.insertBefore(attr, anchor);
-        else                root.appendChild(attr);
+            // Anchor: insert before tabularSections/forms/commands/commandInterface/extInfo
+            Node anchor = firstChildByName(root, "tabularSections");
+            if (anchor == null) anchor = firstChildByName(root, "forms");
+            if (anchor == null) anchor = firstChildByName(root, "commands");
+            if (anchor == null) anchor = firstChildByName(root, "commandInterface");
+            if (anchor == null) anchor = firstChildByName(root, "extInfo");
+            if (anchor != null) root.insertBefore(attr, anchor);
+            else                root.appendChild(attr);
 
-        save(mdoFile, doc);
+            save(mdoFile, doc);
+            return null;
+        });
     }
 
     /**
@@ -227,40 +240,36 @@ public class MdoFileEditor {
      * вставляем несколько {@code <types>} элементов.
      */
     public void addRegisterAttribute(IFile mdoFile, RegisterAttrSpec spec) throws ToolException {
-        Document doc = load(mdoFile);
-        Element root = doc.getDocumentElement();
+        edit(mdoFile, () -> {
+            Document doc = load(mdoFile);
+            Element root = doc.getDocumentElement();
 
-        String tag = switch (spec.role) {
-            case "Attribute" -> "attributes";
-            case "Dimension" -> "dimensions";
-            case "Resource"  -> "resources";
-            default -> throw new ToolException("unexpected role: " + spec.role);
-        };
+            String tag = switch (spec.role) {
+                case "Attribute" -> "attributes";
+                case "Dimension" -> "dimensions";
+                case "Resource"  -> "resources";
+                default -> throw new ToolException("unexpected role: " + spec.role);
+            };
 
-        // Dup check на root-level элементы с таким же tag и именем.
-        NodeList existing = root.getElementsByTagName(tag);
-        for (int i = 0; i < existing.getLength(); i++) {
-            Element a = (Element) existing.item(i);
-            if (a.getParentNode() != root) continue;
-            if (spec.name.equals(childText(a, "name"))) {
-                throw new ToolException(spec.role + " '" + spec.name + "' already exists on "
-                        + mdoFile.getName());
-            }
-        }
+            // Измерение, ресурс и реквизит регистра делят одну область имён (T97, `sameNameAsResource`).
+            MdNames.requireValid(spec.name);
+            MdNames.requireUniqueIn(doc, spec.name);
 
-        Element attr = doc.createElement(tag);
-        attr.setAttribute("uuid", UUID.randomUUID().toString());
-        attr.appendChild(buildMultiType(doc, spec.types));
-        appendText(doc, attr, "name", spec.name);
+            Element attr = doc.createElement(tag);
+            attr.setAttribute("uuid", UUID.randomUUID().toString());
+            attr.appendChild(buildMultiType(doc, spec.types));
+            appendText(doc, attr, "name", spec.name);
 
-        // Регистровая .mdo обычно завершается dimensions/resources blocks; вставляем
-        // перед extInfo если есть, иначе перед recordSetExtInfo, иначе append at end.
-        Node anchor = firstChildByName(root, "extInfo");
-        if (anchor == null) anchor = firstChildByName(root, "recordSetExtInfo");
-        if (anchor != null) root.insertBefore(attr, anchor);
-        else                root.appendChild(attr);
+            // Регистровая .mdo обычно завершается dimensions/resources blocks; вставляем
+            // перед extInfo если есть, иначе перед recordSetExtInfo, иначе append at end.
+            Node anchor = firstChildByName(root, "extInfo");
+            if (anchor == null) anchor = firstChildByName(root, "recordSetExtInfo");
+            if (anchor != null) root.insertBefore(attr, anchor);
+            else                root.appendChild(attr);
 
-        save(mdoFile, doc);
+            save(mdoFile, doc);
+            return null;
+        });
     }
 
     /**
@@ -278,12 +287,14 @@ public class MdoFileEditor {
         if (documentFqn == null || documentFqn.isEmpty()) {
             throw new ToolException("document fqn is required");
         }
-        Document doc = load(mdoFile);
-        boolean changed = addRegisteredDocumentToDoc(doc, documentFqn);
-        if (changed) {
-            save(mdoFile, doc);
-        }
-        return changed;
+        return edit(mdoFile, () -> {
+            Document doc = load(mdoFile);
+            boolean changed = addRegisteredDocumentToDoc(doc, documentFqn);
+            if (changed) {
+                save(mdoFile, doc);
+            }
+            return changed;
+        });
     }
 
     /** DOM-часть {@link #addRegisteredDocument} — выделена для юнит-тестов. */
@@ -324,35 +335,37 @@ public class MdoFileEditor {
         if (documentFqn == null || documentFqn.isEmpty()) {
             throw new ToolException("document fqn is required");
         }
-        Document doc = load(mdoFile);
-        Element root = doc.getDocumentElement();
+        return edit(mdoFile, () -> {
+            Document doc = load(mdoFile);
+            Element root = doc.getDocumentElement();
 
-        // Dup check
-        NodeList existing = root.getElementsByTagName("recorders");
-        for (int i = 0; i < existing.getLength(); i++) {
-            Element r = (Element) existing.item(i);
-            if (r.getParentNode() != root) continue;
-            if (documentFqn.equals(r.getTextContent())) {
-                return false; // already present — no-op
+            // Dup check
+            NodeList existing = root.getElementsByTagName("recorders");
+            for (int i = 0; i < existing.getLength(); i++) {
+                Element r = (Element) existing.item(i);
+                if (r.getParentNode() != root) continue;
+                if (documentFqn.equals(r.getTextContent())) {
+                    return false; // already present — no-op
+                }
             }
-        }
 
-        Element rec = doc.createElement("recorders");
-        rec.setTextContent(documentFqn);
+            Element rec = doc.createElement("recorders");
+            rec.setTextContent(documentFqn);
 
-        // Анчор: после <registerType>/<dataLockControlMode>/<synonym>/<name>, перед
-        // <dimensions>/<resources>/<attributes>. В каноне Phase B: после <dataLockControlMode>,
-        // перед <registerType>. Используем перед первым из dimensions/resources/attributes/extInfo.
-        Node anchor = firstChildByName(root, "dimensions");
-        if (anchor == null) anchor = firstChildByName(root, "resources");
-        if (anchor == null) anchor = firstChildByName(root, "attributes");
-        if (anchor == null) anchor = firstChildByName(root, "extInfo");
-        if (anchor == null) anchor = firstChildByName(root, "registerType");
-        if (anchor != null) root.insertBefore(rec, anchor);
-        else                root.appendChild(rec);
+            // Анчор: после <registerType>/<dataLockControlMode>/<synonym>/<name>, перед
+            // <dimensions>/<resources>/<attributes>. В каноне Phase B: после <dataLockControlMode>,
+            // перед <registerType>. Используем перед первым из dimensions/resources/attributes/extInfo.
+            Node anchor = firstChildByName(root, "dimensions");
+            if (anchor == null) anchor = firstChildByName(root, "resources");
+            if (anchor == null) anchor = firstChildByName(root, "attributes");
+            if (anchor == null) anchor = firstChildByName(root, "extInfo");
+            if (anchor == null) anchor = firstChildByName(root, "registerType");
+            if (anchor != null) root.insertBefore(rec, anchor);
+            else                root.appendChild(rec);
 
-        save(mdoFile, doc);
-        return true;
+            save(mdoFile, doc);
+            return true;
+        });
     }
 
     /**
@@ -400,10 +413,12 @@ public class MdoFileEditor {
         if (types == null || types.isEmpty()) {
             throw new ToolException("types must be non-empty");
         }
-        Document doc = load(mdoFile);
-        boolean replaced = applySetAttributeTypeToDoc(doc, locator, types);
-        save(mdoFile, doc);
-        return replaced;
+        return edit(mdoFile, () -> {
+            Document doc = load(mdoFile);
+            boolean replaced = applySetAttributeTypeToDoc(doc, locator, types);
+            save(mdoFile, doc);
+            return replaced;
+        });
     }
 
     /**
@@ -435,35 +450,103 @@ public class MdoFileEditor {
             throw new ToolException(locator.tag + " '" + locator.name + "' not found in " + where);
         }
 
-        boolean hadType = false;
-        NodeList typeKids = attr.getElementsByTagName("type");
-        for (int i = typeKids.getLength() - 1; i >= 0; i--) {
-            Element t = (Element) typeKids.item(i);
-            if (t.getParentNode() == attr) {
-                attr.removeChild(t);
-                hadType = true;
+        // Реквизит, пришедший из основной конфигурации: его тип задаёт она, расширение лишь расширяет его через
+        // typeExtension. Запись обычного <type> форматтер EDT выбрасывает при выгрузке, а ответ был бы успехом (A31).
+        // Собственный реквизит расширения на заимствованном объекте объектом заимствования не помечен: пишется как обычно.
+        requireNotAdopted(attr, "attribute '" + locator.name + "'");
+
+        boolean hadType = firstChildByName(attr, "type") != null;
+        Element newType = buildMultiType(doc, types);
+        replaceType(attr, newType);
+        return hadType;
+    }
+
+    /** Отказ, если элемент {@code .mdo} заимствован из основной конфигурации (ничего не записано). */
+    private static void requireNotAdopted(Element element, String what) throws ToolException {
+        if ("Adopted".equals(childText(element, "objectBelonging"))) {
+            throw new ToolException(what + " is adopted from the main configuration: its type is defined there, an "
+                + "extension may only extend it (typeExtension), and this tool does not write that block - a plain "
+                + "<type> would be dropped by the EDT formatter on export. Change the type in the main configuration, "
+                + "or add an attribute of the extension itself. Nothing was written");
+        }
+    }
+
+    /** Свойства, зависящие от типа значения: после смены типа возвращаются к умолчанию (A30). */
+    private static final List<String> TYPE_DEPENDENT = List.of("fillValue", "quickChoice", "indexing");
+
+    /** Свойства с ограничениями под тип: не сбрасываются, но владельцу стоит их проверить. */
+    private static final List<String> TYPE_BOUND_REVIEW = List.of(
+        "minValue", "maxValue", "choiceParameters", "choiceParameterLinks", "format", "editFormat", "mask", "linkByType");
+
+    /**
+     * Меняет {@code <type>} на месте (канонический порядок {@code name, synonym, comment, type...} сохраняется);
+     * без прежнего типа вставляет после {@code name}/{@code synonym}/{@code comment}. Если набор типов изменился,
+     * зависимые свойства сбрасываются, а в предупреждении названо, что сброшено и что проверить.
+     */
+    private static void replaceType(Element attr, Element newType) {
+        List<Element> old = new java.util.ArrayList<>();
+        for (Node k = attr.getFirstChild(); k != null; k = k.getNextSibling()) {
+            if (k instanceof Element e && "type".equals(e.getNodeName())) old.add(e);
+        }
+        if (!old.isEmpty()) {
+            // Добавление типа и смена порядка прежних типов не сбрасывает ничего: прежние значения остаются допустимыми.
+            boolean changed = !typeNames(newType).containsAll(typeNames(old.get(0)));
+            attr.insertBefore(newType, old.get(0));
+            for (Element o : old) attr.removeChild(o);
+            if (changed) resetTypeDependents(attr);
+            return;
+        }
+        Node last = null;
+        for (Node k = attr.getFirstChild(); k != null; k = k.getNextSibling()) {
+            if (k instanceof Element e && ("name".equals(e.getNodeName()) || "synonym".equals(e.getNodeName())
+                    || "comment".equals(e.getNodeName()))) {
+                last = k;
             }
         }
-
-        Element newType = buildMultiType(doc, types);
-        // В каноне порядок дочерних элементов: producedTypes (если есть),
-        // toolTip/synonym, <type>, <name>. <name> идёт ПОСЛЕ <type> в .mdo каноне.
-        // Если есть существующий <name>, ставим перед ним; иначе перед первым
-        // не-producedTypes child; иначе append.
-        Node anchor = firstChildByName(attr, "name");
-        if (anchor == null) {
-            NodeList kids = attr.getChildNodes();
-            for (int i = 0; i < kids.getLength(); i++) {
-                Node k = kids.item(i);
-                if (k.getNodeType() == Node.ELEMENT_NODE && !"producedTypes".equals(k.getNodeName())) {
-                    anchor = k;
-                    break;
-                }
+        if (last != null) {
+            attr.insertBefore(newType, last.getNextSibling());
+            return;
+        }
+        Node anchor = null;
+        for (Node k = attr.getFirstChild(); k != null; k = k.getNextSibling()) {
+            if (k.getNodeType() == Node.ELEMENT_NODE && !"producedTypes".equals(k.getNodeName())) {
+                anchor = k;
+                break;
             }
         }
         if (anchor != null) attr.insertBefore(newType, anchor);
         else                attr.appendChild(newType);
-        return hadType;
+    }
+
+    private static List<String> typeNames(Element type) {
+        List<String> names = new java.util.ArrayList<>();
+        for (Node k = type.getFirstChild(); k != null; k = k.getNextSibling()) {
+            if (k instanceof Element e && "types".equals(e.getNodeName())) names.add(e.getTextContent().trim());
+        }
+        return names;
+    }
+
+    private static void resetTypeDependents(Element attr) {
+        List<String> reset = new java.util.ArrayList<>();
+        List<String> review = new java.util.ArrayList<>();
+        for (Node k = attr.getFirstChild(); k != null; ) {
+            Node next = k.getNextSibling();
+            if (k instanceof Element e) {
+                if (TYPE_DEPENDENT.contains(e.getNodeName())) {
+                    attr.removeChild(e);
+                    reset.add(e.getNodeName());
+                } else if (TYPE_BOUND_REVIEW.contains(e.getNodeName())) {
+                    review.add(e.getNodeName());
+                }
+            }
+            k = next;
+        }
+        if (!reset.isEmpty() || !review.isEmpty()) {
+            ToolWarnings.add("the type changed: " + (reset.isEmpty() ? "" : "properties tied to the old type were reset "
+                + "to defaults (" + String.join(", ", reset) + ")")
+                + (reset.isEmpty() || review.isEmpty() ? "" : "; ")
+                + (review.isEmpty() ? "" : "check properties bound to the old type: " + String.join(", ", review)));
+        }
     }
 
     private static Element findChildNamed(Element parent, String tag, String name) {
@@ -493,29 +576,32 @@ public class MdoFileEditor {
         if (types == null || types.isEmpty()) {
             throw new ToolException("types must be non-empty");
         }
-        Document doc = load(mdoFile);
-        Element root = doc.getDocumentElement();
+        return edit(mdoFile, () -> {
+            Document doc = load(mdoFile);
+            Element root = doc.getDocumentElement();
+            requireNotAdopted(root, "constant '" + childText(root, "name") + "'");
 
-        // Найти существующий root-level <type> и удалить
-        NodeList existing = root.getElementsByTagName("type");
-        for (int i = existing.getLength() - 1; i >= 0; i--) {
-            Element t = (Element) existing.item(i);
-            if (t.getParentNode() == root) {
-                root.removeChild(t);
+            // Найти существующий root-level <type> и удалить
+            NodeList existing = root.getElementsByTagName("type");
+            for (int i = existing.getLength() - 1; i >= 0; i--) {
+                Element t = (Element) existing.item(i);
+                if (t.getParentNode() == root) {
+                    root.removeChild(t);
+                }
             }
-        }
 
-        Element typeEl = buildMultiType(doc, types);
+            Element typeEl = buildMultiType(doc, types);
 
-        // Anchor: перед dataLockControlMode/extInfo, иначе перед первым «не верхним» feature.
-        // Каноник Constant: producedTypes, name, synonym, type, dataLockControlMode.
-        Node anchor = firstChildByName(root, "dataLockControlMode");
-        if (anchor == null) anchor = firstChildByName(root, "extInfo");
-        if (anchor != null) root.insertBefore(typeEl, anchor);
-        else                root.appendChild(typeEl);
+            // Anchor: перед dataLockControlMode/extInfo, иначе перед первым «не верхним» feature.
+            // Каноник Constant: producedTypes, name, synonym, type, dataLockControlMode.
+            Node anchor = firstChildByName(root, "dataLockControlMode");
+            if (anchor == null) anchor = firstChildByName(root, "extInfo");
+            if (anchor != null) root.insertBefore(typeEl, anchor);
+            else                root.appendChild(typeEl);
 
-        save(mdoFile, doc);
-        return true;
+            save(mdoFile, doc);
+            return true;
+        });
     }
 
     /**
@@ -530,30 +616,32 @@ public class MdoFileEditor {
         if (contentFqn == null || contentFqn.isEmpty()) {
             throw new ToolException("content fqn is required");
         }
-        Document doc = load(mdoFile);
-        Element root = doc.getDocumentElement();
+        return edit(mdoFile, () -> {
+            Document doc = load(mdoFile);
+            Element root = doc.getDocumentElement();
 
-        NodeList existing = root.getElementsByTagName("content");
-        for (int i = 0; i < existing.getLength(); i++) {
-            Element c = (Element) existing.item(i);
-            if (c.getParentNode() != root) continue;
-            if (contentFqn.equals(c.getTextContent())) {
-                return false; // already present — no-op
+            NodeList existing = root.getElementsByTagName("content");
+            for (int i = 0; i < existing.getLength(); i++) {
+                Element c = (Element) existing.item(i);
+                if (c.getParentNode() != root) continue;
+                if (contentFqn.equals(c.getTextContent())) {
+                    return false; // already present — no-op
+                }
             }
-        }
 
-        Element ce = doc.createElement("content");
-        ce.setTextContent(contentFqn);
+            Element ce = doc.createElement("content");
+            ce.setTextContent(contentFqn);
 
-        // Анчор: перед subsystems/explanation/extInfo, иначе в конец.
-        Node anchor = firstChildByName(root, "subsystems");
-        if (anchor == null) anchor = firstChildByName(root, "explanation");
-        if (anchor == null) anchor = firstChildByName(root, "extInfo");
-        if (anchor != null) root.insertBefore(ce, anchor);
-        else                root.appendChild(ce);
+            // Анчор: перед subsystems/explanation/extInfo, иначе в конец.
+            Node anchor = firstChildByName(root, "subsystems");
+            if (anchor == null) anchor = firstChildByName(root, "explanation");
+            if (anchor == null) anchor = firstChildByName(root, "extInfo");
+            if (anchor != null) root.insertBefore(ce, anchor);
+            else                root.appendChild(ce);
 
-        save(mdoFile, doc);
-        return true;
+            save(mdoFile, doc);
+            return true;
+        });
     }
 
     /**
@@ -564,53 +652,60 @@ public class MdoFileEditor {
      */
     public boolean addReportDcsTemplate(IFile reportMdoFile, String reportName, String templateName)
             throws ToolException {
+        return addDcsTemplateForReport(reportMdoFile, "Report." + reportName, templateName);
+    }
+
+    public boolean addDcsTemplateForReport(IFile reportMdoFile, String reportFqn, String templateName)
+            throws ToolException {
         if (templateName == null || templateName.isEmpty()) {
             throw new ToolException("templateName required");
         }
-        Document doc = load(reportMdoFile);
-        Element root = doc.getDocumentElement();
-        boolean changed = false;
+        return edit(reportMdoFile, () -> {
+            Document doc = load(reportMdoFile);
+            Element root = doc.getDocumentElement();
+            boolean changed = false;
 
-        // Добавить mainDataCompositionSchema если нет
-        if (firstChildByName(root, "mainDataCompositionSchema") == null) {
-            Element main = doc.createElement("mainDataCompositionSchema");
-            main.setTextContent("Report." + reportName + ".Template." + templateName);
-            // Anchor: перед templates, иначе перед forms/commands/extInfo, иначе append.
-            Node anchor = firstChildByName(root, "templates");
-            if (anchor == null) anchor = firstChildByName(root, "forms");
-            if (anchor == null) anchor = firstChildByName(root, "commands");
-            if (anchor == null) anchor = firstChildByName(root, "extInfo");
-            if (anchor != null) root.insertBefore(main, anchor);
-            else                root.appendChild(main);
-            changed = true;
-        }
-
-        // Добавить <templates> entry с этим именем если ещё нет
-        NodeList tps = root.getElementsByTagName("templates");
-        boolean templateExists = false;
-        for (int i = 0; i < tps.getLength(); i++) {
-            Element t = (Element) tps.item(i);
-            if (t.getParentNode() != root) continue;
-            if (templateName.equals(childText(t, "name"))) {
-                templateExists = true;
-                break;
+            // Добавить mainDataCompositionSchema если нет
+            if (firstChildByName(root, "mainDataCompositionSchema") == null) {
+                Element main = doc.createElement("mainDataCompositionSchema");
+                main.setTextContent(reportFqn + ".Template." + templateName);
+                // Anchor: перед templates, иначе перед forms/commands/extInfo, иначе append.
+                Node anchor = firstChildByName(root, "templates");
+                if (anchor == null) anchor = firstChildByName(root, "forms");
+                if (anchor == null) anchor = firstChildByName(root, "commands");
+                if (anchor == null) anchor = firstChildByName(root, "extInfo");
+                if (anchor != null) root.insertBefore(main, anchor);
+                else                root.appendChild(main);
+                changed = true;
             }
-        }
-        if (!templateExists) {
-            Element t = doc.createElement("templates");
-            t.setAttribute("uuid", UUID.randomUUID().toString());
-            appendText(doc, t, "name", templateName);
-            appendText(doc, t, "templateType", "DataCompositionSchema");
-            Node anchor = firstChildByName(root, "forms");
-            if (anchor == null) anchor = firstChildByName(root, "commands");
-            if (anchor == null) anchor = firstChildByName(root, "extInfo");
-            if (anchor != null) root.insertBefore(t, anchor);
-            else                root.appendChild(t);
-            changed = true;
-        }
 
-        if (changed) save(reportMdoFile, doc);
-        return changed;
+            // Добавить <templates> entry с этим именем если ещё нет
+            NodeList tps = root.getElementsByTagName("templates");
+            boolean templateExists = false;
+            for (int i = 0; i < tps.getLength(); i++) {
+                Element t = (Element) tps.item(i);
+                if (t.getParentNode() != root) continue;
+                if (templateName.equals(childText(t, "name"))) {
+                    templateExists = true;
+                    break;
+                }
+            }
+            if (!templateExists) {
+                Element t = doc.createElement("templates");
+                t.setAttribute("uuid", UUID.randomUUID().toString());
+                appendText(doc, t, "name", templateName);
+                appendText(doc, t, "templateType", "DataCompositionSchema");
+                Node anchor = firstChildByName(root, "forms");
+                if (anchor == null) anchor = firstChildByName(root, "commands");
+                if (anchor == null) anchor = firstChildByName(root, "extInfo");
+                if (anchor != null) root.insertBefore(t, anchor);
+                else                root.appendChild(t);
+                changed = true;
+            }
+
+            if (changed) save(reportMdoFile, doc);
+            return changed;
+        });
     }
 
     /**
@@ -635,37 +730,39 @@ public class MdoFileEditor {
         if (templateName == null || templateName.isEmpty()) {
             throw new ToolException("templateName required");
         }
-        Document doc = load(mdoFile);
-        Element root = doc.getDocumentElement();
+        return edit(mdoFile, () -> {
+            Document doc = load(mdoFile);
+            Element root = doc.getDocumentElement();
 
-        NodeList tps = root.getElementsByTagName("templates");
-        for (int i = 0; i < tps.getLength(); i++) {
-            Element t = (Element) tps.item(i);
-            if (t.getParentNode() != root) continue;
-            if (templateName.equals(childText(t, "name"))) {
-                return false; // already present
+            NodeList tps = root.getElementsByTagName("templates");
+            for (int i = 0; i < tps.getLength(); i++) {
+                Element t = (Element) tps.item(i);
+                if (t.getParentNode() != root) continue;
+                if (templateName.equals(childText(t, "name"))) {
+                    return false; // already present
+                }
             }
-        }
 
-        Element t = doc.createElement("templates");
-        t.setAttribute("uuid", UUID.randomUUID().toString());
-        appendText(doc, t, "name", templateName);
-        if (synonym != null && !synonym.isEmpty()) {
-            Element syn = doc.createElement("synonym");
-            appendText(doc, syn, "key", "ru");
-            appendText(doc, syn, "value", synonym);
-            t.appendChild(syn);
-        }
+            Element t = doc.createElement("templates");
+            t.setAttribute("uuid", UUID.randomUUID().toString());
+            appendText(doc, t, "name", templateName);
+            if (synonym != null && !synonym.isEmpty()) {
+                Element syn = doc.createElement("synonym");
+                appendText(doc, syn, "key", "ru");
+                appendText(doc, syn, "value", synonym);
+                t.appendChild(syn);
+            }
 
-        Node anchor = firstChildByName(root, "commands");
-        if (anchor == null) anchor = firstChildByName(root, "commandInterface");
-        if (anchor == null) anchor = firstChildByName(root, "help");
-        if (anchor == null) anchor = firstChildByName(root, "extInfo");
-        if (anchor != null) root.insertBefore(t, anchor);
-        else                root.appendChild(t);
+            Node anchor = firstChildByName(root, "commands");
+            if (anchor == null) anchor = firstChildByName(root, "commandInterface");
+            if (anchor == null) anchor = firstChildByName(root, "help");
+            if (anchor == null) anchor = firstChildByName(root, "extInfo");
+            if (anchor != null) root.insertBefore(t, anchor);
+            else                root.appendChild(t);
 
-        save(mdoFile, doc);
-        return true;
+            save(mdoFile, doc);
+            return true;
+        });
     }
 
     /**
@@ -684,10 +781,12 @@ public class MdoFileEditor {
      *         (или корень не {@code informationRegister}).
      */
     public boolean ensureInfRegWriteMode(IFile mdoFile) throws ToolException {
-        Document doc = load(mdoFile);
-        boolean changed = applyInfRegWriteModeToDoc(doc);
-        if (changed) save(mdoFile, doc);
-        return changed;
+        return edit(mdoFile, () -> {
+            Document doc = load(mdoFile);
+            boolean changed = applyInfRegWriteModeToDoc(doc);
+            if (changed) save(mdoFile, doc);
+            return changed;
+        });
     }
 
     /**
@@ -736,35 +835,37 @@ public class MdoFileEditor {
         if (registerFqn == null || registerFqn.isEmpty()) {
             throw new ToolException("register fqn is required");
         }
-        Document doc = load(mdoFile);
-        Element root = doc.getDocumentElement();
+        return edit(mdoFile, () -> {
+            Document doc = load(mdoFile);
+            Element root = doc.getDocumentElement();
 
-        // Dup check
-        NodeList existing = root.getElementsByTagName("registerRecords");
-        for (int i = 0; i < existing.getLength(); i++) {
-            Element r = (Element) existing.item(i);
-            if (r.getParentNode() != root) continue;
-            if (registerFqn.equals(r.getTextContent())) {
-                return false; // already present — no-op
+            // Dup check
+            NodeList existing = root.getElementsByTagName("registerRecords");
+            for (int i = 0; i < existing.getLength(); i++) {
+                Element r = (Element) existing.item(i);
+                if (r.getParentNode() != root) continue;
+                if (registerFqn.equals(r.getTextContent())) {
+                    return false; // already present — no-op
+                }
             }
-        }
 
-        Element rec = doc.createElement("registerRecords");
-        rec.setTextContent(registerFqn);
+            Element rec = doc.createElement("registerRecords");
+            rec.setTextContent(registerFqn);
 
-        // Анчор: перед <attributes>/<tabularSections>/<forms>/<commands>/<commandInterface>/<extInfo>.
-        // В каноне Phase B: после <unpostInPrivilegedMode>, перед <attributes>.
-        Node anchor = firstChildByName(root, "attributes");
-        if (anchor == null) anchor = firstChildByName(root, "tabularSections");
-        if (anchor == null) anchor = firstChildByName(root, "forms");
-        if (anchor == null) anchor = firstChildByName(root, "commands");
-        if (anchor == null) anchor = firstChildByName(root, "commandInterface");
-        if (anchor == null) anchor = firstChildByName(root, "extInfo");
-        if (anchor != null) root.insertBefore(rec, anchor);
-        else                root.appendChild(rec);
+            // Анчор: перед <attributes>/<tabularSections>/<forms>/<commands>/<commandInterface>/<extInfo>.
+            // В каноне Phase B: после <unpostInPrivilegedMode>, перед <attributes>.
+            Node anchor = firstChildByName(root, "attributes");
+            if (anchor == null) anchor = firstChildByName(root, "tabularSections");
+            if (anchor == null) anchor = firstChildByName(root, "forms");
+            if (anchor == null) anchor = firstChildByName(root, "commands");
+            if (anchor == null) anchor = firstChildByName(root, "commandInterface");
+            if (anchor == null) anchor = firstChildByName(root, "extInfo");
+            if (anchor != null) root.insertBefore(rec, anchor);
+            else                root.appendChild(rec);
 
-        save(mdoFile, doc);
-        return true;
+            save(mdoFile, doc);
+            return true;
+        });
     }
 
     /**
@@ -829,42 +930,45 @@ public class MdoFileEditor {
         if (valueName == null || valueName.isEmpty()) {
             throw new ToolException("enum value name required");
         }
-        Document doc = load(mdoFile);
-        Element root = doc.getDocumentElement();
+        edit(mdoFile, () -> {
+            Document doc = load(mdoFile);
+            Element root = doc.getDocumentElement();
 
-        NodeList existing = root.getChildNodes();
-        for (int i = 0; i < existing.getLength(); i++) {
-            Node k = existing.item(i);
-            if (k.getNodeType() != Node.ELEMENT_NODE || !"enumValues".equals(k.getNodeName())) {
-                continue;
+            NodeList existing = root.getChildNodes();
+            for (int i = 0; i < existing.getLength(); i++) {
+                Node k = existing.item(i);
+                if (k.getNodeType() != Node.ELEMENT_NODE || !"enumValues".equals(k.getNodeName())) {
+                    continue;
+                }
+                if (valueName.equals(childText((Element) k, "name"))) {
+                    throw new ToolException("enum value '" + valueName + "' already exists in "
+                        + mdoFile.getName());
+                }
             }
-            if (valueName.equals(childText((Element) k, "name"))) {
-                throw new ToolException("enum value '" + valueName + "' already exists in "
-                    + mdoFile.getName());
+
+            Element value = doc.createElement("enumValues");
+            value.setAttribute("uuid", UUID.randomUUID().toString());
+            appendText(doc, value, "name", valueName);
+            if (synonym != null && !synonym.isEmpty()) {
+                Element syn = doc.createElement("synonym");
+                appendText(doc, syn, "key", "ru");
+                appendText(doc, syn, "value", synonym);
+                value.appendChild(syn);
             }
-        }
+            if (comment != null && !comment.isEmpty()) {
+                appendText(doc, value, "comment", comment);
+            }
 
-        Element value = doc.createElement("enumValues");
-        value.setAttribute("uuid", UUID.randomUUID().toString());
-        appendText(doc, value, "name", valueName);
-        if (synonym != null && !synonym.isEmpty()) {
-            Element syn = doc.createElement("synonym");
-            appendText(doc, syn, "key", "ru");
-            appendText(doc, syn, "value", synonym);
-            value.appendChild(syn);
-        }
-        if (comment != null && !comment.isEmpty()) {
-            appendText(doc, value, "comment", comment);
-        }
+            Node anchor = firstChildByName(root, "forms");
+            if (anchor == null) anchor = firstChildByName(root, "commands");
+            if (anchor == null) anchor = firstChildByName(root, "commandInterface");
+            if (anchor == null) anchor = firstChildByName(root, "extInfo");
+            if (anchor != null) root.insertBefore(value, anchor);
+            else                root.appendChild(value);
 
-        Node anchor = firstChildByName(root, "forms");
-        if (anchor == null) anchor = firstChildByName(root, "commands");
-        if (anchor == null) anchor = firstChildByName(root, "commandInterface");
-        if (anchor == null) anchor = firstChildByName(root, "extInfo");
-        if (anchor != null) root.insertBefore(value, anchor);
-        else                root.appendChild(value);
-
-        save(mdoFile, doc);
+            save(mdoFile, doc);
+            return null;
+        });
     }
 
     /**
@@ -1004,20 +1108,31 @@ public class MdoFileEditor {
         if (types == null || types.isEmpty()) {
             throw new ToolException("types is empty");
         }
+        TypeStringParser.requireBoundedStringInComposite(types);
         Element t = doc.createElement("type");
-        // append <types> для каждого; qualifiers — только для первого
-        String first = types.get(0);
-        appendTypeAndQualifiers(doc, t, first);
-        for (int i = 1; i < types.size(); i++) {
-            String extra = types.get(i);
-            String base = baseOf(extra);
-            // вставляем <types>X</types> ПЕРЕД qualifiers — в каноническом .mdo все <types>
-            // идут подряд, qualifiers после. Найдём первый non-<types> child и insertBefore.
-            Element typesEl = doc.createElement("types");
-            typesEl.setTextContent(base);
-            Node qualifierAnchor = firstNonTypesChild(t);
-            if (qualifierAnchor != null) t.insertBefore(typesEl, qualifierAnchor);
-            else                          t.appendChild(typesEl);
+        // В каноническом .mdo все <types> идут подряд, квалификаторы после. Квалификатор пишется для каждого типа,
+        // который его задаёт, независимо от позиции в списке (раньше длина строки не первой пропадала); пустой
+        // квалификатор нужен только первому типу, повтор одноимённого не пишется.
+        java.util.List<Element> qualifiers = new java.util.ArrayList<>();
+        java.util.Set<String> seen = new java.util.HashSet<>();
+        for (int i = 0; i < types.size(); i++) {
+            Element part = doc.createElement("type");
+            appendTypeAndQualifiers(doc, part, types.get(i));
+            for (Node k = part.getFirstChild(); k != null; ) {
+                Node next = k.getNextSibling();
+                if (k instanceof Element e) {
+                    if ("types".equals(e.getNodeName())) {
+                        t.appendChild(e);
+                    } else if (!seen.contains(e.getNodeName()) && (i == 0 || e.hasChildNodes())) {
+                        seen.add(e.getNodeName());
+                        qualifiers.add(e);
+                    }
+                }
+                k = next;
+            }
+        }
+        for (Element q : qualifiers) {
+            t.appendChild(q);
         }
         return t;
     }
@@ -1133,12 +1248,207 @@ public class MdoFileEditor {
         return null;
     }
 
+    /**
+     * Фабрика для инструментов бандлов без инъекции менеджера модели: сервис берётся при вызове. Недоступный
+     * менеджер модели не отказ: ожидание модели тогда пропускается, как в тестовом конструкторе.
+     */
+    public static MdoFileEditor fromPlatform() {
+        IBmModelManager models = null;
+        try {
+            models = com._1c.g5.wiring.ServiceAccess.get(IBmModelManager.class);
+        } catch (RuntimeException | LinkageError e) {
+            // менеджера нет: правка файла выполнится без ожидания модели
+        }
+        return new MdoFileEditor(models, EditGate.fromPlatform());
+    }
+
+    /**
+     * Создаёт (при наличии заменяет) файл прав роли {@code Rights.rights} и сверяет записанное с диском
+     * (T79, A14). Гейт редактируемости, замок файла и ожидание модели те же, что у остальных DOM-правок
+     * ({@link #edit}). Права разрешены вызывающим заранее ({@link RoleRights#parse}); здесь только запись.
+     *
+     * @return что реально лежит в файле после записи
+     */
+    public RoleRights.Counts createRoleRights(IFile rightsFile, List<RoleRights.Grant> grants) throws ToolException {
+        byte[] bytes = RoleRights.bytes(RoleRights.toXml(grants));
+        edit(rightsFile, () -> {
+            try {
+                if (rightsFile.exists()) {
+                    rightsFile.setContents(new ByteArrayInputStream(bytes), true, true, new NullProgressMonitor());
+                } else {
+                    createParentFolders(rightsFile);
+                    rightsFile.create(new ByteArrayInputStream(bytes), true, new NullProgressMonitor());
+                }
+            } catch (CoreException e) {
+                throw new ToolException("не удалось записать " + rightsFile.getFullPath() + ": " + e.getMessage());
+            }
+            return Boolean.TRUE;
+        });
+        return RoleRights.count(readBytes(rightsFile));
+    }
+
+    private static void createParentFolders(IFile file) throws CoreException {
+        java.util.ArrayDeque<org.eclipse.core.resources.IFolder> missing = new java.util.ArrayDeque<>();
+        for (org.eclipse.core.resources.IContainer c = file.getParent();
+                c instanceof org.eclipse.core.resources.IFolder folder && !c.exists(); c = c.getParent()) {
+            missing.push(folder);
+        }
+        for (org.eclipse.core.resources.IFolder folder : missing) {
+            folder.create(true, true, new NullProgressMonitor());
+        }
+    }
+
+    private static byte[] readBytes(IFile file) throws ToolException {
+        try (InputStream in = file.getContents()) {
+            return in == null ? new byte[0] : in.readAllBytes();
+        } catch (IOException | CoreException e) {
+            throw new ToolException("не удалось прочитать " + file.getFullPath() + ": " + e.getMessage());
+        }
+    }
+
+    /** Итог {@link #ensureModuleExtended}. */
+    public enum ModuleMark {
+        /** Объект не заимствованный или {@code .mdo} нет: файл не тронут. */
+        NOT_APPLICABLE,
+        /** Объект заимствованный, но блока {@code extension} в {@code .mdo} нет: поставить признак некуда, файл не тронут. */
+        NO_EXTENSION_BLOCK,
+        /** Признак уже стоял: файл не тронут. */
+        ALREADY,
+        /** Признак поставлен в {@code .mdo}. */
+        SET
+    }
+
+    /**
+     * Ставит {@code <element>Extended</element>} в блок {@code extension} заимствованного объекта (A15):
+     * без признака EDT не считает модуль расширяющим основной. Свой объект расширения и уже расширенный
+     * модуль файл не меняют. Запись под замком {@code .mdo} за гейтом редактируемости, затем ожидание модели.
+     *
+     * @param element имя свойства модуля: {@code module}, {@code objectModule}, {@code managerModule}, ...
+     */
+    public ModuleMark ensureModuleExtended(IFile mdoFile, String element) throws ToolException {
+        return edit(mdoFile, () -> {
+            if (!mdoFile.exists()) {
+                return ModuleMark.NOT_APPLICABLE;
+            }
+            Document doc = load(mdoFile);
+            Element root = doc.getDocumentElement();
+            if (!"Adopted".equals(childText(root, "objectBelonging"))) {
+                return ModuleMark.NOT_APPLICABLE;
+            }
+            Node extNode = firstChildByName(root, "extension");
+            if (!(extNode instanceof Element ext)) {
+                return ModuleMark.NO_EXTENSION_BLOCK;
+            }
+            Node existing = firstChildByName(ext, element);
+            if (existing != null && MODULE_EXTENDED.equals(existing.getTextContent())) {
+                return ModuleMark.ALREADY;
+            }
+            if (existing != null) {
+                existing.setTextContent(MODULE_EXTENDED);
+            } else {
+                Element mark = doc.createElement(element);
+                mark.setTextContent(MODULE_EXTENDED);
+                Node base = firstChildByName(ext, "extendedConfigurationObject");
+                ext.insertBefore(mark, base == null ? ext.getFirstChild() : base.getNextSibling());
+            }
+            save(mdoFile, doc);
+            return ModuleMark.SET;
+        });
+    }
+
+    /**
+     * Заимствованный ли объект: чтение без замка и гейта (своим объектам расширения правка {@code .mdo} не нужна, и
+     * ждать модель ради этого незачем). Нечитаемый файл считается заимствованным: решит {@link #ensureModuleExtended}.
+     */
+    public static boolean isAdopted(IFile mdoFile) {
+        try {
+            return mdoFile.exists() && "Adopted".equals(childText(load(mdoFile).getDocumentElement(), "objectBelonging"));
+        } catch (ToolException e) {
+            return true;
+        }
+    }
+
+    /** Значение признака модуля так, как оно лежит в {@code .mdo} на диске ({@code null}: нет файла или признака). */
+    public static String readModuleMark(IFile mdoFile, String element) throws ToolException {
+        if (!mdoFile.exists()) {
+            return null;
+        }
+        Element root = load(mdoFile).getDocumentElement();
+        Node extNode = firstChildByName(root, "extension");
+        if (!(extNode instanceof Element ext)) {
+            return null;
+        }
+        Node mark = firstChildByName(ext, element);
+        return mark == null ? null : mark.getTextContent();
+    }
+
+    private static final String MODULE_EXTENDED = "Extended";
+
+    /**
+     * Единственный вход в цикл «чтение, правка, запись». Сначала гейт редактируемости (A12): файл
+     * существует, цель резолвится, отказ приходит до чтения и записи. Затем тело под замком файла, иначе
+     * параллельные вызовы затирают правки друг друга (A13). Ожидание BM-синхронизации снаружи замка:
+     * она не часть цикла, а на большой конфигурации упиралась бы в предел ожидания следующий вызов.
+     */
+    private <T> T edit(IFile file, Callable<T> body) throws ToolException {
+        if (gate != null) {
+            gate.requireEditable(file.getProject(), file);
+        }
+        T result = FileEditLocks.withLock(file, body);
+        awaitModel(file);
+        return result;
+    }
+
+    /**
+     * Запись дошла до диска, а модель могла её не принять: файл верный, повторного импорта не будет, и объект в модели
+     * расходится с файлом молча (живой зонд 1.28.0). После ожидания модели проверка простая: есть ли реквизит в объекте.
+     * Нет ответа — ничего: проверка только добавляет предупреждение.
+     *
+     * @param accessor {@code getAttributes}, {@code getDimensions} или {@code getResources}
+     */
+    public void warnIfNotInModel(IProject project, String fqn, String accessor, String name) {
+        if (bmModelManager == null) return;
+        Boolean present;
+        try {
+            present = bmModelManager.executeReadOnlyTask(project,
+                (com._1c.g5.v8.bm.integration.IBmSingleNamespaceTask<Boolean>) txn -> hasMember(txn.getTopObjectByFqn(fqn), accessor, name));
+        } catch (RuntimeException | LinkageError e) {
+            return;
+        }
+        if (Boolean.FALSE.equals(present)) {
+            ToolWarnings.add("'" + name + "' is written to the .mdo file, but the EDT model of " + fqn + " does not have it "
+                + "after synchronization: get_md_object may not show it until the file changes again. Compare with "
+                + "list_attributes; rewrite the file (any later edit of this object) or reopen the project");
+        }
+    }
+
+    /** {@code null} — объект или коллекцию не прочитать. */
+    public static Boolean hasMember(Object owner, String accessor, String name) {
+        if (owner == null) return null;
+        try {
+            if (!(owner.getClass().getMethod(accessor).invoke(owner) instanceof Iterable<?> members)) return null;
+            for (Object member : members) {
+                if (member instanceof com._1c.g5.v8.dt.metadata.mdclass.MdObject md && name.equals(md.getName())) return Boolean.TRUE;
+            }
+            return Boolean.FALSE;
+        } catch (ReflectiveOperationException e) {
+            return null;
+        }
+    }
+
+    private void awaitModel(IFile file) {
+        BmSyncWaiter.awaitModelOrWarnNoRefresh(bmModelManager, file.getProject());
+    }
+
     private static Document load(IFile file) throws ToolException {
         try {
             DocumentBuilderFactory dbf = DocumentBuilderFactory.newInstance();
             dbf.setNamespaceAware(true);
             DocumentBuilder db = dbf.newDocumentBuilder();
-            Document doc = db.parse(file.getContents());
+            Document doc;
+            try (InputStream in = file.getContents()) {
+                doc = db.parse(in);
+            }
             stripWhitespace(doc.getDocumentElement());
             return doc;
         } catch (CoreException | ParserConfigurationException | SAXException | IOException e) {
@@ -1171,11 +1481,6 @@ public class MdoFileEditor {
             file.setContents(new ByteArrayInputStream(bytes), true, true, new NullProgressMonitor());
         } catch (TransformerException | CoreException e) {
             throw new ToolException("failed to write " + file.getFullPath() + ": " + e.getMessage());
-        }
-        if (bmModelManager != null) {
-            try {
-                bmModelManager.waitModelSynchronization(file.getProject());
-            } catch (Throwable ignored) { /* best-effort */ }
         }
     }
 }

@@ -10,6 +10,7 @@ import org.eclipse.core.resources.IFile;
 import org.eclipse.core.resources.IProject;
 import org.eclipse.core.resources.IWorkspaceRoot;
 import org.eclipse.core.resources.ResourcesPlugin;
+import ru.fedukhin.edt.mcp.core.api.ToolProperty;
 import ru.fedukhin.edt.mcp.core.api.IMcpTool;
 import ru.fedukhin.edt.mcp.core.api.ToolException;
 import ru.fedukhin.edt.mcp.tools.bsl.internal.BslAstReader;
@@ -17,6 +18,8 @@ import ru.fedukhin.edt.mcp.tools.bsl.internal.BslAstReader.MethodInfo;
 import ru.fedukhin.edt.mcp.tools.bsl.internal.BslParseException;
 
 public class ListModuleMethodsTool implements IMcpTool {
+
+    @Override public boolean readOnly() { return true; }
 
     private final Supplier<IWorkspaceRoot> rootSupplier;
     private final BslAstReader reader;
@@ -32,14 +35,14 @@ public class ListModuleMethodsTool implements IMcpTool {
     }
 
     @Override public String name() { return "list_module_methods"; }
-    @Override public String description() { return "List procedures and functions in a BSL module with positions"; }
+    @Override public String description() { return "List procedures and functions in a BSL module with positions (reads the file on disk, not unsaved editor text)"; }
 
     @Override public Map<String, Object> inputSchema() {
         Map<String, Object> projectProp = new LinkedHashMap<>(); projectProp.put("type", "string");
         Map<String, Object> pathProp = new LinkedHashMap<>(); pathProp.put("type", "string");
         Map<String, Object> properties = new LinkedHashMap<>();
-        properties.put("project", projectProp);
-        properties.put("path", pathProp);
+        properties.put("project", ToolProperty.described(projectProp, "EDT workspace project name"));
+        properties.put("path", ToolProperty.described(pathProp, "Project-relative BSL module path"));
         Map<String, Object> schema = new LinkedHashMap<>();
         schema.put("type", "object");
         schema.put("properties", properties);

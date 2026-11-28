@@ -23,6 +23,23 @@ public class MdObjectFactoryTest {
 
     private final MdObjectRegistry registry = new MdObjectRegistry();
 
+    /** Новый объект дописывается в коллекцию корня: судит корень конфигурации, до транзакции. */
+    @Test
+    public void lockedRoot_refusedBeforeTransaction() throws Exception {
+        IProject project = mock(IProject.class);
+        BmPersistentExecutor executor = mock(BmPersistentExecutor.class);
+        org.mockito.Mockito.doThrow(new ru.fedukhin.edt.mcp.core.api.ToolException("на поддержке"))
+            .when(executor).requireEditable(project, "Configuration");
+        try {
+            new MdObjectFactory(executor, mock(IConfigurationProvider.class), registry)
+                .create(project, "Catalog", "New", null, null);
+            org.junit.Assert.fail("корень на поддержке обязан дать отказ");
+        } catch (ru.fedukhin.edt.mcp.core.api.ToolException e) {
+            assertEquals("на поддержке", e.getMessage());
+        }
+        org.mockito.Mockito.verify(executor, org.mockito.Mockito.never()).execute(any(), any(), any());
+    }
+
     @Test
     public void createCatalog_addsToContainmentAndAttaches() throws Exception {
         IProject project = mock(IProject.class);

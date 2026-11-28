@@ -38,7 +38,7 @@ public final class TestCatalog {
     public record Selection(List<String> tests, List<String> skippedClientModules) { }
 
     private static final Pattern SCENARIOS = Pattern.compile(
-        "(?im)^[ \\t]*(?:Процедура|Procedure)[ \\t]+(?:ИсполняемыеСценарии|ExecutableScenarios)[ \\t]*\\(");
+        "(?imu)^[ \\t]*(?:Процедура|Procedure)[ \\t]+(?:ИсполняемыеСценарии|ExecutableScenarios)[ \\t]*\\(");
 
     private static final Pattern REGISTRATION = Pattern.compile(
         "(?iu)(?:ДобавитьТест|AddTest)\\s*\\(\\s*\"([^\"]+)\"");

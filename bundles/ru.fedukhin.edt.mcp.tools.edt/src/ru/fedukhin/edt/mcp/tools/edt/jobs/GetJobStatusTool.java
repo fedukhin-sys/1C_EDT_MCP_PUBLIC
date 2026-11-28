@@ -17,10 +17,18 @@ import ru.fedukhin.edt.mcp.core.jobs.McpJobs;
  */
 public class GetJobStatusTool implements IMcpTool {
 
+    @Override public boolean readOnly() { return true; }
+
     static final int DEFAULT_WAIT_SECONDS = 60;
-    /** Ниже ~5-минутного обрыва вызова транспортом MCP. */
+    /** Ниже наблюдаемого в Codex предела ожидания tools/call (300 с). */
     static final int MAX_WAIT_SECONDS = 240;
 
+    @FunctionalInterface
+    public interface Dialogs {
+        List<Map<String, Object>> open() throws ToolException;
+    }
+
+    private final Dialogs dialogs;
     private final Supplier<McpJobs> jobs;
 
     @Inject
@@ -29,16 +37,21 @@ public class GetJobStatusTool implements IMcpTool {
     }
 
     public GetJobStatusTool(Supplier<McpJobs> jobs) {
+        this(jobs, () -> ru.fedukhin.edt.mcp.core.api.IDialogWatch.find().openDialogs());
+    }
+
+    public GetJobStatusTool(Supplier<McpJobs> jobs, Dialogs dialogs) {
+        this.dialogs = dialogs;
         this.jobs = jobs;
     }
 
     @Override public String name() { return "get_job_status"; }
 
     @Override public String description() {
-        return "Status and result of a background job started by a long-running tool "
-            + "(create_infobase_from_dt, restore_infobase_from_dt, update_extensions_from_cfe, "
-            + "update_project_from_infobase). waitSeconds (0-240, default 60) blocks until the job "
-            + "finishes or the wait expires; call again while status is RUNNING.";
+        return "Status and result of a background job. "
+            + "waitSeconds (0-240, default 60) blocks until the job "
+            + "finishes or the wait expires; call again while status is RUNNING. HUNG: limit passed >60 s ago, "
+            + "body not returned, lock held; keep polling (hungFor = seconds since the limit, stage, stack).";
     }
 
     @Override public Map<String, Object> inputSchema() {
@@ -71,7 +84,21 @@ public class GetJobStatusTool implements IMcpTool {
             "задание '" + id + "' не найдено. Задания живут в памяти этой инстанции 1C:EDT и "
                 + "теряются при её перезапуске; текущие задания покажет list_jobs"));
         if (wait > 0) job.await(Duration.ofSeconds(wait));
-        return job.toMap();
+        Map<String, Object> out = job.toMap();
+        if (!job.isFinished()) {
+            try {
+                var open = dialogs.open();
+                if (!open.isEmpty()) {
+                    out.put("openWorkbenchDialogs", open);
+                    if (job.waitingForSyncQuestion()) {
+                        out.put("blockedByDialog", Map.of("scope", "job", "reason", "infobaseSynchronizationQuestion"));
+                    }
+                }
+            } catch (ToolException | LinkageError e) {
+                out.put("dialogStatusWarning", e.getMessage() == null ? "Сторож окон недоступен" : e.getMessage());
+            }
+        }
+        return out;
     }
 
     /**

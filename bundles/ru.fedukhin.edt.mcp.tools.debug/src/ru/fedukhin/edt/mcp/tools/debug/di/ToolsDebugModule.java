@@ -67,7 +67,7 @@ public class ToolsDebugModule extends AbstractServiceAwareModule {
 
         // Plan 2 seam
         bind(BreakpointService.class);
-        bind(ExceptionBreakpointService.class);
+        bind(ExceptionBreakpointService.class).in(Singleton.class);   // счётчик владельцев общей точки: один на процесс
 
         // Plan 3 seams
         bind(InfobaseLookup.class);

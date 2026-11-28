@@ -146,6 +146,148 @@ public class DcsFileEditorTest {
                 paramIdx >= 0 && svIdx >= 0 && paramIdx < svIdx);
     }
 
+    // --- T62: формат как в реальных схемах (dcs.1, dcs.2, dcs.3) ---
+
+    private static final String D4P1_NS = "http://v8.1c.ru/8.1/data/enterprise/current-config";
+
+    @Test
+    public void dateParameter_writesXsDateTime() throws Exception {
+        Document doc = parse(SKELETON);
+        DcsFileEditor.applyAddParameter(doc, "Начало", "Date", null);
+        DcsFileEditor.applyAddParameter(doc, "Конец", "DateTime", null);
+        DcsFileEditor.applyAddParameter(doc, "Обычный", "xs:dateTime", null);
+        Element root = doc.getDocumentElement();
+
+        Element vtDate = firstChild(findChildByNameTag(root, "parameter", "Начало"), "valueType");
+        assertEquals("xs:dateTime", firstChild(vtDate, "v8:Type").getTextContent());
+        assertEquals("Date", firstChild(firstChild(vtDate, "v8:DateQualifiers"),
+                "v8:DateFractions").getTextContent());
+
+        Element vtTime = firstChild(findChildByNameTag(root, "parameter", "Конец"), "valueType");
+        assertEquals("xs:dateTime", firstChild(vtTime, "v8:Type").getTextContent());
+        assertEquals("DateTime", firstChild(firstChild(vtTime, "v8:DateQualifiers"),
+                "v8:DateFractions").getTextContent());
+
+        // явный xs:dateTime пишется как DateTime: тип без квалификатора в корпусе не встречается
+        Element vtPlain = firstChild(findChildByNameTag(root, "parameter", "Обычный"), "valueType");
+        assertEquals("xs:dateTime", firstChild(vtPlain, "v8:Type").getTextContent());
+        assertEquals("DateTime", firstChild(firstChild(vtPlain, "v8:DateQualifiers"),
+                "v8:DateFractions").getTextContent());
+    }
+
+    @Test
+    public void catalogRefParameter_writesNamespace() throws Exception {
+        Document doc = parse(SKELETON);
+        DcsFileEditor.applyAddParameter(doc, "Склад", "v8:CatalogRef.Склады", null);
+        DcsFileEditor.applyAddParameter(doc, "Статус", "EnumRef.СтатусыЗаказов", null);
+        Element root = doc.getDocumentElement();
+
+        Element t1 = firstChild(firstChild(findChildByNameTag(root, "parameter", "Склад"),
+                "valueType"), "v8:Type");
+        assertEquals("d4p1:CatalogRef.Склады", t1.getTextContent());
+        assertEquals(D4P1_NS, t1.getAttribute("xmlns:d4p1"));
+
+        Element t2 = firstChild(firstChild(findChildByNameTag(root, "parameter", "Статус"),
+                "valueType"), "v8:Type");
+        assertEquals("d4p1:EnumRef.СтатусыЗаказов", t2.getTextContent());
+        assertEquals(D4P1_NS, t2.getAttribute("xmlns:d4p1"));
+    }
+
+    @Test
+    public void standardTypeParameter_hasNoNamespaceDeclaration() throws Exception {
+        Document doc = parse(SKELETON);
+        DcsFileEditor.applyAddParameter(doc, "Период", "v8:StandardPeriod", null);
+        Element t = firstChild(firstChild(findChildByNameTag(doc.getDocumentElement(), "parameter",
+                "Период"), "valueType"), "v8:Type");
+        assertEquals("v8:StandardPeriod", t.getTextContent());
+        assertFalse(t.hasAttribute("xmlns:d4p1"));
+    }
+
+    @Test
+    public void dataSetInsertedBeforeParameters() throws Exception {
+        Document doc = parse(SKELETON);
+        DcsFileEditor.applyAddDataSetQuery(doc, "Первый", null, "ВЫБРАТЬ 1");
+        DcsFileEditor.applyAddParameter(doc, "П1", "xs:string", null);
+        DcsFileEditor.applyAddTotalField(doc, "Сумма", "Сумма(Сумма)", null);
+        DcsFileEditor.applyAddDataSetQuery(doc, "Второй", null, "ВЫБРАТЬ 2");
+
+        java.util.List<String> order = new java.util.ArrayList<>();
+        NodeList kids = doc.getDocumentElement().getChildNodes();
+        for (int i = 0; i < kids.getLength(); i++) {
+            if (kids.item(i).getNodeType() == Node.ELEMENT_NODE) order.add(kids.item(i).getNodeName());
+        }
+        assertEquals(java.util.List.of("dataSource", "dataSet", "dataSet", "totalField", "parameter",
+                "settingsVariant"), order);
+        // второй набор встал сразу после первого
+        Element second = findChildByNameTag(doc.getDocumentElement(), "dataSet", "Второй");
+        Node prev = second.getPreviousSibling();
+        while (prev != null && prev.getNodeType() != Node.ELEMENT_NODE) prev = prev.getPreviousSibling();
+        assertEquals("Первый", firstChild((Element) prev, "name").getTextContent());
+    }
+
+    @Test
+    public void firstQuerySet_replacesEmptySkeletonSet() throws Exception {
+        Document doc = parse(SKELETON);
+        assertTrue(DcsFileEditor.applyAddDataSetQuery(doc, "Остатки", null, "ВЫБРАТЬ 1"));
+        Element root = doc.getDocumentElement();
+        assertNull("пустой скелетный набор должен исчезнуть",
+                findChildByNameTag(root, "dataSet", "НаборДанных1"));
+        assertNotNull(findChildByNameTag(root, "dataSet", "Остатки"));
+        assertEquals(1, root.getElementsByTagName("dataSet").getLength());
+        // второй набор ничего не заменяет
+        DcsFileEditor.applyAddDataSetQuery(doc, "Обороты", null, "ВЫБРАТЬ 2");
+        assertEquals(2, root.getElementsByTagName("dataSet").getLength());
+        assertNotNull(findChildByNameTag(root, "dataSet", "Остатки"));
+    }
+
+    @Test
+    public void firstQuerySet_keepsSkeletonSetWithFields() throws Exception {
+        Document doc = parse(SKELETON);
+        DcsFileEditor.applyAddDataSetField(doc, "НаборДанных1", "Код", null);
+        DcsFileEditor.applyAddDataSetQuery(doc, "Остатки", null, "ВЫБРАТЬ 1");
+        Element root = doc.getDocumentElement();
+        assertNotNull("набор с полями — не скелетный, остаётся",
+                findChildByNameTag(root, "dataSet", "НаборДанных1"));
+        assertEquals(2, root.getElementsByTagName("dataSet").getLength());
+    }
+
+    @Test
+    public void firstQuerySet_keepsSkeletonSetReferencedByLink() throws Exception {
+        String link = "\t<dataSetLink><sourceDataSet>НаборДанных1</sourceDataSet>"
+                + "<destinationDataSet>Другой</destinationDataSet>"
+                + "<sourceExpression>A</sourceExpression><destinationExpression>B</destinationExpression>"
+                + "</dataSetLink>\n\t<settingsVariant>";
+        Document doc = parse(SKELETON.replace("\t<settingsVariant>", link));
+        DcsFileEditor.applyAddDataSetQuery(doc, "Остатки", null, "ВЫБРАТЬ 1");
+        Element root = doc.getDocumentElement();
+        assertNotNull("скелетный набор со связью не заменяется",
+                findChildByNameTag(root, "dataSet", "НаборДанных1"));
+        assertEquals(2, root.getElementsByTagName("dataSet").getLength());
+    }
+
+    @Test
+    public void querySetNamedLikeSkeleton_replacesSkeleton() throws Exception {
+        Document doc = parse(SKELETON);
+        assertTrue("запрос с именем скелета заменяет его, а не даёт added=false",
+                DcsFileEditor.applyAddDataSetQuery(doc, "НаборДанных1", null, "ВЫБРАТЬ 1"));
+        Element ds = findChildByNameTag(doc.getDocumentElement(), "dataSet", "НаборДанных1");
+        assertEquals("DataSetQuery", ds.getAttribute("xsi:type"));
+        assertEquals(1, doc.getDocumentElement().getElementsByTagName("dataSet").getLength());
+        // теперь это настоящий набор: повтор - no-op
+        assertFalse(DcsFileEditor.applyAddDataSetQuery(doc, "НаборДанных1", null, "ВЫБРАТЬ 1"));
+    }
+
+    @Test
+    public void firstQuerySet_keepsForeignObjectSet() throws Exception {
+        String xml = SKELETON.replace("<name>НаборДанных1</name>", "<name>Чужой</name>")
+                .replace("<objectName>НаборДанных1</objectName>", "<objectName>Чужой</objectName>");
+        Document doc = parse(xml);
+        DcsFileEditor.applyAddDataSetQuery(doc, "Остатки", null, "ВЫБРАТЬ 1");
+        Element root = doc.getDocumentElement();
+        assertNotNull(findChildByNameTag(root, "dataSet", "Чужой"));
+        assertEquals(2, root.getElementsByTagName("dataSet").getLength());
+    }
+
     // ---
 
     private static Document parse(String xml) throws Exception {

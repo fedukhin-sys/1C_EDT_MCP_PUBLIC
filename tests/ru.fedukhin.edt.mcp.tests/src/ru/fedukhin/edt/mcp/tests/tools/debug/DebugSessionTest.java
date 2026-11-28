@@ -191,6 +191,108 @@ public class DebugSessionTest {
         verify(target, never()).suspend();
     }
 
+    // ---------------- T98 (A39) ----------------
+
+    @Test
+    public void resume_withSuspendedThreadButCanResumeFalse() throws Exception {
+        // Цель 1С при остановленном потоке отвечает canResume()=false: возобновляем поток, а не тупик цели.
+        IRuntimeDebugClientTarget target = mock(IRuntimeDebugClientTarget.class);
+        when(target.isTerminated()).thenReturn(false);
+        when(target.canResume()).thenReturn(false);
+        IRuntimeDebugTargetThread suspended = mock(IRuntimeDebugTargetThread.class);
+        when(suspended.isSuspended()).thenReturn(true);
+        when(suspended.canResume()).thenReturn(true);
+        when(target.getThreads()).thenReturn(new IRuntimeDebugTargetThread[] { suspended });
+        FakeEventSource events = new FakeEventSource();
+        DebugSession session = newSession(target, events);
+        doAnswer(inv -> { events.fire(suspendEventFrom(target)); return null; }).when(suspended).resume();
+
+        DebugStateDto s = session.resume(2);
+
+        verify(suspended).resume();
+        verify(target, never()).resume();
+        assertEquals(DebugStateDto.SUSPENDED, s.state());
+    }
+
+    @Test
+    public void resume_noThreadCanResume_fallsBackToTargetResume() throws Exception {
+        IRuntimeDebugClientTarget target = mock(IRuntimeDebugClientTarget.class);
+        when(target.isTerminated()).thenReturn(false);
+        when(target.canResume()).thenReturn(false);
+        DebugSession session = newSession(target, new FakeEventSource());
+
+        session.resume(1);
+
+        verify(target).resume();   // прежний путь: цель сама ответит
+    }
+
+    @Test
+    public void pause_afterTimeout_secondCallWaitsForArmedRequest() throws Exception {
+        IRuntimeDebugClientTarget target = mock(IRuntimeDebugClientTarget.class);
+        when(target.isTerminated()).thenReturn(false);
+        java.util.concurrent.atomic.AtomicBoolean suspended = new java.util.concurrent.atomic.AtomicBoolean(false);
+        when(target.isSuspended()).thenAnswer(inv -> suspended.get());
+        IRuntimeDebugTargetThread thread = mock(IRuntimeDebugTargetThread.class);
+        when(thread.isSuspended()).thenAnswer(inv -> suspended.get());
+        when(target.getThreads()).thenReturn(new IRuntimeDebugTargetThread[] { thread });
+        FakeEventSource events = new FakeEventSource();
+        DebugSession session = newSession(target, events);
+        session.setPauseTimeoutSeconds(1);
+
+        DebugStateDto first = session.pause();          // SUSPEND не пришёл: вышли по пределу
+        assertTrue(first.timedOut());
+
+        AtomicReference<DebugStateDto> second = new AtomicReference<>();
+        Thread caller = new Thread(() -> {
+            try { second.set(session.pause()); } catch (ToolException e) { fail(e.getMessage()); }
+        });
+        caller.start();
+        Thread.sleep(150);
+        suspended.set(true);
+        events.fire(suspendEventFrom(target));          // запрос из первого вызова наконец исполнен
+        caller.join(3000);
+
+        assertEquals(DebugStateDto.SUSPENDED, second.get().state());
+        org.mockito.Mockito.verify(target, org.mockito.Mockito.times(1)).suspend();   // второй suspend() не слали
+    }
+
+    @Test
+    public void pause_suspendThrows_requestNotRemembered() throws Exception {
+        IRuntimeDebugClientTarget target = mock(IRuntimeDebugClientTarget.class);
+        when(target.isTerminated()).thenReturn(false);
+        doAnswer(inv -> { throw new org.eclipse.debug.core.DebugException(new org.eclipse.core.runtime.Status(
+            org.eclipse.core.runtime.IStatus.ERROR, "t", "no")); }).when(target).suspend();
+        DebugSession session = newSession(target, new FakeEventSource());
+        session.setPauseTimeoutSeconds(1);
+
+        try {
+            session.pause();
+            fail("сбой suspend() обязан дойти до вызывающего");
+        } catch (ToolException expected) {
+            // ожидаемо
+        }
+        try {
+            session.pause();
+        } catch (ToolException expected) {
+            // второй вызов снова шлёт suspend(), а не ждёт несуществующий запрос
+        }
+        org.mockito.Mockito.verify(target, org.mockito.Mockito.times(2)).suspend();
+    }
+
+    @Test
+    public void pause_waitTimesOutAgain_requestSentAnew() throws Exception {
+        IRuntimeDebugClientTarget target = mock(IRuntimeDebugClientTarget.class);
+        when(target.isTerminated()).thenReturn(false);
+        DebugSession session = newSession(target, new FakeEventSource());
+        session.setPauseTimeoutSeconds(1);
+
+        session.pause();   // suspend() ушёл, события нет
+        session.pause();   // ждёт взведённый запрос, снова пусто: запрос считается потерянным
+        session.pause();   // шлёт заново
+
+        org.mockito.Mockito.verify(target, org.mockito.Mockito.times(2)).suspend();
+    }
+
     private static DebugEvent suspendEventFrom(IRuntimeDebugClientTarget target) {
         // event source is the target itself; getDebugTarget() on an IDebugTarget returns itself
         when(target.getDebugTarget()).thenReturn(target);

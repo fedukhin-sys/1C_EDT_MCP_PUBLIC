@@ -11,9 +11,11 @@ import org.eclipse.core.resources.IProject;
 import org.eclipse.core.resources.IWorkspaceRoot;
 import org.eclipse.core.resources.ResourcesPlugin;
 import org.eclipse.emf.ecore.EObject;
+import ru.fedukhin.edt.mcp.core.api.ToolProperty;
 import ru.fedukhin.edt.mcp.core.api.IMcpTool;
 import ru.fedukhin.edt.mcp.core.api.ToolException;
 import ru.fedukhin.edt.mcp.tools.md.internal.BmPersistentExecutor;
+import ru.fedukhin.edt.mcp.tools.md.internal.MdNames;
 import ru.fedukhin.edt.mcp.tools.md.internal.MdObjectLocator;
 
 /**
@@ -23,6 +25,8 @@ import ru.fedukhin.edt.mcp.tools.md.internal.MdObjectLocator;
  * <p>Result: {@code { fqn, role, oldName, newName }}.
  */
 public final class RenameAttributeTool implements IMcpTool {
+
+    @Override public boolean destructive() { return true; }
 
     private final Supplier<IWorkspaceRoot> rootSupplier;
     private final BmPersistentExecutor    executor;
@@ -48,11 +52,11 @@ public final class RenameAttributeTool implements IMcpTool {
     public Map<String, Object> inputSchema() {
         Map<String, Object> strType = Map.of("type", "string");
         Map<String, Object> props = new LinkedHashMap<>();
-        props.put("project", strType);
-        props.put("fqn",     strType);
-        props.put("role",    strType);
-        props.put("oldName", strType);
-        props.put("newName", strType);
+        props.put("project", ToolProperty.described(strType, "EDT workspace project name"));
+        props.put("fqn",     ToolProperty.described(strType, "Fully qualified metadata name"));
+        props.put("role",    ToolProperty.described(strType, "Attribute role, such as a dimension or resource"));
+        props.put("oldName", ToolProperty.described(strType, "Current attribute name"));
+        props.put("newName", ToolProperty.described(strType, "New object or attribute name"));
         Map<String, Object> schema = new LinkedHashMap<>();
         schema.put("type", "object");
         schema.put("properties", props);
@@ -68,11 +72,14 @@ public final class RenameAttributeTool implements IMcpTool {
         String role        = args.get("role") instanceof String s ? s : "Attribute";
         String oldName     = requireString(args, "oldName");
         String newName     = requireString(args, "newName");
+        MdNames.requireValid(newName);
 
         IProject project = rootSupplier.get().getProject(projectName);
         if (!project.exists() || !project.isOpen()) {
             throw new ToolException("project '" + projectName + "' not found or not open");
         }
+
+        executor.requireEditable(project, fqn);
 
         Throwable[] err = new Throwable[1];
 

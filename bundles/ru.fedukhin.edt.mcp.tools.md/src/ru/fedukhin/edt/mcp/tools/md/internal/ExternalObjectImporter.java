@@ -18,7 +18,6 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
-import java.util.Map;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -29,12 +28,12 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
 import org.eclipse.core.resources.IProject;
-import org.eclipse.core.resources.IResource;
 import org.eclipse.core.runtime.CoreException;
 import org.eclipse.core.runtime.IProgressMonitor;
 import org.eclipse.core.runtime.IStatus;
 import org.eclipse.core.runtime.NullProgressMonitor;
 import ru.fedukhin.edt.mcp.core.api.ToolException;
+import ru.fedukhin.edt.mcp.tools.infobase.internal.TransientRetry;
 
 /**
  * Импорт готового {@code .epf}/{@code .erf} в проект внешних объектов — тем же путём, которым
@@ -68,19 +67,11 @@ import ru.fedukhin.edt.mcp.core.api.ToolException;
  */
 public class ExternalObjectImporter {
 
-    /** kind корневого тега → каталог в {@code src/}. */
-    private static final Map<String, String> KIND_FOLDER = Map.of(
-            "ExternalDataProcessor", "ExternalDataProcessors",
-            "ExternalReport",        "ExternalReports");
-
     /** Головы XML хватает: {@code <Properties><Name>} идёт первым блоком описания объекта. */
     private static final int DESCRIPTOR_HEAD_BYTES = 64 * 1024;
 
     private static final Pattern KIND_TAG  = Pattern.compile("<(ExternalDataProcessor|ExternalReport)[\\s>]");
     private static final Pattern NAME_TAG  = Pattern.compile("<Name>([^<]+)</Name>");
-
-    /** Пауза перед повтором после транзиентного «already connected». */
-    private static final long ALREADY_CONNECTED_RETRY_DELAY_MS = 1_000L;
 
     /** Версия платформы и базовый проект конфигурации — всё, что импорту нужно от проекта. */
     public record ProjectContext(Version version, IConfigurationProject baseProject) { }
@@ -97,7 +88,7 @@ public class ExternalObjectImporter {
     /** Что удалось вычитать из корневого XML распакованной обработки. */
     private record Descriptor(String kind, String name) {
         String fqn()       { return kind + "." + name; }
-        String objectDir() { return "src/" + KIND_FOLDER.get(kind) + "/" + name; }
+        String objectDir() { return "src/" + MdFqnResolver.EXTERNAL_FOLDERS.get(kind) + "/" + name; }
         String mdoPath()   { return objectDir() + "/" + name + ".mdo"; }
     }
 
@@ -122,21 +113,8 @@ public class ExternalObjectImporter {
     public ImportOutcome importObject(ImportRequest req) throws ToolException {
         ProjectContext context = contexts.resolve(req.project());
 
-        Path tmpDir;
-        try { tmpDir = Files.createTempDirectory("edt-mcp-xml-ext-obj-"); }
-        catch (IOException e) {
-            throw new ToolException("не удалось создать временный каталог для распаковки: "
-                + e.getMessage(), e);
-        }
-
         long t0 = System.currentTimeMillis();
-        try {
-            restore(req, tmpDir);
-
-            Path root       = tmpDir.resolve(trimExtension(req.file().getFileName().toString()));
-            Path rootXml    = locateRootXml(tmpDir, root);
-            Descriptor desc = readDescriptor(rootXml);
-
+        return withUnpacked(req, (rootXml, desc) -> {
             // Имя известно только после распаковки, поэтому и коллизия проверяется здесь —
             // но до импорта: EDT перезаписал бы исходники молча (в IDE на этом месте диалог).
             if (!req.overwrite() && req.project().getFolder(desc.objectDir()).exists()) {
@@ -156,6 +134,35 @@ public class ExternalObjectImporter {
 
             return new ImportOutcome(desc.fqn(), desc.objectDir(),
                 System.currentTimeMillis() - t0, List.copyOf(warnings));
+        });
+    }
+
+    /** Распаковка для проверки сборки не импортирует файлы в проект. */
+    public ExternalObjectComposition inspect(ImportRequest req, String fqn) throws ToolException {
+        return withUnpacked(req, (rootXml, desc) -> {
+            if (!fqn.equals(desc.fqn())) throw new ToolException("Вместо " + fqn + " выгружен " + desc.fqn());
+            return ExternalObjectComposition.unpacked(rootXml, desc.kind());
+        });
+    }
+
+    private interface UnpackedReader<T> {
+        T read(Path xml, Descriptor descriptor) throws ToolException;
+    }
+
+    private <T> T withUnpacked(ImportRequest req, UnpackedReader<T> reader) throws ToolException {
+        Path tmpDir;
+        try { tmpDir = Files.createTempDirectory("edt-mcp-xml-ext-obj-"); }
+        catch (IOException e) {
+            throw new ToolException("не удалось создать временный каталог для распаковки: "
+                + e.getMessage(), e);
+        }
+
+        try {
+            restore(req, tmpDir);
+
+            Path root       = tmpDir.resolve(trimExtension(req.file().getFileName().toString()));
+            Path rootXml    = locateRootXml(tmpDir, root);
+            return reader.read(rootXml, readDescriptor(rootXml));
         } finally {
             // Корневой XML лежит рядом с каталогом, а не внутри — иначе он пережил бы уборку.
             deleteRecursively(siblingRootXml(tmpDir));
@@ -171,16 +178,26 @@ public class ExternalObjectImporter {
      * (тот же класс отказа, что при сборке — live-smoke 2026-07-17).
      */
     private void restore(ImportRequest req, Path tmpDir) throws ToolException {
-        Throwable cause = runWithTimeout("распаковка .epf", req.timeoutSeconds(),
-            monitor -> restorer.restore(req.project(), req.file(), tmpDir, monitor));
-        if (cause == null) return;
-        if (isAlreadyConnected(cause)) {
-            sleepQuietly(ALREADY_CONNECTED_RETRY_DELAY_MS);
-            cause = runWithTimeout("распаковка .epf", req.timeoutSeconds(),
-                monitor -> restorer.restore(req.project(), req.file(), tmpDir, monitor));
-            if (cause == null) return;
+        try {
+            TransientRetry.once(() -> {
+                Throwable cause = runWithTimeout("распаковка .epf", req.timeoutSeconds(),
+                    monitor -> restorer.restore(req.project(), req.file(), tmpDir, monitor));
+                if (cause != null) throw new RestoreFailure(cause);
+                return null;
+            }, TransientRetry.ALREADY_CONNECTED.or(TransientRetry.FLOW_RACE));
+        } catch (RestoreFailure e) {
+            throw toToolException("распаковать внешний объект", e.getCause());
+        } catch (ToolException | RuntimeException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new ToolException("не удалось распаковать внешний объект: " + e, e);
         }
-        throw toToolException("распаковать внешний объект", cause);
+    }
+
+    /** Сбой сервиса распаковки, переданный как исключение, чтобы {@link TransientRetry} его оценил. */
+    private static final class RestoreFailure extends Exception {
+        private static final long serialVersionUID = 1L;
+        RestoreFailure(Throwable cause) { super(cause); }
     }
 
     /**
@@ -385,11 +402,6 @@ public class ExternalObjectImporter {
             && cause.getMessage().toLowerCase(Locale.ROOT).contains("already connected");
     }
 
-    private static void sleepQuietly(long ms) {
-        try { Thread.sleep(ms); }
-        catch (InterruptedException e) { Thread.currentThread().interrupt(); }
-    }
-
     /**
      * Причина отказа сервиса → {@link ToolException} с actionable-подсказкой. Оригинальное
      * сообщение сохраняется всегда: EDT кладёт в него настоящую причину, домысливать её нельзя.
@@ -425,8 +437,7 @@ public class ExternalObjectImporter {
     }
 
     private static void refreshQuietly(IProject project) {
-        try { project.refreshLocal(IResource.DEPTH_INFINITE, new NullProgressMonitor()); }
-        catch (CoreException ignored) { /* best-effort: дальше всё равно проверяем файл */ }
+        BmSyncWaiter.refresh(project); // best-effort: дальше всё равно проверяем файл
     }
 
     /** Временный каталог убираем всегда — и на успехе, и на любом отказе. */

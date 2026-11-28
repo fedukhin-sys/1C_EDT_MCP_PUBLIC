@@ -58,7 +58,9 @@ public final class LgpParser {
      * @param total   сколько записей разобрано (включая отфильтрованные)
      * @param partial чтение остановилось на рваной записи — для активной партиции это штатно
      */
-    public record StreamOutcome(long total, boolean partial) { }
+    public record StreamOutcome(long total, boolean partial, long latestDate) {
+        public StreamOutcome(long total, boolean partial) { this(total, partial, 0); }
+    }
 
     /** Streams all events from {@code lgp}. */
     public StreamOutcome stream(Path lgp, Predicate<EventRecord> filter, Sink sink) throws IOException {
@@ -73,6 +75,7 @@ public final class LgpParser {
         skipHeader(br);
         LgTokenizer tk = new LgTokenizer(br);
         long total = 0;
+        long latestDate = 0;
         while (true) {
             LgToken rec;
             try {
@@ -83,16 +86,17 @@ public final class LgpParser {
                 // ронять из-за этого весь запрос нельзя. Но если не прочитано ничего, то это не
                 // дописываемый хвост, а битый файл — о таком надо сообщать.
                 if (total == 0) throw e;
-                return new StreamOutcome(total, true);
+                return new StreamOutcome(total, true, latestDate);
             }
             if (rec == null) break;
             total++;
             EventRecord ev = decode(rec);
             if (ev == null) continue;
+            latestDate = Math.max(latestDate, ev.dateRaw);
             if (filter != null && !filter.test(ev)) continue;
             if (!sink.accept(ev)) break;
         }
-        return new StreamOutcome(total, false);
+        return new StreamOutcome(total, false, latestDate);
     }
 
     private void skipHeader(BufferedReader br) throws IOException {
@@ -160,7 +164,15 @@ public final class LgpParser {
         if (a.get(11).isList() && !a.get(11).items.isEmpty()) {
             ev.dataType = a.get(11).items.get(0).asString();
             if (a.get(11).items.size() > 1) {
-                ev.dataValue = a.get(11).items.get(1).asString();
+                var payload = a.get(11).items.get(1);
+                ev.dataValue = payload.asString();
+                if ("_$Session$_.AuthenticationError".equals(ev.event) && "P".equals(ev.dataType)
+                        && payload.isList() && payload.items.size() >= 2
+                        && Long.valueOf(518).equals(payload.items.get(0).asLong())) {
+                    var login = payload.items.get(1);
+                    if (login.isList() && login.items.size() == 2 && "S".equals(login.items.get(0).asString())
+                            && login.items.get(1).isString()) ev.attemptedLogin(login.items.get(1).text);
+                }
             }
         }
         ev.dataPresentation = a.get(12).asString();

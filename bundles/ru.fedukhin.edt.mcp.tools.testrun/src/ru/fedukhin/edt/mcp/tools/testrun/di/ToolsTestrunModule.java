@@ -38,7 +38,10 @@ public final class ToolsTestrunModule extends AbstractServiceAwareModule {
     @Override protected void doConfigure() {
         // Public EDT services
         bind(IV8ProjectManager.class).toService();
+        bind(com._1c.g5.v8.dt.md.extension.IMdAdoptedPropertyAccess.class).toService();
+        bind(com._1c.g5.v8.dt.md.extension.IMdPropertyTypeProvider.class).toService();
         bind(IInfobaseManager.class).toService();
+        bind(com._1c.g5.v8.dt.platform.services.core.infobases.IInfobaseAccessManager.class).toService();
         bind(IBmModelManager.class).toService();
         bind(IConfigurationProvider.class).toService();
 

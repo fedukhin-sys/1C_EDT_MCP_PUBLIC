@@ -8,7 +8,9 @@ import java.util.function.Supplier;
 import org.eclipse.core.resources.IFile;
 import org.eclipse.core.resources.IWorkspaceRoot;
 import org.eclipse.core.resources.ResourcesPlugin;
+import ru.fedukhin.edt.mcp.core.api.ToolProperty;
 import ru.fedukhin.edt.mcp.core.api.IMcpTool;
+import ru.fedukhin.edt.mcp.core.api.PostWriteMarkers;
 import ru.fedukhin.edt.mcp.core.api.ToolException;
 import ru.fedukhin.edt.mcp.tools.md.internal.DcsFileEditor;
 
@@ -26,6 +28,8 @@ import ru.fedukhin.edt.mcp.tools.md.internal.DcsFileEditor;
  */
 public final class AddDcsDataSetLinkTool implements IMcpTool {
 
+    @Override public boolean readOnly() { return false; }
+
     private final Supplier<IWorkspaceRoot> rootSupplier;
     private final DcsFileEditor           editor;
 
@@ -41,7 +45,7 @@ public final class AddDcsDataSetLinkTool implements IMcpTool {
 
     @Override public String name()        { return "add_dcs_dataset_link"; }
     @Override public String description() {
-        return "Stage 8f: append a <dataSetLink> (master-detail) between two DataSets in Template.dcs. "
+        return "Append a <dataSetLink> (master-detail) between two DataSets in Template.dcs. "
              + "Args: reportFqn, templateName?, source (name of source DataSet), destination (name of "
              + "destination DataSet), sourceExpression, destinationExpression, parameter? (optional bind "
              + "param). Both DataSets must already exist. Idempotent on (source,dest,srcExpr,destExpr).";
@@ -51,14 +55,15 @@ public final class AddDcsDataSetLinkTool implements IMcpTool {
     public Map<String, Object> inputSchema() {
         Map<String, Object> str = Map.of("type", "string");
         Map<String, Object> props = new LinkedHashMap<>();
-        props.put("project",               str);
-        props.put("reportFqn",             str);
-        props.put("templateName",          str);
-        props.put("source",                str);
-        props.put("destination",           str);
-        props.put("sourceExpression",      str);
-        props.put("destinationExpression", str);
-        props.put("parameter",             str);
+        props.put("waitMarkers", PostWriteMarkers.option());
+        props.put("project",               ToolProperty.described(str, "EDT workspace project name"));
+        props.put("reportFqn",             ToolProperty.described(str, "Fully qualified report or external report name"));
+        props.put("templateName",          ToolProperty.described(str, "Metadata template name"));
+        props.put("source",                ToolProperty.described(str, "Source DCS data set name"));
+        props.put("destination",           ToolProperty.described(str, "Destination DCS data set"));
+        props.put("sourceExpression",      ToolProperty.described(str, "Join expression for the source data set"));
+        props.put("destinationExpression", ToolProperty.described(str, "Join expression for the destination data set"));
+        props.put("parameter",             ToolProperty.described(str, "DCS link parameter"));
         Map<String, Object> schema = new LinkedHashMap<>();
         schema.put("type", "object");
         schema.put("properties", props);
@@ -93,6 +98,7 @@ public final class AddDcsDataSetLinkTool implements IMcpTool {
         result.put("source",       source);
         result.put("destination",  destination);
         result.put("added",        added);
+        if (Boolean.TRUE.equals(args.get("waitMarkers"))) PostWriteMarkers.collect(dcsFile, result);
         return result;
     }
 

@@ -1,7 +1,10 @@
 package ru.fedukhin.edt.mcp.tools.edt.workspace;
 
 import com._1c.g5.v8.dt.core.platform.IV8ProjectManager;
+import java.time.Duration;
 import org.eclipse.core.resources.IProject;
+import org.eclipse.core.runtime.IProgressMonitor;
+import org.eclipse.core.runtime.OperationCanceledException;
 
 /**
  * Observes EDT's asynchronous DT-project lifecycle so {@code close_project} /
@@ -18,6 +21,9 @@ import org.eclipse.core.resources.IProject;
  * warning instead of leaving the caller with a silently broken project.
  */
 public final class DtProjectLifecycle {
+
+    /** Лимит задания {@code open_project}/{@code close_project}: открытие большого проекта идёт больше 6 минут. */
+    public static final Duration JOB_LIMIT = Duration.ofMinutes(60);
 
     private final IV8ProjectManager projectManager;
     private final long pollMs;
@@ -47,12 +53,20 @@ public final class DtProjectLifecycle {
      * After {@code IProject.close()}, waits (best-effort) until EDT has
      * unregistered the DT project, so a later open does not race a still-pending
      * teardown job.
+     *
+     * @return {@code true}, если проект снят с регистрации; {@code false} — предел вышел, EDT ещё освобождает проект
      */
-    public void drainAfterClose(IProject project) throws InterruptedException {
+    public boolean drainAfterClose(IProject project) throws InterruptedException {
+        return drainAfterClose(project, null);
+    }
+
+    /** То же, но отмена задания слышна на каждом шаге ожидания. */
+    public boolean drainAfterClose(IProject project, IProgressMonitor monitor) throws InterruptedException {
         long deadline = System.currentTimeMillis() + drainTimeoutMs;
         while (registered(project) && System.currentTimeMillis() < deadline) {
-            Thread.sleep(pollMs);
+            pause(monitor);
         }
+        return !registered(project);
     }
 
     /**
@@ -63,7 +77,12 @@ public final class DtProjectLifecycle {
      *         warning describing the likely pending EDT data migration (BUG-NEW-B)
      */
     public String awaitActivation(IProject project) throws InterruptedException {
-        if (awaitRegistered(project) && staysRegistered(project)) {
+        return awaitActivation(project, null);
+    }
+
+    /** То же, но отмена задания слышна на каждом шаге ожидания. */
+    public String awaitActivation(IProject project, IProgressMonitor monitor) throws InterruptedException {
+        if (awaitRegistered(project, monitor) && staysRegistered(project, monitor)) {
             return null;
         }
         return "project '" + project.getName() + "' was opened but its DT model did "
@@ -75,26 +94,31 @@ public final class DtProjectLifecycle {
     }
 
     /** Waits until the DT project becomes registered (after an open). */
-    private boolean awaitRegistered(IProject project) throws InterruptedException {
+    private boolean awaitRegistered(IProject project, IProgressMonitor monitor) throws InterruptedException {
         long deadline = System.currentTimeMillis() + registerTimeoutMs;
         while (!registered(project)) {
             if (System.currentTimeMillis() >= deadline) {
                 return false;
             }
-            Thread.sleep(pollMs);
+            pause(monitor);
         }
         return true;
     }
 
     /** Returns {@code true} if the DT project stays registered for the whole stability window. */
-    private boolean staysRegistered(IProject project) throws InterruptedException {
+    private boolean staysRegistered(IProject project, IProgressMonitor monitor) throws InterruptedException {
         long deadline = System.currentTimeMillis() + stableWindowMs;
         while (System.currentTimeMillis() < deadline) {
             if (!registered(project)) {
                 return false;
             }
-            Thread.sleep(pollMs);
+            pause(monitor);
         }
         return registered(project);
+    }
+
+    private void pause(IProgressMonitor monitor) throws InterruptedException {
+        if (monitor != null && monitor.isCanceled()) throw new OperationCanceledException();
+        Thread.sleep(pollMs);
     }
 }

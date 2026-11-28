@@ -31,7 +31,8 @@ public final class IssueSeverityName {
      * Транслирует имя значения EDT-перечисления серьёзности в строку серьёзности MCP.
      * Принимает имена как из {@link IssueSeverity}, так и из {@code MarkerSeverity}
      * (Spike 2: оба перечисления имеют одинаковые имена, плюс {@code NONE} и {@code ERRORS}
-     * есть только в {@code MarkerSeverity}).
+     * есть только в {@code MarkerSeverity}). {@code ERRORS} — высший уровень: им EDT помечает
+     * синтаксические ошибки и неопределённые символы, это {@code error}, а не {@code info}.
      *
      * @param name имя значения перечисления или {@code null}
      * @return "error", "warning" или "info"
@@ -39,7 +40,7 @@ public final class IssueSeverityName {
     public static String fromEdtName(String name) {
         if (name == null) return "info";
         return switch (name) {
-            case "BLOCKER", "CRITICAL", "MAJOR" -> "error";
+            case "ERRORS", "BLOCKER", "CRITICAL", "MAJOR" -> "error";
             case "MINOR"                        -> "warning";
             case "TRIVIAL", "NONE"              -> "info";
             default                             -> "info";

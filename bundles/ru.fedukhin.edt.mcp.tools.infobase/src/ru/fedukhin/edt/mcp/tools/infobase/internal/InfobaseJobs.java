@@ -16,6 +16,7 @@ import org.eclipse.core.runtime.OperationCanceledException;
 import ru.fedukhin.edt.mcp.core.api.ToolException;
 import ru.fedukhin.edt.mcp.core.ipc.InterProcessLock;
 import ru.fedukhin.edt.mcp.core.ipc.LockTimeoutException;
+import ru.fedukhin.edt.mcp.core.jobs.JobAnswers;
 import ru.fedukhin.edt.mcp.core.jobs.JobBody;
 import ru.fedukhin.edt.mcp.core.jobs.JobContext;
 import ru.fedukhin.edt.mcp.core.jobs.McpJob;
@@ -34,6 +35,9 @@ import ru.fedukhin.edt.mcp.core.privacy.PrivacyState;
 public class InfobaseJobs {
 
     static final Duration LOCK_WAIT = Duration.ofSeconds(10);
+
+    /** Ниже наблюдаемого в Codex предела ожидания tools/call (300 с): подготовка вызова и ожидание итога вместе. */
+    public static final Duration CALL_BUDGET = Duration.ofSeconds(270);
 
     /**
      * Первый шаг каждого задания (fix round 8, L9): дождаться фоновых проверок EDT «Обновление состояния
@@ -74,12 +78,77 @@ public class InfobaseJobs {
      */
     public Map<String, Object> start(String tool, String title, String lockKey, String subject,
                                      Duration timeout, JobBody body, Map<String, Object> echo) throws ToolException {
+        McpJob job = launch(tool, title, lockKey, subject, timeout, body);
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("jobId", job.id());
+        out.put("status", job.status().name());
+        out.put("tool", tool);
+        if (echo != null) out.putAll(echo);
+        out.put("poll", "get_job_status");
+        return out;
+    }
+
+    /** Запуск с синхронным ответом без проверки до замка: см. основной вариант. */
+    public Map<String, Object> startAndWait(String tool, String title, InfobaseReference ref, String subject,
+                                            Duration timeout, JobBody body, Map<String, Object> echo, Duration wait)
+            throws ToolException {
+        return startAndWait(tool, title, ref, subject, timeout, null, body, echo, wait, System.nanoTime());
+    }
+
+    /**
+     * Запуск с синхронным ответом: итог, если задание успело за {@code wait}, иначе {@code jobId} и {@code poll}
+     * ({@link JobAnswers#answer}). Занятая база даёт отказ через {@link #LOCK_WAIT}, а не ждёт своей очереди.
+     *
+     * <p>Повторный идентичный вызов подключается к живому заданию, минуя ожидание замка: его держит то самое
+     * задание. Идентичны вызовы одного инструмента с той же базой и тем же {@code subject}, поэтому в {@code subject}
+     * входит всё, что меняет саму операцию, и не входит то, что на неё не влияет (сколько ждать ответа). Этот ключ
+     * только решает, запускать ли новое задание: адресуются задания по {@code jobId}.
+     *
+     * <p>Всё время вызова ограничено {@link #CALL_BUDGET}: от него вычитается уже потраченное, и {@code wait} урезается
+     * до остатка. Иначе транспорт MCP оборвал бы вызов, а клиент не получил бы {@code jobId}.
+     *
+     * @param subject что обрабатывается и как; попадает в текст чужого отказа и {@code get_infobase_lock}
+     * @param beforeLock проверка до замка, в потоке вызова, поэтому обязана иметь предел. Идёт вне монитора операции:
+     *     одинаковый вызов не ждёт чужую проверку, а проводит свою. Живое задание есть — проверки нет
+     * @param callStartNanos {@link System#nanoTime()} в начале вызова
+     * @throws ToolException база занята, проверка отказала, или задание успело завершиться сбоем или отменой
+     */
+    public Map<String, Object> startAndWait(String tool, String title, InfobaseReference ref, String subject,
+                                            Duration timeout, BeforeLock beforeLock, JobBody body,
+                                            Map<String, Object> echo, Duration wait, long callStartNanos)
+            throws ToolException {
+        String lockKey = InfobaseLockKey.of(ref);
+        String identity = tool + "|" + lockKey + "|" + subject;
+        boolean checked = false;
+        if (beforeLock != null && jobs.get().findLive(identity).isEmpty()) {
+            beforeLock.run();
+            checked = true;
+        }
+        boolean needCheck = beforeLock != null && !checked;
+        McpJobs.Launch launch = jobs.get().attachOrStart(identity, () -> {
+            // Живое задание успело закончиться после проверки выше: запуск без проверки недопустим.
+            if (needCheck) beforeLock.run();
+            return launch(tool, title, lockKey, subject, timeout, body);
+        });
+        Duration left = CALL_BUDGET.minusNanos(System.nanoTime() - callStartNanos);
+        Duration effective = left.isNegative() ? Duration.ZERO : left.compareTo(wait) < 0 ? left : wait;
+        return JobAnswers.answer(launch, echo, effective);
+    }
+
+    /** Проверка перед запуском задания: {@link #startAndWait}. */
+    @FunctionalInterface
+    public interface BeforeLock {
+        void run() throws ToolException;
+    }
+
+    private McpJob launch(String tool, String title, String lockKey, String subject, Duration timeout, JobBody body)
+            throws ToolException {
         String holder = tool + " " + subject + " pid=" + ProcessHandle.current().pid();
         InterProcessLock lock;
         try {
             lock = InterProcessLock.acquire(lockKey, holder, lockWait);
         } catch (LockTimeoutException e) {
-            throw new ToolException(e.getMessage());
+            throw new ToolException(e.getMessage() + holderNote(lockKey));
         } catch (IOException e) {
             throw new ToolException("не удалось взять замок '" + lockKey + "': " + e.getMessage(), e);
         }
@@ -98,20 +167,21 @@ public class InfobaseJobs {
             });
             body.run(ctx);
         };
-        McpJob job;
         try {
-            job = jobs.get().start(tool, title, timeout, afterEdtChecks, release);
+            return jobs.get().start(tool, title, timeout, afterEdtChecks, release, lockKey);
         } catch (RuntimeException | LinkageError e) {
             release.run();
             throw new ToolException("задание не запустилось: " + McpJobs.describe(e), e);
         }
-        Map<String, Object> out = new LinkedHashMap<>();
-        out.put("jobId", job.id());
-        out.put("status", job.status().name());
-        out.put("tool", tool);
-        if (echo != null) out.putAll(echo);
-        out.put("poll", "get_job_status");
-        return out;
+    }
+
+    /** Держатель в этом процессе: чем управлять и не пора ли перезапускать EDT. Чужой процесс здесь не виден. */
+    private String holderNote(String lockKey) {
+        return jobs.get().liveHolder(lockKey).map(job -> {
+            String hint = job.stuckCancelHint();
+            return ". Держит задание этой инстанции EDT " + job.id() + " (get_job_status, cancel_job)"
+                + (hint == null ? "" : ". " + hint);
+        }).orElse("");
     }
 
     /**
@@ -162,9 +232,12 @@ public class InfobaseJobs {
                                                                    boolean discardProjectChanges, AfterLoad afterLoad)
             throws Exception {
         ProjectFromInfobaseUpdater.Outcome outcome = ctx.step("update-project " + project.getName(), () -> {
-            if (afterLoad == null) return updater.update(project, infobase, discardProjectChanges, ctx.monitor());
+            if (afterLoad == null) {
+                return updateOrExplainLostAssociation(updater, project, infobase, discardProjectChanges, ctx, true);
+            }
             try {
-                return afterLoad.decorate(updater.update(project, infobase, discardProjectChanges, ctx.monitor()));
+                return afterLoad.decorate(
+                    updateOrExplainLostAssociation(updater, project, infobase, discardProjectChanges, ctx, false));
             } catch (ProjectsAtRiskException e) {
                 throw new ProjectsAtRiskException(e.atRisk(), afterLoad.refusal(e.atRisk()));
             } catch (OperationCanceledException e) {
@@ -174,6 +247,23 @@ public class InfobaseJobs {
             }
         });
         return recordWarning(ctx, project, outcome);
+    }
+
+    /**
+     * Обновление проекта; потерянная связь проекта с базой (внутреннее исключение EDT «Connection is not
+     * registered…») становится отказом с подсказкой {@code associate_infobase} (T104). Остальные исключения
+     * проходят без изменений.
+     */
+    private static ProjectFromInfobaseUpdater.Outcome updateOrExplainLostAssociation(
+            ProjectFromInfobaseUpdater updater, IProject project, InfobaseReference infobase,
+            boolean discardProjectChanges, JobContext ctx, boolean retryable) throws Exception {
+        try {
+            return updater.update(project, infobase, discardProjectChanges, ctx.monitor());
+        } catch (Exception e) {
+            IllegalStateException lost = AssociationLost.find(e);
+            if (lost != null) throw AssociationLost.refusal(project.getName(), lost, retryable);
+            throw e;
+        }
     }
 
     /**

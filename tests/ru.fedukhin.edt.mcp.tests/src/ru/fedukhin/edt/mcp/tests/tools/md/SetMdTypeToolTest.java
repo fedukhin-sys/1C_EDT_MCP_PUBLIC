@@ -166,6 +166,134 @@ public class SetMdTypeToolTest {
                 doc, new AttrLocator("attributes", "NoTS", "Y"), List.of("String(10)"));
     }
 
+    // -------- T97 (A30, A31): заимствованный реквизит, зависимые свойства, порядок --------
+
+    private static final String MD_NS = "xmlns:mdclass='http://g5.1c.ru/v8/dt/metadata/mdclass'"
+        + " xmlns:core='http://g5.1c.ru/v8/dt/mcore' xmlns:xsi='http://www.w3.org/2001/XMLSchema-instance'";
+
+    private static final String ATTR_WITH_DEPENDENTS =
+        "<mdclass:Catalog " + MD_NS + "><name>X</name>"
+      + "<attributes uuid='a'><name>Y</name><synonym><key>ru</key><value>Игрек</value></synonym>"
+      + "<type><types>CatalogRef.Партнеры</types></type>"
+      + "<minValue xsi:type='core:UndefinedValue'/>"
+      + "<quickChoice>DontUse</quickChoice>"
+      + "<fillValue xsi:type='core:ReferenceValue'><value>Catalog.Партнеры.EmptyRef</value></fillValue>"
+      + "<indexing>Index</indexing><use>ForItem</use></attributes></mdclass:Catalog>";
+
+    @Test
+    public void adopted_writesTypeExtensionOrRefuses() throws Exception {
+        Document doc = parse(
+                "<mdclass:Catalog " + MD_NS + "><name>X</name>"
+              + "<attributes uuid='a'><objectBelonging>Adopted</objectBelonging><name>Y</name>"
+              + "<type><types>String</types></type></attributes></mdclass:Catalog>");
+        try {
+            MdoFileEditor.applySetAttributeTypeToDoc(doc, new AttrLocator("attributes", null, "Y"), List.of("Number(10)"));
+            fail("тип заимствованного реквизита: отказ, обычный <type> форматтер выбросит");
+        } catch (ToolException e) {
+            assertTrue(e.getMessage(), e.getMessage().contains("adopted from the main configuration"));
+        }
+        Element type = findChild(findChild(doc.getDocumentElement(), "attributes"), "type");
+        assertEquals("документ не тронут", "String", findChild(type, "types").getTextContent());
+    }
+
+    @Test
+    public void ownAttributeOfAdoptedObject_typeStillWritten() throws Exception {
+        // объект заимствован, а реквизит добавлен самим расширением: objectBelonging на реквизите нет
+        Document doc = parse(
+                "<mdclass:Catalog " + MD_NS + "><objectBelonging>Adopted</objectBelonging><name>X</name>"
+              + "<attributes uuid='a'><name>Y</name><type><types>String</types></type></attributes></mdclass:Catalog>");
+        assertTrue(MdoFileEditor.applySetAttributeTypeToDoc(
+            doc, new AttrLocator("attributes", null, "Y"), List.of("Number(10)")));
+    }
+
+    @Test
+    public void typeChange_resetsDependent() throws Exception {
+        Document doc = parse(ATTR_WITH_DEPENDENTS);
+        ru.fedukhin.edt.mcp.core.api.ToolWarnings.begin();
+        List<String> warnings;
+        try {
+            MdoFileEditor.applySetAttributeTypeToDoc(doc, new AttrLocator("attributes", null, "Y"), List.of("Number(10)"));
+        } finally {
+            warnings = ru.fedukhin.edt.mcp.core.api.ToolWarnings.end();
+        }
+        Element attr = findChild(doc.getDocumentElement(), "attributes");
+        assertNull("fillValue старого типа сброшен", findChild(attr, "fillValue"));
+        assertNull("quickChoice сброшен", findChild(attr, "quickChoice"));
+        assertNull("indexing сброшен", findChild(attr, "indexing"));
+        assertNotNull("use к типу не привязан", findChild(attr, "use"));
+        assertEquals(warnings.toString(), 1, warnings.size());
+        assertTrue(warnings.get(0), warnings.get(0).contains("fillValue"));
+        assertTrue("minValue назван для проверки: " + warnings.get(0), warnings.get(0).contains("minValue"));
+    }
+
+    @Test
+    public void sameTypesDifferentLength_keepsDependent() throws Exception {
+        Document doc = parse(
+                "<mdclass:Catalog " + MD_NS + "><name>X</name>"
+              + "<attributes uuid='a'><name>Y</name><type><types>String</types>"
+              + "<stringQualifiers><length>10</length></stringQualifiers></type>"
+              + "<indexing>Index</indexing></attributes></mdclass:Catalog>");
+        MdoFileEditor.applySetAttributeTypeToDoc(doc, new AttrLocator("attributes", null, "Y"), List.of("String(50)"));
+        Element attr = findChild(doc.getDocumentElement(), "attributes");
+        assertNotNull("набор типов не менялся: индексирование остаётся", findChild(attr, "indexing"));
+    }
+
+    @Test
+    public void typeReplaced_inPlace_afterNameAndSynonym() throws Exception {
+        Document doc = parse(ATTR_WITH_DEPENDENTS);
+        MdoFileEditor.applySetAttributeTypeToDoc(doc, new AttrLocator("attributes", null, "Y"), List.of("Boolean"));
+        Element attr = findChild(doc.getDocumentElement(), "attributes");
+        List<String> order = new java.util.ArrayList<>();
+        for (Node k = attr.getFirstChild(); k != null; k = k.getNextSibling()) order.add(k.getNodeName());
+        assertEquals("тип остался на своём месте: после name и synonym, до остальных свойств",
+            List.of("name", "synonym", "type", "minValue", "use"), order);
+    }
+
+    @Test
+    public void typeAddedFirstTime_goesAfterNameAndSynonym() throws Exception {
+        Document doc = parse(
+                "<mdclass:Catalog " + MD_NS + "><name>X</name>"
+              + "<attributes uuid='a'><name>Y</name><synonym><key>ru</key><value>Игрек</value></synonym>"
+              + "<use>ForItem</use></attributes></mdclass:Catalog>");
+        assertFalse(MdoFileEditor.applySetAttributeTypeToDoc(
+            doc, new AttrLocator("attributes", null, "Y"), List.of("Boolean")));
+        Element attr = findChild(doc.getDocumentElement(), "attributes");
+        List<String> order = new java.util.ArrayList<>();
+        for (Node k = attr.getFirstChild(); k != null; k = k.getNextSibling()) order.add(k.getNodeName());
+        assertEquals(List.of("name", "synonym", "type", "use"), order);
+    }
+
+    @Test
+    public void addingTypeOrReordering_keepsDependent() throws Exception {
+        Document doc = parse(ATTR_WITH_DEPENDENTS);
+        // к ссылке на Партнеры добавлен второй тип: прежнее значение заполнения остаётся допустимым
+        MdoFileEditor.applySetAttributeTypeToDoc(doc, new AttrLocator("attributes", null, "Y"),
+            List.of("String(10)", "CatalogRef.Партнеры"));
+        Element attr = findChild(doc.getDocumentElement(), "attributes");
+        assertNotNull(findChild(attr, "fillValue"));
+        assertNotNull(findChild(attr, "indexing"));
+        // смена порядка тех же типов
+        MdoFileEditor.applySetAttributeTypeToDoc(doc, new AttrLocator("attributes", null, "Y"),
+            List.of("CatalogRef.Партнеры", "String(10)"));
+        assertNotNull(findChild(attr, "fillValue"));
+    }
+
+    @Test
+    public void compositeStringLength_writtenInAnyPosition() throws Exception {
+        Document doc = parse(ATTR_WITH_DEPENDENTS);
+        MdoFileEditor.applySetAttributeTypeToDoc(doc, new AttrLocator("attributes", null, "Y"),
+            List.of("CatalogRef.Партнеры", "String(100)"));
+        Element type = findChild(findChild(doc.getDocumentElement(), "attributes"), "type");
+        assertEquals("100", findChild(findChild(type, "stringQualifiers"), "length").getTextContent());
+    }
+
+    @Test(expected = ToolException.class)
+    public void compositeStringWithoutLength_refused() throws Exception {
+        Document doc = parse(ATTR_WITH_DEPENDENTS);
+        MdoFileEditor.applySetAttributeTypeToDoc(
+            doc, new AttrLocator("attributes", null, "Y"), List.of("String", "CatalogRef.Партнеры"));
+    }
+
     // -------- helpers --------
 
     private static SetMdTypeTool.ParsedFqn invokeParse(String fqn) throws Exception {

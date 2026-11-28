@@ -11,6 +11,8 @@ import ru.fedukhin.edt.mcp.core.privacy.AuditLog;
  */
 public final class GetPrivacyAuditTool implements IMcpTool {
 
+    @Override public boolean readOnly() { return true; }
+
     private final AuditLog audit;
 
     @Inject
@@ -24,7 +26,7 @@ public final class GetPrivacyAuditTool implements IMcpTool {
 
     @Override public Map<String, Object> inputSchema() {
         Map<String, Object> props = new LinkedHashMap<>();
-        props.put("limit", Map.of("type", "integer"));
+        props.put("limit", Map.of("type", "integer", "description", "Maximum number of entries to return"));
         Map<String, Object> schema = new LinkedHashMap<>();
         schema.put("type", "object");
         schema.put("properties", props);

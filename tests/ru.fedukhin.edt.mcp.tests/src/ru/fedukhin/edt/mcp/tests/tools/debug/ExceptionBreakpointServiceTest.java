@@ -4,6 +4,7 @@ import static org.junit.Assert.assertSame;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -91,14 +92,84 @@ public class ExceptionBreakpointServiceTest {
         verify(broken).isCatchAllExceptions();
     }
 
+    /**
+     * Сервис с подменённым созданием: настоящее идёт через закрытый класс EDT и маркер на реальном ресурсе.
+     * Реестр точек менеджера ведётся здесь, чтобы повторная установка видела прежнюю точку.
+     */
+    private static final class Fixture {
+        final java.util.List<IBreakpoint> registered = new java.util.ArrayList<>();
+        final IBreakpointManager manager = mock(IBreakpointManager.class);
+        int created;
+        final ExceptionBreakpointService service;
+
+        Fixture() throws Exception {
+            when(manager.getBreakpoints()).thenAnswer(inv -> registered.toArray(new IBreakpoint[0]));
+            doAnswer(inv -> {
+                registered.remove((IBreakpoint) inv.getArgument(0));
+                return null;
+            }).when(manager).removeBreakpoint(any(), anyBoolean());
+            service = new ExceptionBreakpointService(manager, () -> mock(IWorkspaceRoot.class)) {
+                @Override
+                protected IBreakpoint createCatchAll() {
+                    created++;
+                    IBreakpoint bp = mock(IBreakpoint.class);
+                    registered.add(bp);
+                    return bp;
+                }
+            };
+        }
+    }
+
     @Test
-    public void remove_deletesBreakpointAndItsMarker() throws Exception {
-        IBreakpointManager manager = mock(IBreakpointManager.class);
-        IBreakpoint bp = mock(IBreakpoint.class);
+    public void remove_ownedBreakpoint_deletesBreakpointAndItsMarker() throws Exception {
+        Fixture f = new Fixture();
+        IBreakpoint bp = f.service.installCatchAll();
 
-        serviceWith(manager).remove(bp);
+        f.service.remove(bp);
 
-        verify(manager).removeBreakpoint(bp, true);
+        verify(f.manager).removeBreakpoint(bp, true);
+    }
+
+    @Test
+    public void twoSessions_firstEnd_keepsStopOnError() throws Exception {
+        Fixture f = new Fixture();
+        IBreakpoint forA = f.service.installCatchAll();
+        IBreakpoint forB = f.service.installCatchAll();
+        assertSame("одна общая точка на обе сессии", forA, forB);
+        org.junit.Assert.assertEquals(1, f.created);
+
+        f.service.remove(forA);   // первая сессия закончилась
+        verify(f.manager, never()).removeBreakpoint(any(), anyBoolean());
+
+        f.service.remove(forB);   // последняя владелица ушла
+        verify(f.manager).removeBreakpoint(forA, true);
+    }
+
+    @Test
+    public void userBreakpoint_notRemovedOnEnd() throws Exception {
+        Fixture f = new Fixture();
+        IBslExceptionBreakpoint users = exceptionBreakpoint(true);
+        f.registered.add((IBreakpoint) users);
+
+        IBreakpoint got = f.service.installCatchAll();
+        assertSame("точка пользователя переиспользуется", users, got);
+        org.junit.Assert.assertEquals("своя не создавалась", 0, f.created);
+
+        f.service.remove(got);    // конец сессии
+
+        verify(f.manager, never()).removeBreakpoint(any(), anyBoolean());
+    }
+
+    @Test
+    public void ownedBreakpointDeletedByUser_nextInstallCreatesFresh() throws Exception {
+        Fixture f = new Fixture();
+        IBreakpoint first = f.service.installCatchAll();
+        f.registered.clear();   // пользователь удалил точку в окне
+
+        IBreakpoint second = f.service.installCatchAll();
+
+        org.junit.Assert.assertNotSame(first, second);
+        org.junit.Assert.assertEquals(2, f.created);
     }
 
     @Test
@@ -114,13 +185,13 @@ public class ExceptionBreakpointServiceTest {
     public void remove_managerThrows_isSwallowed() throws Exception {
         // remove() зовётся с путей уборки (stop_debug, откат неудачного запуска) —
         // сбой удаления marker'а не должен подменять исходную ошибку.
-        IBreakpointManager manager = mock(IBreakpointManager.class);
-        IBreakpoint bp = mock(IBreakpoint.class);
+        Fixture f = new Fixture();
+        IBreakpoint bp = f.service.installCatchAll();
         doThrow(new CoreException(new Status(IStatus.ERROR, "test", "boom")))
-                .when(manager).removeBreakpoint(eq(bp), anyBoolean());
+                .when(f.manager).removeBreakpoint(eq(bp), anyBoolean());
 
-        serviceWith(manager).remove(bp);   // не должно бросить
+        f.service.remove(bp);   // не должно бросить
 
-        verify(manager).removeBreakpoint(bp, true);
+        verify(f.manager).removeBreakpoint(bp, true);
     }
 }

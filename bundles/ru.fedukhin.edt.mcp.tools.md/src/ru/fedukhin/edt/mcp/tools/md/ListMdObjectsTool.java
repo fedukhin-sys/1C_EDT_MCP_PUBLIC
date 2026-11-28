@@ -5,22 +5,28 @@ import com._1c.g5.v8.bm.core.IBmTransaction;
 import com._1c.g5.v8.bm.integration.IBmSingleNamespaceTask;
 import com._1c.g5.v8.dt.core.platform.IBmModelManager;
 import com._1c.g5.v8.dt.core.platform.IConfigurationProvider;
+import com._1c.g5.v8.dt.core.platform.IV8ProjectManager;
 import com._1c.g5.v8.dt.metadata.mdclass.Configuration;
 import jakarta.inject.Inject;
+import ru.fedukhin.edt.mcp.core.api.ToolProperty;
+import ru.fedukhin.edt.mcp.tools.md.internal.MdFqnResolver;
+import ru.fedukhin.edt.mcp.tools.md.internal.ExternalObjectFiles;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
-import org.eclipse.core.resources.IFolder;
 import org.eclipse.core.resources.IProject;
-import org.eclipse.core.resources.IResource;
 import org.eclipse.core.resources.IWorkspaceRoot;
 import org.eclipse.core.resources.ResourcesPlugin;
-import org.eclipse.core.runtime.CoreException;
+import org.eclipse.emf.common.util.EMap;
 import org.eclipse.emf.ecore.EObject;
 import ru.fedukhin.edt.mcp.core.api.IMcpTool;
+import ru.fedukhin.edt.mcp.core.api.Paging;
 import ru.fedukhin.edt.mcp.core.api.ToolException;
+import ru.fedukhin.edt.mcp.tools.md.internal.BmReadiness;
 import ru.fedukhin.edt.mcp.tools.md.internal.MdObjectKind;
 import ru.fedukhin.edt.mcp.tools.md.internal.MdObjectRegistry;
 
@@ -39,15 +45,20 @@ import ru.fedukhin.edt.mcp.tools.md.internal.MdObjectRegistry;
  */
 public final class ListMdObjectsTool implements IMcpTool {
 
+    @Override public boolean readOnly() { return true; }
+
     private final Supplier<IWorkspaceRoot> rootSupplier;
     private final IBmModelManager         bmModelManager;
     private final IConfigurationProvider  cfgProvider;
     private final MdObjectRegistry        registry;
+    /** Тип проекта по EDT: у пустого проекта внешних объектов нет папок, по которым его узнаёт файловый скан. */
+    private final Predicate<IProject>     externalProject;
 
     @Inject
     public ListMdObjectsTool(IBmModelManager bm, IConfigurationProvider cfgProvider,
-                             MdObjectRegistry registry) {
-        this(() -> ResourcesPlugin.getWorkspace().getRoot(), bm, cfgProvider, registry);
+                             MdObjectRegistry registry, IV8ProjectManager projects) {
+        this(() -> ResourcesPlugin.getWorkspace().getRoot(), bm, cfgProvider, registry,
+            ExternalObjectFiles.externalType(projects));
     }
 
     /** Test seam. */
@@ -55,21 +66,35 @@ public final class ListMdObjectsTool implements IMcpTool {
                              IBmModelManager bm,
                              IConfigurationProvider cfgProvider,
                              MdObjectRegistry registry) {
-        this.rootSupplier   = rootSupplier;
-        this.bmModelManager = bm;
-        this.cfgProvider    = cfgProvider;
-        this.registry       = registry;
+        this(rootSupplier, bm, cfgProvider, registry, p -> false);
+    }
+
+    public ListMdObjectsTool(Supplier<IWorkspaceRoot> rootSupplier, IBmModelManager bm,
+                             IConfigurationProvider cfgProvider, MdObjectRegistry registry,
+                             Predicate<IProject> externalProject) {
+        this.rootSupplier    = rootSupplier;
+        this.bmModelManager  = bm;
+        this.cfgProvider     = cfgProvider;
+        this.registry        = registry;
+        this.externalProject = externalProject;
     }
 
     @Override public String name()        { return "list_md_objects"; }
-    @Override public String description() { return "List MdObjects in a project, optionally filtered by kind"; }
+    @Override public String description() {
+        return "List MdObjects in a project, optionally filtered by kind (case-insensitive; an unknown kind "
+             + "is refused with the list of valid ones) and textFilter (case-insensitive substring of the "
+             + "name or the synonym)";
+    }
 
     @Override public Map<String, Object> inputSchema() {
         Map<String, Object> strType = new LinkedHashMap<>();
         strType.put("type", "string");
         Map<String, Object> properties = new LinkedHashMap<>();
-        properties.put("project", new LinkedHashMap<>(strType));
-        properties.put("kind",    new LinkedHashMap<>(strType));
+        properties.put("project", ToolProperty.described(new LinkedHashMap<>(strType), "EDT workspace project name"));
+        properties.put("kind",    ToolProperty.described(new LinkedHashMap<>(strType), "Metadata object kind"));
+        properties.put("textFilter", ToolProperty.described(new LinkedHashMap<>(strType),
+            "Case-insensitive substring of name or synonym"));
+        Paging.addSchema(properties);
         Map<String, Object> schema = new LinkedHashMap<>();
         schema.put("type", "object");
         schema.put("properties", properties);
@@ -81,7 +106,9 @@ public final class ListMdObjectsTool implements IMcpTool {
     @Override
     public Object call(Map<String, Object> args) throws ToolException {
         String projectName = requireString(args, "project");
-        String filterKind  = (args.get("kind") instanceof String s) ? s : null;
+        String rawKind     = (args.get("kind") instanceof String s && !s.isEmpty()) ? s : null;
+        String textFilter  = (args.get("textFilter") instanceof String t && !t.isBlank())
+                ? t.trim().toLowerCase(Locale.ROOT) : null;
 
         IProject project = rootSupplier.get().getProject(projectName);
         if (!project.exists() || !project.isOpen()) {
@@ -90,15 +117,23 @@ public final class ListMdObjectsTool implements IMcpTool {
 
         // Проекты внешних объектов не имеют Configuration root — BM-маршрут на них падал
         // с «cannot resolve Configuration root». Перечисляем их файловым сканом.
-        if (isExternalObjectProject(project)) {
-            return Map.of("objects", scanExternalObjects(project, filterKind));
+        // Без проверки типа пустой проект внешних объектов шёл по маршруту конфигурации: провайдер отдавал
+        // Configuration базового проекта, и toTransactionObject падал BmAssertionException.
+        boolean external = ExternalObjectFiles.isExternalProject(project, externalProject);
+        String filterKind = resolveKind(rawKind, external);
+        if (external) {
+            return objects(args, scanExternalObjects(project, filterKind, textFilter));
         }
 
         List<Map<String, Object>> entries = new ArrayList<>();
         Throwable[] err = new Throwable[1];
+        // Задача может идти на другом потоке BM: флаг обязан быть виден вызывающему.
+        java.util.concurrent.atomic.AtomicBoolean started = new java.util.concurrent.atomic.AtomicBoolean();
 
+        try {
         bmModelManager.executeReadOnlyTask(project,
             (IBmSingleNamespaceTask<Void>) txn -> {
+                started.set(true);
                 try {
                     Configuration cfg = resolveConfiguration(txn, project);
                     for (MdObjectKind k : registry.allKinds()) {
@@ -118,6 +153,8 @@ public final class ListMdObjectsTool implements IMcpTool {
                             } catch (ReflectiveOperationException e) {
                                 continue;
                             }
+                            if (textFilter != null
+                                    && !matchesText(textFilter, String.valueOf(objName), (EObject) o)) continue;
                             Map<String, Object> e = new LinkedHashMap<>();
                             e.put("kind", k.name());
                             e.put("name", objName);
@@ -130,58 +167,66 @@ public final class ListMdObjectsTool implements IMcpTool {
                 }
                 return null;
             });
+        } catch (RuntimeException e) {
+            ToolException refusal = BmReadiness.refusal(projectName, e, started.get());
+            if (refusal != null) throw refusal;
+            throw e;
+        }
 
         if (err[0] instanceof ToolException te) throw te;
-        return Map.of("objects", entries);
+        return objects(args, entries);
     }
 
-    /**
-     * Spike 8: Path 1 (literal "Configuration") + Path 2 (IConfigurationProvider fallback).
-     */
-    /** kind внешнего объекта → папка в {@code src/}. */
-    private static final Map<String, String> EXTERNAL_KIND_FOLDER = Map.of(
-            "ExternalDataProcessor", "ExternalDataProcessors",
-            "ExternalReport",        "ExternalReports");
-
-    /**
-     * Проект внешних объектов узнаётся по папкам {@code src/ExternalDataProcessors|ExternalReports}:
-     * в конфигурации и расширении их не бывает, а Configuration root — наоборот, есть только там.
-     */
-    private static boolean isExternalObjectProject(IProject project) {
-        return EXTERNAL_KIND_FOLDER.values().stream()
-                .map(folder -> project.getFolder("src/" + folder))
-                .anyMatch(folder -> folder != null && folder.exists());
+    private static Map<String, Object> objects(Map<String, Object> args, List<Map<String, Object>> entries) throws ToolException {
+        if (!args.containsKey("offset") && !args.containsKey("limit")) return Map.of("objects", entries);
+        entries.sort(java.util.Comparator.comparing(e -> String.valueOf(e.get("fqn"))));
+        return Paging.of(args, 100, 1000).page("objects", entries);
     }
 
-    /**
-     * Перечисляет внешние объекты по файлам: {@code src/<Folder>/<Name>/<Name>.mdo}.
-     */
-    private static List<Map<String, Object>> scanExternalObjects(IProject project, String filterKind)
-            throws ToolException {
+    private static List<Map<String, Object>> scanExternalObjects(IProject project, String filterKind,
+                                                                  String textFilter) throws ToolException {
         List<Map<String, Object>> entries = new ArrayList<>();
-        for (Map.Entry<String, String> kindFolder : EXTERNAL_KIND_FOLDER.entrySet()) {
-            String kind = kindFolder.getKey();
-            if (filterKind != null && !filterKind.equals(kind)) continue;
-            IFolder folder = project.getFolder("src/" + kindFolder.getValue());
-            if (folder == null || !folder.exists()) continue;
-            IResource[] members;
-            try {
-                members = folder.members();
-            } catch (CoreException e) {
-                throw new ToolException("cannot read " + folder.getFullPath() + ": " + e.getMessage(), e);
-            }
-            for (IResource member : members) {
-                if (!(member instanceof IFolder objectFolder)) continue;
-                String name = objectFolder.getName();
-                if (!objectFolder.getFile(name + ".mdo").exists()) continue;
-                Map<String, Object> e = new LinkedHashMap<>();
-                e.put("kind", kind);
-                e.put("name", name);
-                e.put("fqn",  kind + "." + name);
-                entries.add(e);
+        for (var owner : ExternalObjectFiles.list(project, filterKind)) {
+            if (textFilter == null || owner.name().toLowerCase(Locale.ROOT).contains(textFilter)) {
+                entries.add(Map.of("kind", owner.kind(), "name", owner.name(), "fqn", owner.fqn()));
             }
         }
         return entries;
+    }
+
+    /**
+     * Приводит {@code kind} к каноническому имени без учёта регистра. Неизвестный kind — отказ
+     * со списком допустимых, а не пустой ответ.
+     */
+    private String resolveKind(String rawKind, boolean external) throws ToolException {
+        if (rawKind == null) return null;
+        List<String> allowed = new ArrayList<>();
+        if (external) allowed.addAll(MdFqnResolver.EXTERNAL_FOLDERS.keySet());
+        else registry.allKinds().forEach(k -> allowed.add(k.name()));
+        for (String a : allowed) {
+            if (a.equalsIgnoreCase(rawKind.trim())) return a;
+        }
+        throw new ToolException("unknown kind '" + rawKind + "'; valid kinds (case-insensitive): "
+                + String.join(", ", allowed.stream().sorted().toList()));
+    }
+
+    /** Подстрока (уже в нижнем регистре) в имени или в любом из синонимов объекта. */
+    private static boolean matchesText(String needle, String name, EObject obj) {
+        if (name.toLowerCase(Locale.ROOT).contains(needle)) return true;
+        try {
+            Object syn = obj.getClass().getMethod("getSynonym").invoke(obj);
+            // Синоним - EMap<язык, текст>; EMap не java.util.Map, значения даёт map().
+            if (syn instanceof EMap<?, ?> emap) {
+                for (Object v : emap.map().values()) {
+                    if (v instanceof String vs && vs.toLowerCase(Locale.ROOT).contains(needle)) return true;
+                }
+            }
+        } catch (ReflectiveOperationException e) {
+            // getSynonym есть у каждого MdObject: сбой - смена API EDT, а не «синонима нет»;
+            // тихий false выдал бы это за «ничего не найдено».
+            throw new IllegalStateException("cannot read synonym of '" + name + "': " + e, e);
+        }
+        return false;
     }
 
     private Configuration resolveConfiguration(IBmTransaction txn, IProject project)

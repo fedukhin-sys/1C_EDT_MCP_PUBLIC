@@ -16,6 +16,8 @@ import ru.fedukhin.edt.mcp.core.privacy.Sensitivity;
  */
 public final class SetInfobasePiiFlagTool implements IMcpTool {
 
+    @Override public boolean destructive() { return true; }
+
     private final InfobaseFlagStore flags;
     private final AuditLog audit;
 
@@ -33,8 +35,8 @@ public final class SetInfobasePiiFlagTool implements IMcpTool {
 
     @Override public Map<String, Object> inputSchema() {
         Map<String, Object> props = new LinkedHashMap<>();
-        props.put("infobase", Map.of("type", "string"));
-        props.put("containsRealPersonalData", Map.of("type", "boolean"));
+        props.put("infobase", Map.of("type", "string", "description", "Name of the infobase registered in EDT"));
+        props.put("containsRealPersonalData", Map.of("type", "boolean", "description", "Whether to redact personal data for this infobase (default true)"));
         Map<String, Object> schema = new LinkedHashMap<>();
         schema.put("type", "object");
         schema.put("properties", props);

@@ -133,7 +133,7 @@ public class ThickClientOps {
     /** Загружает {@code .dt} в базу. Все данные базы заменяются содержимым файла. */
     public void restoreDt(IProject project, InfobaseReference infobase, Path dtFile, IProgressMonitor monitor)
             throws ToolException {
-        run("загрузка .dt в базу " + infobase.getName(), true, project, infobase, monitor, null, (l, args) -> {
+        run("загрузка .dt «" + dtFile.getFileName() + "» в базу " + infobase.getName(), true, project, infobase, monitor, null, (l, args) -> {
             l.launcher().importDtToInfobase(l.component(), infobase, args, dtFile);
             return null;
         });
@@ -311,13 +311,136 @@ public class ThickClientOps {
         }
     }
 
+    /** Снять обе защиты конкретного расширения и прочитать их обратно под замком базы. */
+    public void clearExtensionProtections(IProject project, InfobaseReference infobase, String name,
+                                          IProgressMonitor monitor) throws ToolException {
+        extensionProperties(project, infobase, monitor, name, session -> {
+            ExtensionProtections.clearAndVerify(session, name);
+            return null;
+        });
+    }
+
+    public <T> T extensionProperties(IProject project, InfobaseReference ref, IProgressMonitor monitor,
+                                     String name, AgentSession.Operation<T> operation) throws ToolException {
+        String title = name == null ? "список расширений базы " + ref.getName() : "свойства расширения " + name;
+        return run(title, false, project, ref, monitor, name, (launcher, args) ->
+            AgentSession.withSession(launcher, args, ref, title, operation));
+    }
+
+    // Пул EDT синхронизирован. Единственный поток без очереди ограничивает ожидание при занятом пуле.
+    private static final java.util.concurrent.ThreadPoolExecutor AGENT_LOG_LOOKUP =
+        new java.util.concurrent.ThreadPoolExecutor(0, 1, 5, java.util.concurrent.TimeUnit.SECONDS,
+            new java.util.concurrent.SynchronousQueue<>(), work -> {
+                Thread thread = new Thread(work, "EDT MCP agent log lookup");
+                thread.setDaemon(true);
+                return thread;
+            });
+
+    public Path existingAgentLog(IProject project, InfobaseReference ref) throws ToolException {
+        java.util.concurrent.Future<Path> lookup;
+        try {
+            lookup = AGENT_LOG_LOOKUP.submit(() -> AgentSession.existingLog(resolver.resolve(project, ref), ref));
+        } catch (java.util.concurrent.RejectedExecutionException e) {
+            throw new ToolException("Пул агентов EDT занят, повторите чтение журнала");
+        }
+        try {
+            return lookup.get(3, java.util.concurrent.TimeUnit.SECONDS);
+        } catch (java.util.concurrent.TimeoutException e) {
+            throw new ToolException("Пул агентов EDT не ответил за три секунды");
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new ToolException("Чтение журнала агента прервано");
+        } catch (java.util.concurrent.ExecutionException e) {
+            if (e.getCause() instanceof ToolException known) throw known;
+            throw new ToolException("Не удалось найти соединение агента EDT");
+        } finally {
+            lookup.cancel(true);
+        }
+    }
+
+    /** Флаг активного расширения в целевой ИБ. Имя сверяется с ответом агента. */
+    public boolean activeSafeExtension(IProject project, InfobaseReference ref, IProgressMonitor monitor, String name)
+            throws ToolException {
+        return extensionProperties(project, ref, monitor, name, session -> {
+            var value = ExtensionProtections.named(session.extensions().properties().get().extension(name).exec(), name);
+            return value.isActive() && value.isSafeMode();
+        });
+    }
+
+    /** Штатная проверка применимости конкретного установленного расширения. */
+    public void canApplyExtension(IProject project, InfobaseReference ref, String name, IProgressMonitor monitor)
+            throws ToolException {
+        run("проверка применения " + name, false, project, ref, monitor, name, (l, args) -> {
+            l.launcher().canApplyConfigurationExtension(l.component(), ref, args, name);
+            return null;
+        });
+    }
+
+    /** Выгрузка установленного расширения исполнителем платформы целевой базы. */
+    public void exportExtension(IProject project, InfobaseReference infobase, String name, Path out,
+                                IProgressMonitor monitor) throws ToolException {
+        run("выгрузка расширения " + name, false, project, infobase, monitor, name, (l, args) -> {
+            l.launcher().exportCfFromInfobase(l.component(), infobase, args, name, out);
+            return null;
+        });
+    }
+
     /** Имена расширений, загруженных в базу. */
     public List<String> listExtensions(IProject project, InfobaseReference infobase, IProgressMonitor monitor)
             throws ToolException {
         List<String> names = run("получение списка расширений базы " + infobase.getName(), false, project,
             infobase, monitor, null,
             (l, args) -> l.launcher().listConfigurationExtensions(l.component(), infobase, args));
-        return names == null ? List.of() : List.copyOf(names);
+        if (names == null) {
+            // null не "расширений нет": по такому списку решают, что можно удалять
+            throw new ToolException("EDT не вернула список расширений базы " + infobase.getName() + " (null)");
+        }
+        return List.copyOf(names);
+    }
+
+    /**
+     * Удаляет расширение из конфигурации базы публичным {@code deleteConfigurationExtension} исполнителя EDT
+     * (F2: сбой загрузки {@code .cfe} не должен оставлять заготовку). Метод может отсутствовать в старой ветке
+     * EDT — тогда отказ с понятным текстом, а не {@link NoSuchMethodError}.
+     */
+    public void deleteExtension(IProject project, InfobaseReference infobase, String extensionName,
+                                IProgressMonitor monitor) throws ToolException {
+        try {
+            run("удаление расширения " + extensionName + " из базы " + infobase.getName(), true, project, infobase,
+                monitor, extensionName, (l, args) -> {
+                    l.launcher().deleteConfigurationExtension(l.component(), infobase, args, extensionName);
+                    return null;
+                });
+        } catch (LinkageError e) {
+            throw new ToolException("эта ветка EDT не умеет удалять расширения из базы (" + e + ")", e);
+        }
+    }
+
+    /**
+     * Учётная запись ИБ из настроек доступа EDT к базе (без неё {@code null}): имя и пароль, под которыми EDT сама
+     * открывает базу. Новых источников паролей нет — это те же настройки, что читает {@link #arguments}.
+     */
+    public Credentials credentials(InfobaseReference infobase) {
+        try {
+            IInfobaseAccessSettings settings = accessManager.resolveSettings(infobase);
+            if (settings == null || settings == IInfobaseAccessSettings.NOT_DEFINED
+                    || settings.access() != InfobaseAccess.INFOBASE) {
+                return null;
+            }
+            String user = settings.userName();
+            if (user == null || user.isEmpty()) return null;
+            return new Credentials(user, settings.password());
+        } catch (CoreException | RuntimeException e) {
+            // Настроек доступа нет или не прочитались: rac пойдёт без учётки, что верно для базы без пользователей.
+            return null;
+        }
+    }
+
+    /** Пользователь ИБ и пароль из настроек доступа EDT. */
+    public record Credentials(String user, String password) {
+        @Override public String toString() {
+            return "Credentials[user=" + user + ", пароль скрыт]";
+        }
     }
 
     /**
@@ -470,14 +593,26 @@ public class ThickClientOps {
         @Override
         public Launcher resolve(IProject project, InfobaseReference infobase) throws ToolException {
             try {
-                IResolvableRuntimeInstallation resolvable = installations.resolveByProjectAndInfobase(
-                    RuntimeCli.DefaultExecutableResolver.RUNTIME_TYPE_ID, project, infobase, InfobaseAccessType.UPDATE);
+                String type = RuntimeCli.DefaultExecutableResolver.RUNTIME_TYPE_ID;
+                String version = infobase.getVersion();
+                if (version == null || version.isBlank()) version = infobase.getDefaultVersion();
+                if (project == null && (version == null || version.isBlank())) {
+                    throw new ToolException("У зарегистрированной базы не указана версия платформы: " + infobase.getName());
+                }
+                AppArch arch = infobase.getAppArch() == null ? AppArch.AUTO : infobase.getAppArch();
+                var required = List.of(IRuntimeComponentTypes.THICK_CLIENT);
+                IResolvableRuntimeInstallation resolvable;
+                if (project != null) {
+                    resolvable = installations.resolveByProjectAndInfobase(type, project, infobase, InfobaseAccessType.UPDATE);
+                } else if (version.matches("[0-9]+(?:[.][0-9]+){3}")) {
+                    resolvable = installations.resolveByFullVersion(type, version, required, arch);
+                } else {
+                    resolvable = installations.resolveByVersionOrMask(type, version);
+                }
                 if (resolvable == null) {
                     throw new MatchingRuntimeNotFound("установка не найдена");
                 }
-                AppArch arch = infobase.getAppArch() == null ? AppArch.AUTO : infobase.getAppArch();
-                RuntimeInstallation installation = resolvable.resolve(
-                    List.of(IRuntimeComponentTypes.THICK_CLIENT), arch);
+                RuntimeInstallation installation = resolvable.resolve(required, arch);
                 ComponentExecutorInfo<ILaunchableRuntimeComponent, IThickClientLauncher> info =
                     components.resolveExecutor(ILaunchableRuntimeComponent.class, IThickClientLauncher.class,
                         installation, IRuntimeComponentTypes.THICK_CLIENT);

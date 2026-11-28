@@ -3,7 +3,6 @@ package ru.fedukhin.edt.mcp.tools.md;
 import jakarta.inject.Inject;
 import java.io.IOException;
 import java.io.InputStream;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -11,19 +10,18 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Supplier;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 import org.eclipse.core.resources.IFile;
 import org.eclipse.core.resources.IProject;
-import org.eclipse.core.resources.IResource;
 import org.eclipse.core.resources.IWorkspaceRoot;
 import org.eclipse.core.resources.ResourcesPlugin;
 import org.eclipse.core.runtime.CoreException;
-import org.eclipse.core.runtime.NullProgressMonitor;
 import ru.fedukhin.edt.mcp.core.api.IMcpTool;
 import ru.fedukhin.edt.mcp.core.api.ToolException;
+import ru.fedukhin.edt.mcp.tools.md.internal.FormReferenceCollector;
+import ru.fedukhin.edt.mcp.tools.md.internal.XmlFiles;
 import ru.fedukhin.edt.mcp.tools.md.internal.MdObjectBorrower;
 import ru.fedukhin.edt.mcp.tools.md.internal.MdObjectRegistry;
+import ru.fedukhin.edt.mcp.tools.md.internal.BmSyncWaiter;
 
 /**
  * {@code borrow_form_pictures} — Stage 10: auto-discovery + borrow всех
@@ -59,9 +57,9 @@ import ru.fedukhin.edt.mcp.tools.md.internal.MdObjectRegistry;
  */
 public final class BorrowFormPicturesTool implements IMcpTool {
 
+    @Override public boolean destructive() { return true; }
+
     /** Pattern: <picture>CommonPicture.NAME</picture>. NAME = любые символы кроме '<'. */
-    private static final Pattern PICTURE_REF =
-            Pattern.compile("<picture>\\s*CommonPicture\\.([^<\\s]+?)\\s*</picture>");
 
     private final Supplier<IWorkspaceRoot> rootSupplier;
     private final MdObjectBorrower         borrower;
@@ -79,16 +77,13 @@ public final class BorrowFormPicturesTool implements IMcpTool {
 
     @Override public String name()        { return "borrow_form_pictures"; }
     @Override public String description() {
-        return "Auto-discover CommonPicture refs in an adopted Form's Form.form and borrow "
-             + "each missing CommonPicture (skeleton .mdo + <commonPictures> entry). "
-             + "formFqn = the form's own FQN: 'CommonForm.X' or 'Kind.Owner.Form.Y' "
-             + "(not the parent MdObject). Idempotent.";
+        return "Borrow missing CommonPictures for CommonForm.X or Kind.Owner.Form.Y.";
     }
 
     @Override
     public Map<String, Object> inputSchema() {
         Map<String, Object> props = new LinkedHashMap<>();
-        props.put("project",   Map.of("type", "string"));
+        props.put("project",   Map.of("type", "string", "description", "EDT workspace project name"));
         props.put("formFqn",   Map.of("type", "string",
                 "description", "Form FQN: 'CommonForm.X' or 'Kind.Owner.Form.Y'"));
         props.put("parentFqn", Map.of("type", "string",
@@ -115,8 +110,7 @@ public final class BorrowFormPicturesTool implements IMcpTool {
         if (project == null || !project.exists() || !project.isOpen()) {
             throw new ToolException("project '" + projectName + "' not found or not open");
         }
-        try { project.refreshLocal(IResource.DEPTH_INFINITE, new NullProgressMonitor()); }
-        catch (CoreException ignored) { /* best-effort */ }
+        BmSyncWaiter.refresh(project);
 
         String formRel = resolveFormPath(formFqn);
         IFile formFile = project.getFile(formRel);
@@ -198,14 +192,7 @@ public final class BorrowFormPicturesTool implements IMcpTool {
 
     /** Public API for unit-tests: scan a Form.form input stream and collect unique picture names. */
     public static Set<String> scanPictureRefs(InputStream in) throws IOException {
-        byte[] buf = in.readAllBytes();
-        String content = new String(buf, StandardCharsets.UTF_8);
-        Set<String> unique = new LinkedHashSet<>();
-        Matcher m = PICTURE_REF.matcher(content);
-        while (m.find()) {
-            unique.add(m.group(1));
-        }
-        return unique;
+        return new LinkedHashSet<>(FormReferenceCollector.collect(XmlFiles.read(in)).pictures());
     }
 
     private static String requireString(Map<String, Object> args, String key) throws ToolException {

@@ -8,6 +8,7 @@ import java.util.function.Supplier;
 import org.eclipse.core.resources.IFile;
 import org.eclipse.core.resources.IWorkspaceRoot;
 import org.eclipse.core.resources.ResourcesPlugin;
+import ru.fedukhin.edt.mcp.core.api.ToolProperty;
 import ru.fedukhin.edt.mcp.core.api.IMcpTool;
 import ru.fedukhin.edt.mcp.core.api.ToolException;
 import ru.fedukhin.edt.mcp.tools.md.internal.DcsFileEditor;
@@ -23,6 +24,8 @@ import ru.fedukhin.edt.mcp.tools.md.internal.DcsFileEditor;
  * если новый query == старому.
  */
 public final class SetDcsQueryTextTool implements IMcpTool {
+
+    @Override public boolean destructive() { return true; }
 
     private final Supplier<IWorkspaceRoot> rootSupplier;
     private final DcsFileEditor           editor;
@@ -48,11 +51,11 @@ public final class SetDcsQueryTextTool implements IMcpTool {
     public Map<String, Object> inputSchema() {
         Map<String, Object> str = Map.of("type", "string");
         Map<String, Object> props = new LinkedHashMap<>();
-        props.put("project",      str);
-        props.put("reportFqn",    str);
-        props.put("templateName", str);
-        props.put("dataSetName",  str);
-        props.put("query",        str);
+        props.put("project",      ToolProperty.described(str, "EDT workspace project name"));
+        props.put("reportFqn",    ToolProperty.described(str, "Fully qualified report or external report name"));
+        props.put("templateName", ToolProperty.described(str, "Metadata template name"));
+        props.put("dataSetName",  ToolProperty.described(str, "DCS data set name"));
+        props.put("query",        ToolProperty.described(str, "1C query text"));
         Map<String, Object> schema = new LinkedHashMap<>();
         schema.put("type", "object");
         schema.put("properties", props);

@@ -46,20 +46,27 @@ public class McpHttpService {
         int from = prefs.getPort();
         int to = prefs.getPortRangeEnd();
         String bindHost = prefs.getBindHost();
-
-        Exception last = null;
-        for (int port = from; port <= to; port++) {
-            try {
-                startOn(bindHost, port);
-                return;
-            } catch (Exception e) {
-                stopQuietly();
-                if (!isAddressInUse(e)) throw e;
-                last = e;
-            }
+        if (!LocalOrigin.isLoopback(bindHost)) {
+            org.eclipse.core.runtime.Platform.getLog(getClass()).log(org.eclipse.core.runtime.Status.warning(
+                    "MCP слушает сетевой адрес " + bindHost + ". Другие узлы могут подключаться к этому порту."));
         }
-        throw new IllegalStateException(
-            "MCP server: все порты диапазона " + from + ".." + to + " заняты", last);
+
+        var identity = lifecycle.workspaceIdentity();
+        var selection = ru.fedukhin.edt.mcp.core.ipc.PortPins.resolve(identity == null ? null : identity.path(),
+            from, to, port -> {
+                try {
+                    startOn(bindHost, port);
+                    return true;
+                } catch (Exception e) {
+                    stopQuietly();
+                    if (!isAddressInUse(e)) throw e;
+                    return false;
+                }
+            });
+        if (selection.previous() != null && selection.previous() != selection.port()) {
+            org.eclipse.core.runtime.Platform.getLog(getClass()).log(org.eclipse.core.runtime.Status.warning(
+                "Порт MCP рабочей области изменился с " + selection.previous() + " на " + selection.port()));
+        }
     }
 
     private void startOn(String bindHost, int port) throws Exception {

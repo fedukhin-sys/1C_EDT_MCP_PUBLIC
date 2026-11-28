@@ -17,7 +17,11 @@ import org.eclipse.core.resources.ResourcesPlugin;
 import org.eclipse.core.runtime.CoreException;
 import org.eclipse.core.runtime.NullProgressMonitor;
 import ru.fedukhin.edt.mcp.core.api.IMcpTool;
+import ru.fedukhin.edt.mcp.core.api.PostWriteMarkers;
 import ru.fedukhin.edt.mcp.core.api.ToolException;
+import ru.fedukhin.edt.mcp.tools.md.internal.EditGate;
+import ru.fedukhin.edt.mcp.tools.md.internal.EditorBuffers;
+import ru.fedukhin.edt.mcp.tools.md.internal.FileEditLocks;
 import ru.fedukhin.edt.mcp.tools.tests.internal.BslTestMethodAppender;
 import ru.fedukhin.edt.mcp.tools.tests.internal.BslTestMethodAppender.AppendResult;
 import ru.fedukhin.edt.mcp.tools.tests.internal.TestModuleHeuristic;
@@ -43,22 +47,35 @@ import ru.fedukhin.edt.mcp.tools.tests.internal.XUnitTemplates.Language;
  */
 public final class AddTestMethodTool implements IMcpTool {
 
+    @Override public boolean readOnly() { return false; }
+
     private final Supplier<IWorkspaceRoot> rootSupplier;
     private final TestModuleHeuristic      heuristic;
     private final BslTestMethodAppender    appender;
+    private final EditGate                 gate;
+    private final EditorBuffers            buffers = new EditorBuffers();
 
     @Inject
     public AddTestMethodTool(TestModuleHeuristic heuristic, BslTestMethodAppender appender) {
-        this(() -> ResourcesPlugin.getWorkspace().getRoot(), heuristic, appender);
+        this(() -> ResourcesPlugin.getWorkspace().getRoot(), heuristic, appender, EditGate.fromPlatform());
+    }
+
+    /** Test seam: без гейта редактируемости. */
+    public AddTestMethodTool(Supplier<IWorkspaceRoot> rootSupplier,
+                             TestModuleHeuristic heuristic,
+                             BslTestMethodAppender appender) {
+        this(rootSupplier, heuristic, appender, null);
     }
 
     /** Test seam. */
     public AddTestMethodTool(Supplier<IWorkspaceRoot> rootSupplier,
                              TestModuleHeuristic heuristic,
-                             BslTestMethodAppender appender) {
+                             BslTestMethodAppender appender,
+                             EditGate gate) {
         this.rootSupplier = rootSupplier;
         this.heuristic    = heuristic;
         this.appender     = appender;
+        this.gate         = gate;
     }
 
     @Override public String name()        { return "add_test_method"; }
@@ -68,10 +85,11 @@ public final class AddTestMethodTool implements IMcpTool {
 
     @Override public Map<String, Object> inputSchema() {
         Map<String, Object> properties = new LinkedHashMap<>();
-        properties.put("project",    Map.of("type", "string"));
-        properties.put("moduleFqn",  Map.of("type", "string"));
-        properties.put("methodName", Map.of("type", "string"));
-        properties.put("body",       Map.of("type", "string"));
+        properties.put("waitMarkers", PostWriteMarkers.option());
+        properties.put("project",    Map.of("type", "string", "description", "EDT workspace project name"));
+        properties.put("moduleFqn",  Map.of("type", "string", "description", "Fully qualified test module name"));
+        properties.put("methodName", Map.of("type", "string", "description", "BSL method name"));
+        properties.put("body",       Map.of("type", "string", "description", "BSL code of the test method"));
         Map<String, Object> schema = new LinkedHashMap<>();
         schema.put("type", "object");
         schema.put("properties", properties);
@@ -97,9 +115,22 @@ public final class AddTestMethodTool implements IMcpTool {
         if (!bslFile.exists()) {
             throw new ToolException("module file not found for '" + moduleFqn + "'");
         }
+        if (gate != null) {
+            gate.requireEditable(project, bslFile);
+        }
 
+        // Чтение, дозапись и запись одним циклом под замком файла: параллельные add_test_method иначе
+        // читают один текст и теряют метод друг друга.
+        var out = FileEditLocks.withLock(bslFile, () -> appendUnderLock(bslFile, moduleFqn, moduleName, methodName, body));
+        if (Boolean.TRUE.equals(args.get("waitMarkers"))) PostWriteMarkers.collect(bslFile, out);
+        return out;
+    }
+
+    private Map<String, Object> appendUnderLock(IFile bslFile, String moduleFqn, String moduleName,
+            String methodName, String body) throws ToolException {
         // Читаем и пишем в одной кодировке файла: раньше запись шла жёстко в UTF-8,
         // и модуль в другой кодировке после правки становился нечитаемым.
+        buffers.requireSaved(bslFile);   // несохранённые правки в редакторе не затираются
         Charset charset = charsetOf(bslFile);
         String text = readText(bslFile, charset);
         String lang = heuristic.detectLanguage(moduleName, text);

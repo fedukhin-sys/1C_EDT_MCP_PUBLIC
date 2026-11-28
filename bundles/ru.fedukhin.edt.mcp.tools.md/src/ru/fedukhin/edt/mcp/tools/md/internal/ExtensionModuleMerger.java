@@ -1,136 +1,97 @@
 package ru.fedukhin.edt.mcp.tools.md.internal;
 
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
+import com._1c.g5.v8.dt.bsl.model.Function;
+import com._1c.g5.v8.dt.bsl.model.Method;
+import com._1c.g5.v8.dt.bsl.model.IfPreprocessor;
+import com._1c.g5.v8.dt.bsl.model.PreprocessorConditional;
+import com._1c.g5.v8.dt.bsl.model.PreprocessorIfConditional;
+import java.util.ArrayList;
+import java.util.List;
+import org.eclipse.xtext.nodemodel.util.NodeModelUtils;
+import java.util.Locale;
+import java.util.Objects;
+import ru.fedukhin.edt.mcp.core.api.ToolException;
 
-/**
- * Merges new annotated procedure/function source into an existing BSL module.
- *
- * <p>Cases:
- * <ul>
- *   <li>Module не содержит процедуру/функцию с тем же именем — append с blank-line
- *       separator (как было до v1.10.5).</li>
- *   <li>Module уже содержит {@code Процедура&nbsp;X(...)} или {@code Функция&nbsp;X(...)}
- *       с тем же именем — инжектируем тело новой процедуры в конец существующей
- *       (перед {@code КонецПроцедуры}/{@code КонецФункции}) с разделителем-комментарием.</li>
- * </ul>
- *
- * <p>Why: при двух последовательных {@code add_extension_method_override} с одной
- * базовой процедурой (например, оба {@code &После("ПриЗаписи")}) сейчас создаются
- * две процедуры с одинаковым именем {@code Расш1_ПриЗаписи_После}, и EDT-компилятор
- * валится «Метод уже определён». Workaround — ручной merge модуля.
- */
+/** Добавляет перехват либо объединяет тела двух объявлений одного обработчика. */
 public final class ExtensionModuleMerger {
-
     private ExtensionModuleMerger() { }
 
-    /** Сценарий merge. */
     public enum Action { APPENDED, MERGED }
-
-    /** Результат: финальный текст модуля и какое действие было применено. */
     public record Result(String text, Action action, String procName) { }
 
-    private static final Pattern PROC_OR_FUNC_HEADER = Pattern.compile(
-            "(?mu)^[ \\t]*(?:Процедура|Функция|Procedure|Function)\\s+(\\S+?)\\s*\\(");
-
-    /**
-     * Сливает {@code newSource} в {@code existing}. Если {@code existing} пуст —
-     * просто возвращает {@code newSource}.
-     */
-    public static Result merge(String existing, String newSource) {
-        String trimmedExisting = existing == null ? "" : existing.stripTrailing();
-        if (newSource == null || newSource.isEmpty()) {
-            return new Result(trimmedExisting, Action.APPENDED, null);
+    public static Result merge(String existing, String source) throws ToolException {
+        String before = existing == null ? "" : existing.stripTrailing();
+        if (source == null || source.isEmpty()) return new Result(before, Action.APPENDED, null);
+        List<Method> incoming = BaseMethodChecker.methods(source);
+        List<Method> current = before.isEmpty() ? List.of() : BaseMethodChecker.methods(before);
+        String name = incoming.isEmpty() ? null : incoming.get(0).getName();
+        for (Method method : incoming) {
+            var same = current.stream().filter(m -> method.getName().equalsIgnoreCase(m.getName())).toList();
+            if (same.isEmpty()) continue;
+            if (incoming.size() != 1 || same.size() != 1 || !compatible(same.get(0), method)) {
+                throw new ToolException("Нельзя объединить разные объявления обработчика " + method.getName());
+            }
+            var tokens = BaseMethodChecker.declaration(method);
+            int close = 0;
+            while (close < tokens.size() && !")".equals(tokens.get(close).getText())) close++;
+            if (close + 1 >= tokens.size()) throw new ToolException("Отсутствует конец объявления " + name);
+            String next = tokens.get(close + 1).getText();
+            if ("Экспорт".equalsIgnoreCase(next) || "Export".equalsIgnoreCase(next)) close++;
+            String body = source.substring(tokens.get(close).getEndOffset(), tokens.get(tokens.size() - 1).getOffset()).stripTrailing();
+            var old = BaseMethodChecker.declaration(same.get(0));
+            int at = old.get(old.size() - 1).getOffset();
+            String newline = before.contains("\r\n") ? "\r\n" : "\n";
+            String result = body.isBlank() ? before : before.substring(0, at) + newline
+                    + "\t// --- merged from MCP add_extension_method_override ---" + newline + body + newline
+                    + before.substring(at);
+            BaseMethodChecker.methods(result);
+            return new Result(result + newline, Action.MERGED, name);
         }
-        String procName = extractProcName(newSource);
-        if (procName == null) {
-            return new Result(appendWith(trimmedExisting, newSource), Action.APPENDED, null);
+        String result = before.isEmpty() ? source : before + "\n\n" + source;
+        BaseMethodChecker.methods(result);
+        return new Result(result.endsWith("\n") ? result : result + "\n", Action.APPENDED, name);
+    }
+
+    /** Для #ИначеЕсли и #Иначе существенны также условия всех предыдущих ветвей. */
+    private static List<List<String>> guards(Method method) {
+        var result = new ArrayList<List<String>>();
+        for (var node = method.eContainer(); node != null; node = node.eContainer()) {
+            if (!(node instanceof PreprocessorConditional) || !(node.eContainer() instanceof IfPreprocessor owner)) continue;
+            var conditions = new ArrayList<String>();
+            var branches = new ArrayList<PreprocessorIfConditional>();
+            branches.add(owner.getIfPart());
+            branches.addAll(owner.getElsIfParts());
+            for (var branch : branches) {
+                StringBuilder text = new StringBuilder(branch == node ? "+" : "-");
+                for (var token : NodeModelUtils.getNode(branch.getPredicate()).getLeafNodes()) {
+                    if (!token.isHidden()) text.append(' ').append(token.getText().toLowerCase(Locale.ROOT));
+                }
+                conditions.add(text.toString());
+                if (branch == node) break;
+            }
+            result.add(conditions);
         }
-        ProcSpan span = findProcSpan(trimmedExisting, procName);
-        if (span == null) {
-            return new Result(appendWith(trimmedExisting, newSource), Action.APPENDED, procName);
-        }
-        String body = extractProcBody(newSource);
-        if (body == null || body.isBlank()) {
-            // вырожденный случай — нет тела для merge; падать обратно на append
-            return new Result(appendWith(trimmedExisting, newSource), Action.APPENDED, procName);
-        }
-        String merged = injectBody(trimmedExisting, span, body);
-        return new Result(merged, Action.MERGED, procName);
-    }
-
-    private static String appendWith(String existing, String newSource) {
-        StringBuilder sb = new StringBuilder(existing);
-        if (sb.length() > 0) sb.append("\n\n");
-        sb.append(newSource);
-        if (!newSource.endsWith("\n")) sb.append('\n');
-        return sb.toString();
-    }
-
-    /** Извлекает имя первой процедуры/функции из source ({@code null} если нет). */
-    static String extractProcName(String source) {
-        Matcher m = PROC_OR_FUNC_HEADER.matcher(source);
-        return m.find() ? m.group(1) : null;
-    }
-
-    private record ProcSpan(int endMarkerLineStart, String endMarker) { }
-
-    /**
-     * Ищет в {@code text} процедуру/функцию с именем {@code procName} и возвращает
-     * позицию начала строки {@code КонецПроцедуры}/{@code КонецФункции}.
-     * {@code null} если такой процедуры нет.
-     *
-     * <p>Замечание: поиск линейный — берём первое совпадение по имени и первый
-     * следующий за ним end-маркер. Не поддерживает вложенные процедуры (в BSL
-     * вложение запрещено, так что норма).
-     */
-    static ProcSpan findProcSpan(String text, String procName) {
-        Pattern header = Pattern.compile(
-                "(?mu)^[ \\t]*(Процедура|Функция|Procedure|Function)\\s+"
-                        + Pattern.quote(procName) + "\\s*\\(");
-        Matcher m = header.matcher(text);
-        if (!m.find()) return null;
-        boolean isFunc = m.group(1).equalsIgnoreCase("Функция") || m.group(1).equalsIgnoreCase("Function");
-        String endMarker = isFunc ? "КонецФункции" : "КонецПроцедуры";
-        Pattern endPat = Pattern.compile(
-                "(?mu)^[ \\t]*(" + endMarker + "|EndProcedure|EndFunction)\\b");
-        Matcher me = endPat.matcher(text);
-        if (!me.find(m.end())) return null;
-        return new ProcSpan(me.start(), endMarker);
-    }
-
-    /**
-     * Извлекает тело первой процедуры/функции из {@code source}: всё между
-     * первой строкой после header и строкой {@code КонецПроцедуры}/{@code КонецФункции}.
-     */
-    static String extractProcBody(String source) {
-        Matcher m = PROC_OR_FUNC_HEADER.matcher(source);
-        if (!m.find()) return null;
-        // Конец header'а — конец строки (или конец `Экспорт`-suffix'а).
-        int headerEnd = source.indexOf('\n', m.end());
-        if (headerEnd < 0) return null;
-        Pattern endPat = Pattern.compile(
-                "(?mu)^[ \\t]*(КонецПроцедуры|КонецФункции|EndProcedure|EndFunction)\\b");
-        Matcher me = endPat.matcher(source);
-        if (!me.find(headerEnd + 1)) return null;
-        // Тело — от первой строки после header'а до начала end-marker строки.
-        String body = source.substring(headerEnd + 1, me.start());
-        return body;
-    }
-
-    private static String injectBody(String existing, ProcSpan span, String newBody) {
-        // newBody может иметь leading/trailing whitespace — нормализуем
-        String trimmed = newBody.replaceAll("(?m)^\\s+$", "").stripTrailing();
-        StringBuilder sb = new StringBuilder(existing.length() + trimmed.length() + 128);
-        sb.append(existing, 0, span.endMarkerLineStart);
-        sb.append('\n');
-        sb.append("\t// --- merged from MCP add_extension_method_override ---\n");
-        sb.append(trimmed);
-        if (!trimmed.endsWith("\n")) sb.append('\n');
-        sb.append(existing.substring(span.endMarkerLineStart));
-        // нормализация финального newline
-        String result = sb.toString();
-        if (!result.endsWith("\n")) result += "\n";
         return result;
+    }
+
+    private static boolean compatible(Method old, Method incoming) {
+        if ((old instanceof Function) != (incoming instanceof Function) || old.isAsync() != incoming.isAsync()
+                || old.getFormalParams().size() != incoming.getFormalParams().size()
+                || !guards(old).equals(guards(incoming))
+                || old.getPragmas().size() != incoming.getPragmas().size()) return false;
+        for (int i = 0; i < old.getPragmas().size(); i++) {
+            var left = old.getPragmas().get(i);
+            var right = incoming.getPragmas().get(i);
+            String kind = left.getSymbol().toLowerCase(Locale.ROOT);
+            if (kind.equals("изменениеиконтроль") || kind.equals("changeandvalidate")
+                    || !kind.equalsIgnoreCase(right.getSymbol())
+                    || !Objects.toString(left.value(), "").equalsIgnoreCase(Objects.toString(right.value(), ""))) return false;
+        }
+        for (int i = 0; i < old.getFormalParams().size(); i++) {
+            var left = old.getFormalParams().get(i);
+            var right = incoming.getFormalParams().get(i);
+            if (!left.getName().equalsIgnoreCase(right.getName()) || left.isByValue() != right.isByValue()) return false;
+        }
+        return true;
     }
 }

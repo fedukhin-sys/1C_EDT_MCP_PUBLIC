@@ -8,15 +8,14 @@ import java.util.Set;
 import java.util.function.Supplier;
 import org.eclipse.core.resources.IFile;
 import org.eclipse.core.resources.IProject;
-import org.eclipse.core.resources.IResource;
 import org.eclipse.core.resources.IWorkspaceRoot;
 import org.eclipse.core.resources.ResourcesPlugin;
-import org.eclipse.core.runtime.CoreException;
-import org.eclipse.core.runtime.NullProgressMonitor;
+import ru.fedukhin.edt.mcp.core.api.ToolProperty;
 import ru.fedukhin.edt.mcp.core.api.IMcpTool;
 import ru.fedukhin.edt.mcp.core.api.ToolException;
 import ru.fedukhin.edt.mcp.tools.md.internal.MdObjectRegistry;
 import ru.fedukhin.edt.mcp.tools.md.internal.MdoFileEditor;
+import ru.fedukhin.edt.mcp.tools.md.internal.BmSyncWaiter;
 
 /**
  * {@code list_attributes} — перечисляет attributes/dimensions/resources MdObject.
@@ -34,13 +33,15 @@ import ru.fedukhin.edt.mcp.tools.md.internal.MdoFileEditor;
  */
 public final class ListAttributesTool implements IMcpTool {
 
+    @Override public boolean readOnly() { return true; }
+
     /**
      * Kind'ы, чей .mdo вообще несёт что-то перечислимое: реквизиты/измерения/ресурсы,
      * табличные части либо значения перечисления. Имя папки берётся из
      * {@link MdObjectRegistry#folderName} — здесь только «какие kind'ы читаем».
      */
     private static final Set<String> READABLE_KINDS = Set.of(
-            "Catalog", "Document", "BusinessProcess", "Task",
+            "Catalog", "Document", "DataProcessor", "Report", "BusinessProcess", "Task",
             "ChartOfAccounts", "ChartOfCalculationTypes", "ChartOfCharacteristicTypes",
             "ExchangePlan", "AccumulationRegister", "InformationRegister", "Enum");
 
@@ -64,16 +65,15 @@ public final class ListAttributesTool implements IMcpTool {
     @Override public String name()        { return "list_attributes"; }
 
     @Override public String description() {
-        return "List top-level attributes/dimensions/resources of an MdObject, its tabularSections "
-             + "with their columns, and — for an Enum — its values";
+        return "List attributes, dimensions, resources, table sections with columns, and enum values.";
     }
 
     @Override
     public Map<String, Object> inputSchema() {
         Map<String, Object> strType = Map.of("type", "string");
         Map<String, Object> props = new LinkedHashMap<>();
-        props.put("project", strType);
-        props.put("fqn",     strType);
+        props.put("project", ToolProperty.described(strType, "EDT workspace project name"));
+        props.put("fqn",     ToolProperty.described(strType, "Fully qualified metadata name"));
         Map<String, Object> schema = new LinkedHashMap<>();
         schema.put("type", "object");
         schema.put("properties", props);
@@ -107,11 +107,7 @@ public final class ListAttributesTool implements IMcpTool {
 
         // BUG-16: refreshLocal so Eclipse sees a .mdo a mutation just wrote, then
         // read attributes straight from disk — never stale, unlike the BM model.
-        try {
-            project.refreshLocal(IResource.DEPTH_INFINITE, new NullProgressMonitor());
-        } catch (CoreException ignored) {
-            // best-effort
-        }
+        BmSyncWaiter.refresh(project);
 
         String mdoRel = "src/" + folder + "/" + name + "/" + name + ".mdo";
         IFile mdoFile = project.getFile(mdoRel);

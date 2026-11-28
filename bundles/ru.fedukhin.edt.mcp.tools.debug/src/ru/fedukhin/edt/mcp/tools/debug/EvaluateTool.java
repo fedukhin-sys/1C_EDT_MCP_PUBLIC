@@ -6,6 +6,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import ru.fedukhin.edt.mcp.core.api.ToolProperty;
 import ru.fedukhin.edt.mcp.core.api.IMcpTool;
 import ru.fedukhin.edt.mcp.core.api.ToolException;
 import ru.fedukhin.edt.mcp.tools.debug.internal.DebugArgs;
@@ -16,6 +17,8 @@ import ru.fedukhin.edt.mcp.tools.debug.internal.EvaluationService;
 
 /** {@code evaluate} — evaluate a BSL expression in a frame of a suspended debug session. */
 public class EvaluateTool implements IMcpTool {
+
+    @Override public boolean destructive() { return true; }
 
     /** An expression round-trips to the dbgs server; 30s matches get_variables. */
     private static final int TIMEOUT_SECONDS = 30;
@@ -32,15 +35,16 @@ public class EvaluateTool implements IMcpTool {
     @Override public String name() { return "evaluate"; }
 
     @Override public String description() {
-        return "Evaluate a BSL expression in a frame of a suspended debug session";
+        return "Evaluate a BSL expression in a frame of a suspended debug session; truncated=true when the value "
+             + "reached the presentation length limit and may be cut";
     }
 
     @Override public Map<String, Object> inputSchema() {
         Map<String, Object> str = new LinkedHashMap<>(); str.put("type", "string");
         Map<String, Object> properties = new LinkedHashMap<>();
-        properties.put("debugSessionId", new LinkedHashMap<>(str));
-        properties.put("frameId", new LinkedHashMap<>(str));
-        properties.put("expression", new LinkedHashMap<>(str));
+        properties.put("debugSessionId", ToolProperty.described(new LinkedHashMap<>(str), "Identifier of the active EDT debug session"));
+        properties.put("frameId", ToolProperty.described(new LinkedHashMap<>(str), "Identifier of the suspended stack frame"));
+        properties.put("expression", ToolProperty.described(new LinkedHashMap<>(str), "BSL expression"));
         Map<String, Object> schema = new LinkedHashMap<>();
         schema.put("type", "object");
         schema.put("properties", properties);
@@ -63,6 +67,12 @@ public class EvaluateTool implements IMcpTool {
         if (outcome.ok()) {
             out.put("value", outcome.value());
             out.put("type", outcome.type());
+            if (outcome.truncated()) {
+                out.put("truncated", true);
+                ru.fedukhin.edt.mcp.core.api.ToolWarnings.add("the value reached the presentation length limit and "
+                    + "may be cut; raise the maxValueTextSize preference of ru.fedukhin.edt.mcp.tools.debug or "
+                    + "evaluate a part of it (Лев(), Сред())");
+            }
         } else {
             out.put("error", outcome.error());
         }
@@ -70,4 +80,8 @@ public class EvaluateTool implements IMcpTool {
     }
 
     @Override public boolean returnsInfobaseData() { return true; }
+
+    @Override public String privacyInfobaseKey(Map<String, Object> args) {
+        return DebugArgs.sessionInfobaseKey(registry, args);
+    }
 }

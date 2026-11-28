@@ -16,11 +16,18 @@ Require-Bundle: ru.fedukhin.edt.mcp.core,
  com._1c.g5.v8.bm.integration,
  com._1c.g5.v8.dt.core,
  com._1c.g5.v8.dt.bsl.model,
+ com._1c.g5.v8.dt.bsl,
+ com._1c.g5.v8.dt.mcore,
+ com._1c.g5.v8.dt.metadata,
+ org.eclipse.xtext,
+ org.eclipse.emf.ecore,
  org.eclipse.emf.common,
  com._1c.g5.wiring,
  com.google.inject;bundle-version="[5.0,8)"
-Import-Package: jakarta.inject;version="[1.0,3)",
+Import-Package: com.fasterxml.jackson.databind,
+ jakarta.inject;version="[1.0,3)",
  org.osgi.framework;version="[1.10,2)"
 Export-Package: ru.fedukhin.edt.mcp.tools.quality,
+ ru.fedukhin.edt.mcp.tools.quality.di,
  ru.fedukhin.edt.mcp.tools.quality.internal
 Automatic-Module-Name: ru.fedukhin.edt.mcp.tools.quality

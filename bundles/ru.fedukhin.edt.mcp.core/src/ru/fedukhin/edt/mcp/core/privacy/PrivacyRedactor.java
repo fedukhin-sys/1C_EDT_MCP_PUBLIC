@@ -1,14 +1,27 @@
 package ru.fedukhin.edt.mcp.core.privacy;
 
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Supplier;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Централизованный обезличиватель. Structure-aware для известных инструментов,
  * с fail-closed content-regex по остальным строкам.
  */
 public final class PrivacyRedactor implements IPrivacyFilter {
+
+    /** {@code Х["ФИО"]} читается как {@code Х.ФИО}. */
+    private static final Pattern INDEX_LITERAL = Pattern.compile("\\[\\s*\"([^\"]*)\"\\s*\\]");
+    private static final Pattern STRING_LITERAL = Pattern.compile("\"[^\"]*\"");
+    private static final Pattern IDENTIFIER = Pattern.compile("(?U)[\\p{L}_][\\p{L}\\p{N}_]*");
+
+    /** Подтверждённые нестроки, в нижнем регистре. */
+    private static final Set<String> CONFIRMED_NON_STRING = Set.of("число", "number", "дата", "date", "булево",
+        "boolean", "неопределено", "undefined", "null", "тип", "type");
 
     private final Supplier<PiiCatalog> catalogSupplier;
     private final Pseudonymizer pseudo;
@@ -25,6 +38,11 @@ public final class PrivacyRedactor implements IPrivacyFilter {
 
     @Override
     public Object redact(String toolName, String infobaseKey, Object result) {
+        return redact(toolName, infobaseKey, result, null);
+    }
+
+    @Override
+    public Object redact(String toolName, String infobaseKey, Object result, Map<String, Object> args) {
         // per-infobase флаг: если база явно объявлена без реальных ПДн — не трогаем
         if (infobaseKey != null && !flags.containsRealPersonalData(infobaseKey)) {
             return result;
@@ -32,10 +50,11 @@ public final class PrivacyRedactor implements IPrivacyFilter {
         PiiCatalog cat = catalogSupplier.get();
         Tally tally = new Tally();
         Object out = switch (toolName) {
-            case "get_variables" -> redactVarList(result, cat, tally);
-            case "evaluate" -> redactEvaluate(result, cat, tally);
+            case "get_variables" -> redactVarList(result, cat, infobaseKey, tally);
+            case "evaluate" -> redactEvaluate(result, cat, infobaseKey, args, tally);
             case "query_event_log" -> redactEventLog(result, cat, tally);
-            default -> deepRegex(result, tally); // get_stack и любые прочие — только regex-сеть
+            case "run_tests", "run_test_method" -> redactTestRun(result, infobaseKey, tally);
+            default -> deepRegex(result, tally); // get_stack, состояние отладки и прочие — только regex-сеть
         };
         if (tally.count() > 0) {
             audit.record(toolName, infobaseKey == null ? "-" : infobaseKey,
@@ -44,27 +63,85 @@ public final class PrivacyRedactor implements IPrivacyFilter {
         return out;
     }
 
+    /**
+     * Текст журнала и вывод 1cv8 в отказе инструмента: только regex-сеть. Это чаще всего текст
+     * компилятора и авторов кода, и скрытая причина падения подтолкнула бы снять флаг всей базы.
+     */
+    @Override
+    public String redactFreeText(String toolName, String infobaseKey, String text) {
+        if (text == null || text.isEmpty()) return text;
+        if (infobaseKey != null && !flags.containsRealPersonalData(infobaseKey)) return text;
+        String masked = ContentPatterns.maskInline(text);
+        if (!masked.equals(text)) {
+            audit.record(toolName, infobaseKey == null ? "-" : infobaseKey, Sensitivity.PERSONAL, toolName, 1);
+        }
+        return masked;
+    }
+
+    /** Без ключа псевдонимов нет: закрыто всё, кроме базы, явно объявленной без ПДн (там маскировать нечего). */
+    @Override
+    public String unavailableReason(String infobaseKey) {
+        if (infobaseKey != null && !flags.containsRealPersonalData(infobaseKey)) return null;
+        try {
+            pseudo.requireKey();
+            return null;
+        } catch (RuntimeException e) {
+            return "Инструмент не выполнен, данные базы не выданы: нет ключа обезличивания в хранилище секретов "
+                + "Eclipse (" + e.getMessage() + "). На первом запуске EDT хранилище инициализируется фоном. "
+                + "Повторите вызов через минуту; если отказ повторяется, проверьте Window > Preferences > General > "
+                + "Security > Secure Storage. Для тестовой базы без ПДн: set_infobase_pii_flag "
+                + "containsRealPersonalData=false.";
+        }
+    }
+
+    /** Что клиенту сделать, чтобы увидеть значение: флаг снимается вызовом {@code set_infobase_pii_flag}. */
+    private static String hint(String infobaseKey, String what) {
+        return what + ": база может содержать реальные ПДн. Если это тестовая база без ПДн, снимите флаг:"
+            + " set_infobase_pii_flag infobase=" + (infobaseKey == null ? "<имя базы>" : "\"" + infobaseKey + "\"")
+            + " containsRealPersonalData=false";
+    }
+
     // ---- get_variables: List<{name,type,value}> ----
     @SuppressWarnings("unchecked")
-    private Object redactVarList(Object result, PiiCatalog cat, Tally c) {
+    private Object redactVarList(Object result, PiiCatalog cat, String infobaseKey, Tally c) {
         if (!(result instanceof List<?> list)) return deepRegex(result, c);
         for (Object o : list) {
-            if (o instanceof Map) redactValueField((Map<String, Object>) o, cat, c);
+            if (o instanceof Map) redactValueField((Map<String, Object>) o, cat, infobaseKey, null, c);
         }
         return result;
     }
 
     // ---- evaluate: {ok,value,type} ----
     @SuppressWarnings("unchecked")
-    private Object redactEvaluate(Object result, PiiCatalog cat, Tally c) {
-        if (result instanceof Map<?, ?> m) {
-            if (Boolean.TRUE.equals(m.get("ok"))) {
-                redactValueField((Map<String, Object>) m, cat, c);
-            } else {
-                maskStringField((Map<String, Object>) m, "error", c); // fail-closed: regex по сообщению ошибки
-            }
+    private Object redactEvaluate(Object result, PiiCatalog cat, String infobaseKey, Map<String, Object> args, Tally c) {
+        if (!(result instanceof Map<?, ?> m)) return deepRegex(result, c);
+        if (Boolean.TRUE.equals(m.get("ok"))) {
+            String expression = args != null && args.get("expression") instanceof String e ? e : null;
+            redactValueField((Map<String, Object>) m, cat, infobaseKey, expression, c);
+        } else {
+            maskStringField((Map<String, Object>) m, "error", c); // fail-closed: regex по сообщению ошибки
         }
         return result;
+    }
+
+    // ---- run_tests, run_test_method: {passed,failed,tests:[{name,status,message}],warning,foreignSessionErrors} ----
+    /**
+     * Сообщения тестов — текст авторов тестов и компилятора, он нужен для диагностики и идёт через
+     * regex-сеть. Ошибки чужих сеансов могут нести значения, а подробно нужны редко: скрываются,
+     * пока база не объявлена без ПДн.
+     */
+    @SuppressWarnings("unchecked")
+    private Object redactTestRun(Object result, String infobaseKey, Tally c) {
+        if (!(result instanceof Map<?, ?> map)) return deepRegex(result, c);
+        Map<String, Object> m = (Map<String, Object>) map;
+        boolean hidden = m.get("foreignSessionErrors") instanceof String s && !s.isEmpty();
+        if (hidden) {
+            m.put("foreignSessionErrors", pseudo.token(Sensitivity.PERSONAL, (String) m.get("foreignSessionErrors")));
+            c.hit(Sensitivity.PERSONAL);
+        }
+        Map<Object, Object> out = (Map<Object, Object>) deepRegex(result, c);
+        if (hidden) out.put("maskedBecause", hint(infobaseKey, "текст ошибок других сеансов скрыт"));
+        return out;
     }
 
     /**
@@ -93,21 +170,62 @@ public final class PrivacyRedactor implements IPrivacyFilter {
         }
     }
 
-    /** Обезличивает поле "value" по соседнему "type"/"name". */
-    private void redactValueField(Map<String, Object> m, PiiCatalog cat, Tally c) {
+    /**
+     * Обезличивает поле "value" по соседнему "type"/"name" и выражению {@code evaluate}. Значение,
+     * которое ни один слой не классифицировал, скрывается как ПДн (fail-closed): значение из
+     * {@code Стр = Сотрудник.ФИО} ни по имени, ни по regex не опознать. Открытыми остаются только
+     * подтверждённые нестроки и ссылки, опознанные слоем 1.
+     */
+    private void redactValueField(Map<String, Object> m, PiiCatalog cat, String infobaseKey, String expression, Tally c) {
         Object valObj = m.get("value");
         if (!(valObj instanceof String value) || value.isEmpty()) return;
         String type = m.get("type") instanceof String t ? t : null;
         String name = m.get("name") instanceof String n ? n : null;
 
+        boolean text = mayBeFreeText(type);
         Sensitivity s = classify(type, name, cat);
+        if (!s.isSensitive()) s = classifyExpression(expression, text);
         if (s.isSensitive()) {
             m.put("value", pseudo.token(s, value));
             c.hit(s);
+            m.put("maskedBecause", hint(infobaseKey, "значение отнесено к ПДн по типу или имени"));
+        } else if (text) {
+            m.put("value", pseudo.token(Sensitivity.PERSONAL, value));
+            c.hit(Sensitivity.PERSONAL);
+            m.put("maskedBecause", hint(infobaseKey, "значение не классифицировано"));
         } else {
             String masked = ContentPatterns.maskInline(value);
             if (!masked.equals(value)) { m.put("value", masked); c.hit(Sensitivity.NONE); }
         }
+    }
+
+    /**
+     * Запрет по умолчанию: имя типа присылает сервер отладки, полный список имён не подтверждён,
+     * поэтому незнакомое имя считается свободным текстом. Тип, опознанный как объект метаданных,
+     * остаётся на слое 1.
+     */
+    private static boolean mayBeFreeText(String type) {
+        if (type == null) return true;
+        String name = type.strip().toLowerCase(Locale.ROOT);
+        return !CONFIRMED_NON_STRING.contains(name) && BslTypeNames.objectFullName(type.strip()).isEmpty();
+    }
+
+    /**
+     * Класс по выражению: последний идентификатор идёт как имя ({@code Сотрудник.ФИО} → {@code ФИО}).
+     * Строка берёт самый строгий класс из всех идентификаторов: {@code Сотрудник.Диагноз.Наименование}
+     * обязан скрыться целиком. Нестрока — только последний: {@code МассивТелефонов.Количество()} это число.
+     */
+    private static Sensitivity classifyExpression(String expression, boolean text) {
+        if (expression == null) return Sensitivity.NONE;
+        String code = INDEX_LITERAL.matcher(expression).replaceAll(".$1");
+        Matcher id = IDENTIFIER.matcher(STRING_LITERAL.matcher(code).replaceAll(" "));
+        Sensitivity last = Sensitivity.NONE;
+        Sensitivity strictest = Sensitivity.NONE;
+        while (id.find()) {
+            last = AttributeNameDictionary.classify(id.group());
+            if (last.ordinal() > strictest.ordinal()) strictest = last;
+        }
+        return text ? strictest : last;
     }
 
     private Sensitivity classify(String type, String name, PiiCatalog cat) {
@@ -162,7 +280,9 @@ public final class PrivacyRedactor implements IPrivacyFilter {
                 }
             }
         }
-        return result;
+        Map<String, Object> response = new java.util.LinkedHashMap<>((Map<String, Object>) map);
+        response.put("maskedCount", c.count());
+        return response;
     }
 
     private void maskStringField(Map<String, Object> m, String key, Tally c) {

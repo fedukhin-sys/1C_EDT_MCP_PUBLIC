@@ -109,6 +109,23 @@ public class BorrowCommonFormDocTest {
         return db.parse(new ByteArrayInputStream(xml.getBytes("UTF-8")));
     }
 
+    @Test
+    public void flagsCopied_andChecked() throws Exception {
+        var base = parseBaseCommonForm();
+        var server = base.createElement("server");
+        server.setTextContent("true");
+        base.getDocumentElement().appendChild(server);
+        var dest = invokeBuildAdoptedDoc(base.getDocumentElement(), "CommonModule", "Модуль", "a", "b",
+                new KindMeta("CommonModules", "commonModules", "CommonModuleExtension"), List.of()).getDocumentElement();
+        assertEquals("true", firstElement(dest, "server").getTextContent());
+        var ext = firstElement(dest, "extension");
+        for (String flag : List.of("global", "clientManagedApplication", "server", "externalConnection",
+                "serverCall", "clientOrdinaryApplication")) {
+            assertEquals("Checked", firstElement(ext, flag).getTextContent());
+        }
+        assertNull(firstElement(ext, "module"));
+    }
+
     /** Reflection-вызов private static MdObjectBorrower.buildAdoptedDoc. */
     private static Document invokeBuildAdoptedDoc(Element baseRoot, String kind, String name,
                                                   String adoptedUuid, String baseUuid, KindMeta meta,

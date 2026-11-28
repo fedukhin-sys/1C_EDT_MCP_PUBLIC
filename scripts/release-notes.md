@@ -1,7 +1,7 @@
-p2 update site (установка/обновление в 1C:EDT через Help -> Install New Software):
+138 инструментов для 1C:EDT. В выпуск вошли проверка расширения перед обновлением конфигурации, контроль потери данных при деплое, запуск тестов через профиль EDT и навигация по BSL.
+
+Для установки откройте Help → Install New Software в EDT и добавьте сайт:
 
     {PAGES_URL}/
 
-ZIP ниже — для офлайн-установки (Add -> Archive).
-
-Изменения — см. [CHANGELOG.md](https://github.com/fedukhin-sys/1C_EDT_MCP_PUBLIC/blob/main/CHANGELOG.md).
+ZIP во вложении подходит для офлайн-установки через Add → Archive. [История изменений](https://github.com/fedukhin-sys/1C_EDT_MCP_PUBLIC/blob/v1.38.0/CHANGELOG.md).

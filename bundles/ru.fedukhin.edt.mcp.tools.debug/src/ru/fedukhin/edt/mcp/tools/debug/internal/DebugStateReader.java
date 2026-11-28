@@ -7,6 +7,8 @@ import com._1c.g5.v8.dt.debug.core.model.IRuntimeDebugClientTarget;
 import com._1c.g5.v8.dt.debug.core.model.IRuntimeDebugTargetThread;
 import com._1c.g5.v8.dt.debug.core.model.values.IBslValue;
 import java.util.UUID;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import org.eclipse.debug.core.DebugException;
 import org.eclipse.emf.common.util.URI;
 
@@ -21,6 +23,10 @@ import org.eclipse.emf.common.util.URI;
  * objects are already in.
  */
 public class DebugStateReader {
+
+    /** Имя метода: идентификаторы через точку. Формат кадра не подтверждён зондом: расширять только осознанно. */
+    private static final Pattern METHOD_NAME =
+        Pattern.compile("(?U)[\\p{L}_][\\p{L}\\p{N}_]*(\\.[\\p{L}_][\\p{L}\\p{N}_]*)*");
 
     /** Build a state snapshot from a live target: terminated / running / suspended. */
     public DebugStateDto toDebugState(UUID sessionId, IRuntimeDebugClientTarget target) {
@@ -128,15 +134,42 @@ public class DebugStateReader {
 
     private static String safeFrameName(IBslStackFrame frame) {
         try {
-            return frame.getName();
+            return safeMethodName(frame.getName());
         } catch (DebugException e) {
             return "";
         }
     }
 
+    /**
+     * Только имя метода. EDT собирает имя кадра из представления платформы
+     * ({@code StackItemViewInfoData.getPresentation}), и оно может нести значения аргументов;
+     * строка кадра отдаётся отдельным полем. Белый список: наружу идёт только начальное имя,
+     * остальное отбрасывается; имя в другом формате даёт пустую строку.
+     */
+    public static String safeMethodName(String frameName) {
+        if (frameName == null) return "";
+        Matcher m = METHOD_NAME.matcher(frameName.strip());
+        return m.lookingAt() ? m.group() : "";
+    }
+
+    /**
+     * Только вид клиента. {@code RuntimeDebugTargetThread.getName} (байткод 2026.1) собирает
+     * «вид клиента [пользователь ИБ] (nameSuffix)»: пользователь — физлицо, а в {@code nameSuffix}
+     * при останове по исключению попадает текст исключения, то есть значения базы.
+     */
+    public static String safeThreadName(String threadName) {
+        if (threadName == null) return "";
+        int end = threadName.length();
+        for (char stop : new char[] { '[', '(' }) {
+            int at = threadName.indexOf(stop);
+            if (at >= 0 && at < end) end = at;
+        }
+        return threadName.substring(0, end).strip();
+    }
+
     private static String safeThreadName(IRuntimeDebugTargetThread t) {
         try {
-            return t.getName();
+            return safeThreadName(t.getName());
         } catch (DebugException e) {
             return "";
         }

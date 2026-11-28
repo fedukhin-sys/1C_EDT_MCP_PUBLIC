@@ -21,6 +21,7 @@ import ru.fedukhin.edt.mcp.tools.infobase.internal.InfobaseRegistry;
 import ru.fedukhin.edt.mcp.tools.infobase.internal.InfobaseTargets;
 import ru.fedukhin.edt.mcp.tools.infobase.internal.ProjectSyncState;
 import ru.fedukhin.edt.mcp.tools.infobase.internal.SchemaBuilder;
+import ru.fedukhin.edt.mcp.tools.infobase.internal.ModelLagCheck;
 import ru.fedukhin.edt.mcp.tools.infobase.internal.SyncStateProbe;
 import ru.fedukhin.edt.mcp.tools.infobase.internal.SyncStateReport;
 import ru.fedukhin.edt.mcp.tools.infobase.internal.ToolArgs;
@@ -33,6 +34,8 @@ import ru.fedukhin.edt.mcp.tools.infobase.internal.UpdateStateRule;
  * {@code docs/superpowers/specs/2026-10-08-mcp-get-infobase-sync-state-design.md}.
  */
 public class GetInfobaseSyncStateTool implements IMcpTool {
+
+    @Override public boolean readOnly() { return true; }
 
     static final int DEFAULT_MAX_FILES = 50;
     static final int MAX_FILES_LIMIT = 5000;
@@ -54,32 +57,17 @@ public class GetInfobaseSyncStateTool implements IMcpTool {
     @Override public String name() { return "get_infobase_sync_state"; }
 
     @Override public String description() {
-        return "Diagnose why 1C:EDT shows the dialog «Обновление приложения: Конфигурация информационной базы … не "
-            + "синхронизирована с проектом …, требуется загрузка изменённых объектов» when launching the client. "
-            + "Read-only: writes nothing to disk or to EDT settings; EDT's synchronization-state monitor is held only "
-            + "while the snapshot is copied. For the configuration project and EVERY extension project depending on "
-            + "it: equalityState (IInfobaseSynchronizationManager.getEqualityState: EQUAL / NOT_EQUAL / LOADING), "
-            + "connected (isConnected), projectDirty (EDT 2026.1+) and the project's updateState. "
-            + "applicationUpdateState is what EDT itself answers at client launch (IApplicationManager.getUpdateState of "
-            + "the infobase application): UPDATED — no dialog; INCREMENTAL_UPDATE_REQUIRED, FULL_UPDATE_REQUIRED, "
-            + "UNKNOWN — the dialog; BEING_UPDATED — the launch is cancelled. computedUpdateState is the same EDT rule "
-            + "recomputed from the per-project values; launchDialogExpected and summary name the projects at fault. "
-            + "An infobase not associated with the project has no EDT application: applicationUpdateState and "
-            + "launchDialogExpected are null. "
-            + "details=true adds per project the differing files: project resource signatures (SHA-256) vs EDT's "
-            + "synchronization snapshot in memory (what EDT compares with now) and on disk (index.idx, loaded after an "
-            + "EDT restart). An extension project argument means its parent configuration. Values this EDT version "
-            + "cannot provide are null with the reason.";
+        return "Diagnose the EDT update dialog for the configuration and its extensions. Inspect "
+            + "launchDialogExpected and per-project state. Use details to compare differing files.";
     }
 
     @Override public Map<String, Object> inputSchema() {
         return SchemaBuilder.object()
-            .string("project", "Configuration project, or an extension project (its parent configuration is checked)",
+            .string("project", "Configuration or extension project. Checks the parent of an extension.",
                 true)
-            .string("infobase", "Infobase name; default is the configuration project's default associated infobase",
+            .string("infobase", "Defaults to the configuration project’s bound infobase.",
                 false)
-            .bool("details", "List differing files per project: resource signatures vs EDT's synchronization "
-                + "snapshot in memory and on disk")
+            .bool("details", "Compare differing files to in-memory and on-disk synchronization snapshots.")
             .integer("maxFiles", "details: at most this many paths per list per project (default 50)", 1,
                 MAX_FILES_LIMIT)
             .build();
@@ -102,16 +90,22 @@ public class GetInfobaseSyncStateTool implements IMcpTool {
             try {
                 foreign = !targets.associatedInfobases(configuration).contains(infobaseName);
             } catch (ToolException e) {
-                warning = "не удалось проверить, связана ли база '" + infobaseName + "' с проектом '"
-                    + configuration.getName() + "': " + e.getMessage();
+                warning = "не удалось проверить, связана ли база '" + infobaseName + "': "
+                    + asked(requested, configuration) + ": " + e.getMessage();
             }
             if (foreign) {
-                warning = "проект '" + configuration.getName() + "' не связан с базой '" + infobaseName
+                warning = asked(requested, configuration) + " не связан с базой '" + infobaseName
                     + "': приложения EDT для этой пары нет, и запуск клиента её не проверяет — показаны только "
                     + "состояния синхронизации проектов с этой базой";
             }
         } else {
-            infobase = targets.resolve(configuration, null, false).infobase();
+            try {
+                infobase = targets.resolve(configuration, null, false).infobase();
+            } catch (ToolException e) {
+                if (configuration.equals(requested)) throw e;
+                throw new ToolException(asked(requested, configuration) + ": база определяется по конфигурации: "
+                    + e.getMessage(), e);
+            }
         }
 
         List<IProject> extensions;
@@ -156,10 +150,17 @@ public class GetInfobaseSyncStateTool implements IMcpTool {
                 extensions.stream().map(IProject::getName).toList());
             for (int i = 0; i < all.size(); i++) {
                 SyncStateProbe.Current current = probe.currentSignatures(all.get(i));
-                rows.get(i).put("details", SyncStateReport.details(all.get(i).getName(), current.files(),
-                    current.failure(), snapshot, maxFiles));
+                var detail = SyncStateReport.details(all.get(i).getName(), current.files(),
+                    current.failure(), snapshot, maxFiles);
+                ModelLagCheck.inspect(all.get(i), current, maxFiles).addTo(detail);
+                var location = all.get(i).getLocation();
+                if (location != null) {
+                    SyncStateReport.addZeroByteFiles(detail, location.toFile().toPath().resolve("src"), maxFiles);
+                }
+                rows.get(i).put("details", detail);
             }
         }
+        out.put("syncFlowActive", probe.flowActive(infobase));
         out.put("projects", rows);
         return out;
     }
@@ -187,6 +188,13 @@ public class GetInfobaseSyncStateTool implements IMcpTool {
             + "EDT для этой пары нет, окна при запуске для неё не бывает. По правилу запуска EDT итог был бы "
             + (computed == null ? "не определён" : computed) + (problems.isEmpty() ? "" : ": " + String.join("; ",
             problems));
+    }
+
+    /** Клиент спрашивал про этот проект: называем его, а у расширения ещё и конфигурацию, по которой идёт сверка. */
+    private static String asked(IProject requested, IProject configuration) {
+        return configuration.equals(requested)
+            ? "проект '" + requested.getName() + "'"
+            : "проект '" + requested.getName() + "' (расширение конфигурации '" + configuration.getName() + "')";
     }
 
     /**

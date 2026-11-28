@@ -16,13 +16,13 @@ public class FormRegistryTest {
     public void supportedKindsCoverEveryFormBearingKind() {
         FormRegistry r = new FormRegistry();
         for (String kind : new String[]{
-                "Catalog", "Document", "InformationRegister", "AccumulationRegister",
+                "Catalog", "Document", "InformationRegister", "AccumulationRegister", "AccountingRegister", "CalculationRegister",
                 "DataProcessor", "Report", "BusinessProcess", "Task",
                 "ChartOfAccounts", "ChartOfCalculationTypes", "ChartOfCharacteristicTypes",
-                "ExchangePlan", "Enum", "DocumentJournal"}) {
+                "ExchangePlan", "Enum", "DocumentJournal", "ExternalReport", "ExternalDataProcessor"}) {
             assertTrue("missing kind: " + kind, r.supportedKinds().contains(kind));
         }
-        assertEquals(14, r.supportedKinds().size());
+        assertEquals(18, r.supportedKinds().size());
     }
 
     @Test

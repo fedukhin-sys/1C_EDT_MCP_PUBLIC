@@ -23,6 +23,7 @@ import org.eclipse.core.resources.IProject;
 import org.eclipse.core.resources.IWorkspaceRoot;
 import org.junit.Test;
 import ru.fedukhin.edt.mcp.core.api.ToolException;
+import ru.fedukhin.edt.mcp.tools.infobase.internal.InfobaseGuard;
 import ru.fedukhin.edt.mcp.tools.infobase.internal.InfobaseRegistry;
 import ru.fedukhin.edt.mcp.tools.infobase.internal.InfobaseTargets;
 
@@ -33,6 +34,27 @@ public class InfobaseTargetsTest {
     private final IInfobaseAssociationManager associations = mock(IInfobaseAssociationManager.class);
     private final IV8ProjectManager projects = mock(IV8ProjectManager.class);
     private final InfobaseTargets targets = new InfobaseTargets(() -> root, registry, associations, projects);
+
+    @Test
+    public void syncInfobases_unloadedModelCannotDeclareProjectUnbound() throws Exception {
+        IProject project = project("UTDemo.Tests");
+        org.junit.Assert.assertThrows(ToolException.class, () -> targets.syncInfobases(project));
+        var extension = extension(null, "UTDemo.Tests", "Tests");
+        when(projects.getProject(project)).thenReturn(extension);
+        org.junit.Assert.assertThrows(ToolException.class, () -> targets.syncInfobases(project));
+    }
+
+    @Test
+    public void syncInfobases_loadedExtensionUsesAllParentBindings() throws Exception {
+        IProject parent = project("UTDemo");
+        IExtensionProject extension = extension(parent, "UTDemo.Tests", "Tests");
+        when(projects.getProject(extension.getProject())).thenReturn(extension);
+        when(projects.getProject(parent)).thenReturn(mock(IConfigurationProject.class));
+        var a = infobase("A");
+        var b = infobase("B");
+        associate(parent, a, b);
+        assertEquals(List.of(a, b), targets.syncInfobases(extension.getProject()));
+    }
 
     private static IProject project(String name) {
         IProject p = mock(IProject.class);
@@ -64,6 +86,31 @@ public class InfobaseTargetsTest {
         when(c.getName()).thenReturn(extensionName);
         when(ext.getConfiguration()).thenReturn(c);
         return ext;
+    }
+
+    @Test
+    public void writeUsesParentAssociationOnlyForUnboundExtension() throws Exception {
+        IProject parent = project("UTDemo");
+        IExtensionProject extension = extension(parent, "UTDemo.Tests", "Tests");
+        IProject child = extension.getProject();
+        when(projects.getProject(child)).thenReturn(extension);
+        associate(parent, infobase("UT-Demo"));
+        var branch = ru.fedukhin.edt.mcp.tools.infobase.internal.BranchContext.none();
+
+        var inherited = InfobaseGuard.checkWrite(child, "UT-Demo", associations, projects, false, branch);
+        assertEquals("UTDemo", inherited.owner());
+        assertTrue(inherited.warning().isEmpty());
+        try {
+            InfobaseGuard.checkWrite(child, "Foreign", associations, projects, false, branch);
+            fail("ожидался отказ по связи родителя");
+        } catch (ToolException expected) {
+            assertTrue(expected.getMessage(), expected.getMessage().contains("UTDemo"));
+        }
+
+        associate(child, infobase("Own"));
+        var own = InfobaseGuard.checkWrite(child, "Own", associations, projects, false, branch);
+        assertEquals("UTDemo.Tests", own.owner());
+        assertTrue(own.warning().isEmpty());
     }
 
     @Test
@@ -162,7 +209,7 @@ public class InfobaseTargetsTest {
     }
 
     @Test
-    public void extensionProjects_filterByParent_andMatchNameIgnoringCase() {
+    public void extensionProjects_filterByParent_andMatchNameIgnoringCase() throws Exception {
         IProject beta = project("Beta");
         IProject alpha = project("Alpha");
         IExtensionProject sklad = extension(beta, "Beta.Склад", "Beta_Склад");
@@ -298,5 +345,121 @@ public class InfobaseTargetsTest {
         } catch (ToolException e) {
             assertTrue(e.getMessage(), e.getMessage().contains("Closed"));
         }
+    }
+
+    /**
+     * Случай МАКС / МАКСБОТ (dep.F2): два проекта расширений одной конфигурации несут расширение с одним именем
+     * (МАКСБОТ — копия). Молча первый не берётся: чужой проект был бы перезаписан содержимым базы.
+     */
+    @Test
+    public void twoProjectsWithSameExtensionName_refused() throws Exception {
+        IProject beta = project("Beta");
+        IExtensionProject max = extension(beta, "МАКС", "МАКС");
+        IExtensionProject maxBot = extension(beta, "МАКСБОТ", "МАКС");
+        when(projects.getProjects(IExtensionProject.class)).thenReturn(List.of(max, maxBot));
+
+        try {
+            targets.extensionProject(beta, "МАКС");
+            fail("ожидался отказ");
+        } catch (ToolException e) {
+            assertTrue(e.getMessage(), e.getMessage().contains("МАКС"));
+            assertTrue(e.getMessage(), e.getMessage().contains("МАКСБОТ"));
+            assertTrue(e.getMessage(), e.getMessage().contains("несколько проектов"));
+        }
+    }
+
+    // ---------------------------------------------------------------- T80: контекст git-ветки
+
+    private static final com._1c.g5.v8.dt.platform.services.core.infobases.InfobaseAssociationContext FEATURE =
+        com._1c.g5.v8.dt.platform.services.core.infobases.InfobaseAssociationContext.of("refs/heads/feature/x");
+
+    private InfobaseTargets branchTargets(ru.fedukhin.edt.mcp.tools.infobase.internal.BranchContext branch) {
+        return new InfobaseTargets(() -> root, registry, associations, projects, branch);
+    }
+
+    private IInfobaseAssociation association(InfobaseReference... refs) {
+        IInfobaseAssociation a = mock(IInfobaseAssociation.class);
+        when(a.getInfobases()).thenReturn(List.of(refs));
+        when(a.getDefaultInfobase()).thenReturn(refs.length == 0 ? null : refs[0]);
+        return a;
+    }
+
+    /** Основная база берётся из контекста текущей ветки, а не из того, что отдаёт чтение без контекста. */
+    @Test
+    public void resolve_readsCurrentBranchContext() throws Exception {
+        IProject beta = project("Beta");
+        InfobaseReference onBranch = infobase("BetaFeature");
+        InfobaseReference onDefault = infobase("BetaMain");
+        IInfobaseAssociation branchAssociation = association(onBranch);
+        IInfobaseAssociation defaultAssociation = association(onDefault);
+        when(associations.getAssociation(beta, FEATURE)).thenReturn(Optional.of(branchAssociation));
+        when(associations.getAssociation(beta)).thenReturn(Optional.of(defaultAssociation));
+
+        InfobaseTargets.Target t = branchTargets(
+            ru.fedukhin.edt.mcp.tools.infobase.internal.BranchContext.of(p -> FEATURE)).resolve(beta, null, false);
+
+        assertSame(onBranch, t.infobase());
+    }
+
+    /** Имя базы сверяется со связями ветки: база другой ветки считается чужой. */
+    @Test
+    public void resolve_namedInfobaseCheckedAgainstBranch() throws Exception {
+        IProject beta = project("Beta");
+        InfobaseReference onBranch = infobase("BetaFeature");
+        InfobaseReference onDefault = infobase("BetaMain");
+        IInfobaseAssociation branchAssociation = association(onBranch);
+        IInfobaseAssociation defaultAssociation = association(onDefault);
+        when(associations.getAssociation(beta, FEATURE)).thenReturn(Optional.of(branchAssociation));
+        when(associations.getAssociation(beta)).thenReturn(Optional.of(defaultAssociation));
+        when(registry.findByName("BetaMain")).thenReturn(Optional.of(onDefault));
+        InfobaseTargets t = branchTargets(ru.fedukhin.edt.mcp.tools.infobase.internal.BranchContext.of(p -> FEATURE));
+        try {
+            t.resolve(beta, "BetaMain", false);
+            fail("база другой ветки: ожидался отказ");
+        } catch (ToolException e) {
+            assertTrue(e.getMessage(), e.getMessage().contains("BetaFeature"));
+        }
+    }
+
+    /** Ветку определить не удалось, база не названа: деплой не направляется в базу, возможно чужой ветки. */
+    @Test
+    public void resolve_branchUnknown_withoutName_refused() throws Exception {
+        IProject beta = project("Beta");
+        associate(beta, infobase("BetaMain"));
+        InfobaseTargets t = branchTargets(ru.fedukhin.edt.mcp.tools.infobase.internal.BranchContext.of(p -> {
+            throw new com._1c.g5.v8.dt.platform.services.core.infobases.InfobaseAssociationException("нет");
+        }));
+        try {
+            t.resolve(beta, null, false);
+            fail("ветка неизвестна: ожидался отказ");
+        } catch (ToolException e) {
+            assertTrue(e.getMessage(), e.getMessage().contains("Передайте infobase"));
+        }
+    }
+
+    /** База названа явно: работа идёт, но предупреждение говорит, что ветка не учтена. */
+    @Test
+    public void resolve_branchUnknown_withName_warns() throws Exception {
+        IProject beta = project("Beta");
+        InfobaseReference main = infobase("BetaMain");
+        associate(beta, main);
+        when(registry.findByName("BetaMain")).thenReturn(Optional.of(main));
+        InfobaseTargets t = branchTargets(ru.fedukhin.edt.mcp.tools.infobase.internal.BranchContext.of(p -> {
+            throw new com._1c.g5.v8.dt.platform.services.core.infobases.InfobaseAssociationException("нет");
+        }));
+        InfobaseTargets.Target target = t.resolve(beta, "BetaMain", false);
+        assertSame(main, target.infobase());
+        assertTrue(String.valueOf(target.warning()), target.warning().contains("без учёта ветки"));
+    }
+
+    @Test
+    public void associate_writesDefaultToBranchContext() throws Exception {
+        IProject beta = project("Beta");
+        InfobaseReference main = infobase("BetaMain");
+        branchTargets(ru.fedukhin.edt.mcp.tools.infobase.internal.BranchContext.of(p -> FEATURE))
+            .associate(beta, main, true);
+        org.mockito.Mockito.verify(associations).setDefaultInfobase(beta, main, FEATURE);
+        org.mockito.Mockito.verify(associations).associate(beta, main,
+            com._1c.g5.v8.dt.platform.services.core.infobases.InfobaseAssociationSettings.notSynchronized(FEATURE));
     }
 }

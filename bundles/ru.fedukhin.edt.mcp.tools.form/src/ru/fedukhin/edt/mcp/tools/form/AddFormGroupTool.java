@@ -9,7 +9,9 @@ import org.eclipse.core.resources.IFile;
 import org.eclipse.core.resources.IProject;
 import org.eclipse.core.resources.IWorkspaceRoot;
 import org.eclipse.core.resources.ResourcesPlugin;
+import ru.fedukhin.edt.mcp.core.api.ToolProperty;
 import ru.fedukhin.edt.mcp.core.api.IMcpTool;
+import ru.fedukhin.edt.mcp.core.api.PostWriteMarkers;
 import ru.fedukhin.edt.mcp.core.api.ToolException;
 import ru.fedukhin.edt.mcp.tools.form.internal.FormFileEditor;
 
@@ -28,6 +30,8 @@ import ru.fedukhin.edt.mcp.tools.form.internal.FormFileEditor;
  */
 public final class AddFormGroupTool implements IMcpTool {
 
+    @Override public boolean readOnly() { return false; }
+
     private final Supplier<IWorkspaceRoot> rootSupplier;
     private final FormFileEditor           editor;
 
@@ -43,21 +47,21 @@ public final class AddFormGroupTool implements IMcpTool {
 
     @Override public String name()        { return "add_form_group"; }
     @Override public String description() {
-        return "Add a FormGroup of type Pages/Page/UsualGroup. parentPath is optional — "
-             + "if set, group is nested into that group.";
+        return "Add a group under parentPath or at form root.";
     }
 
     @Override
     public Map<String, Object> inputSchema() {
         Map<String, Object> str = Map.of("type", "string");
         Map<String, Object> props = new LinkedHashMap<>();
-        props.put("project",    str);
-        props.put("formFqn",    str);
-        props.put("name",       str);
-        props.put("groupType",  Map.of("type", "string", "enum",
-                List.of("Pages", "Page", "UsualGroup")));
-        props.put("parentPath", str);
-        props.put("title",      str);
+        props.put("waitMarkers", PostWriteMarkers.option());
+        props.put("project",    ToolProperty.described(str, "EDT workspace project name"));
+        props.put("formFqn",    ToolProperty.described(str, "Fully qualified form name"));
+        props.put("name",       ToolProperty.described(str, "Name of the metadata item"));
+        props.put("groupType",  ToolProperty.described(Map.of("type", "string", "enum",
+                List.of("Pages", "Page", "UsualGroup")), "Kind of form group"));
+        props.put("parentPath", ToolProperty.described(str, "Parent item path in the form"));
+        props.put("title",      ToolProperty.described(str, "Display title"));
         Map<String, Object> schema = new LinkedHashMap<>();
         schema.put("type", "object");
         schema.put("properties", props);
@@ -95,6 +99,8 @@ public final class AddFormGroupTool implements IMcpTool {
         result.put("groupType",  groupType);
         result.put("parentPath", parentPath);
         result.put("formPath",   formPath);
+        editor.reportModelState(project, formFqn, "FormGroup", groupName, result);
+        if (Boolean.TRUE.equals(args.get("waitMarkers"))) PostWriteMarkers.collect(formFile, result);
         return result;
     }
 

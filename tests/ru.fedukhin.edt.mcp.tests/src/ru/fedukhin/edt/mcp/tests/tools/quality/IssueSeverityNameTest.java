@@ -21,6 +21,11 @@ public class IssueSeverityNameTest {
         assertEquals("info",    IssueSeverityName.fromEdtName("TRIVIAL"));
     }
 
+    /** Высший уровень MarkerSeverity: синтаксис и неопределённые символы. Раньше падал в info. */
+    @Test public void errors_mapsToError() {
+        assertEquals("error", IssueSeverityName.fromEdtName("ERRORS"));
+    }
+
     @Test public void mapsIssueSeverityEnum() {
         // The IssueSeverity enum from com.e1c.g5.v8.dt.check.settings — directly mappable.
         assertEquals("error",   IssueSeverityName.fromEdt(IssueSeverity.BLOCKER));

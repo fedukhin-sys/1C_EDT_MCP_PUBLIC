@@ -5,10 +5,11 @@ import jakarta.inject.Inject;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.LinkedHashMap;
-import java.util.List;
 import java.util.Map;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
+import ru.fedukhin.edt.mcp.core.api.ToolProperty;
 import ru.fedukhin.edt.mcp.core.api.IMcpTool;
 import ru.fedukhin.edt.mcp.core.api.ToolException;
 import ru.fedukhin.edt.mcp.tools.eventlog.internal.EventLogLocator;
@@ -21,6 +22,8 @@ import ru.fedukhin.edt.mcp.tools.infobase.internal.InfobaseRegistry;
  */
 public class GetEventLogPathTool implements IMcpTool {
 
+    @Override public boolean readOnly() { return true; }
+
     private final InfobaseRegistry registry;
 
     @Inject
@@ -30,8 +33,6 @@ public class GetEventLogPathTool implements IMcpTool {
 
     @Override public String name() { return "get_event_log_path"; }
     @Override public String description() {
-        // Требование «ровно один из name/uuid» объявлено в схеме через oneOf (публикуется
-        // через JsonSchemaExtras); словами дублируем для клиентов, не читающих oneOf.
         return "Get path to the 1Cv8Log directory and partition list for an infobase. "
              + "Requires exactly one of: name or uuid.";
     }
@@ -41,24 +42,20 @@ public class GetEventLogPathTool implements IMcpTool {
         Map<String, Object> uuid = new LinkedHashMap<>(); uuid.put("type", "string");
         Map<String, Object> srvinfo = new LinkedHashMap<>();
         srvinfo.put("type", "string");
-        srvinfo.put("description", "Override path to the 1cv8 srvinfo directory. Used for SERVER infobases when auto-discovery fails (it searches 'Program Files/1cv8/srvinfo' and srvinfo* directories in C:/ProgramData/1C and the 1cv8 install folders, picking the one that holds reg_<port>) or the cluster runs on another machine.");
+        srvinfo.put("description", "Override the 1C server cluster srvinfo directory used for log lookup.");
         Map<String, Object> port = new LinkedHashMap<>();
         port.put("type", "integer");
-        port.put("description", "Cluster manager port. Default: the port from the infobase connection string (Srvr=host:port), otherwise 1541. Server log path is <srvinfo>/reg_<port>/.");
+        port.put("description", "Server cluster manager port. Defaults to the Srvr port or 1541.");
 
         Map<String, Object> properties = new LinkedHashMap<>();
-        properties.put("name", name);
-        properties.put("uuid", uuid);
+        properties.put("name", ToolProperty.described(name, "Registered infobase name"));
+        properties.put("uuid", ToolProperty.described(uuid, "UUID of the infobase registered in EDT"));
         properties.put("srvinfoDir", srvinfo);
         properties.put("clusterPort", port);
 
         Map<String, Object> schema = new LinkedHashMap<>();
         schema.put("type", "object");
         schema.put("properties", properties);
-        schema.put("oneOf", List.of(
-            Map.of("required", List.of("name")),
-            Map.of("required", List.of("uuid"))
-        ));
         schema.put("additionalProperties", false);
         return schema;
     }
@@ -108,6 +105,9 @@ public class GetEventLogPathTool implements IMcpTool {
         String uuidStr = args == null ? null : (String) args.get("uuid");
         if ((name == null || name.isEmpty()) && (uuidStr == null || uuidStr.isEmpty())) {
             throw new ToolException("either 'name' or 'uuid' is required");
+        }
+        if (name != null && !name.isEmpty() && uuidStr != null && !uuidStr.isEmpty()) {
+            throw new ToolException("provide exactly one of name or uuid");
         }
         Optional<InfobaseReference> hit;
         if (uuidStr != null && !uuidStr.isEmpty()) {

@@ -55,6 +55,9 @@ public final class MdObjectRegistry {
                         false, false, null, false, true));
         // CommonModule — модуль = вся суть объекта; пустой Module.bsl создаётся
         // физически (без него EDT не распознаёт модуль).
+        m.put("CommonCommand",
+                new MdObjectKind("CommonCommand", "getCommonCommands", "CommonCommands",
+                        false, true, "CommandModule.bsl", true, true));
         m.put("CommonModule",
                 new MdObjectKind("CommonModule", "getCommonModules", "CommonModules",
                         false, true, "Module.bsl", true, true));
@@ -66,14 +69,12 @@ public final class MdObjectRegistry {
                         false, false, null, false, true));
         m.put("DataProcessor",
                 new MdObjectKind("DataProcessor", "getDataProcessors", "DataProcessors",
-                        false, true, "ObjectModule.bsl", false, true));
+                        true, true, "ObjectModule.bsl", false, true));
         m.put("Report",
                 new MdObjectKind("Report", "getReports", "Reports",
-                        false, true, "ObjectModule.bsl", false, true));
+                        true, true, "ObjectModule.bsl", false, true));
 
-        // Data-kinds «второй волны» — creatable с 1.20.0: EMF-фабрика + BM-сериализация дают
-        // валидный минимальный .mdo (дефолты EMF-модели совпадают с умолчаниями Designer),
-        // сопутствующие артефакты им не нужны. Проверяются live-smoke'ом на каждом релизе.
+        // Для этих видов достаточно объекта метаданных, сопутствующие файлы не требуются.
         // У этих есть getAttributes()/getTabularSections(), поэтому add_attribute и
         // add_tabular_section работают и на созданном, и на заимствованном объекте.
         m.put("BusinessProcess",
@@ -106,6 +107,9 @@ public final class MdObjectRegistry {
         m.put("CommonForm",
                 new MdObjectKind("CommonForm", "getCommonForms", "CommonForms",
                         false, true, "Module.bsl", false, false));
+        m.put("StyleItem",
+                new MdObjectKind("StyleItem", "getStyleItems", "StyleItems",
+                        false, false, null, false, false));
         m.put("CommonPicture",
                 new MdObjectKind("CommonPicture", "getCommonPictures", "CommonPictures",
                         false, false, null, false, false));
@@ -136,5 +140,15 @@ public final class MdObjectRegistry {
     public static String folderName(String kind) {
         MdObjectKind k = KINDS.get(kind);
         return k == null ? null : k.folderName();
+    }
+
+    /** Вид объекта по имени папки в {@code src/}; {@code null}, если папка реестру неизвестна. */
+    public static String kindByFolder(String folder) {
+        for (Map.Entry<String, MdObjectKind> e : KINDS.entrySet()) {
+            if (folder.equals(e.getValue().folderName())) {
+                return e.getKey();
+            }
+        }
+        return null;
     }
 }

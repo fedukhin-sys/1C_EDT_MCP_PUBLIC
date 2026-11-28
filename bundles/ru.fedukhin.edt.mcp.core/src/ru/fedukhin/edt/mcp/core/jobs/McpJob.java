@@ -25,6 +25,15 @@ import org.eclipse.core.runtime.OperationCanceledException;
  */
 public final class McpJob {
 
+    /** Сколько отмена может оставаться незамеченной, прежде чем клиенту подскажут перезапуск EDT. */
+    static final Duration CANCEL_STUCK_AFTER = Duration.ofSeconds(60);
+
+    /** Сколько после лимита времени тело может не возвращаться, прежде чем задание считается зависшим. */
+    static final Duration HUNG_AFTER = Duration.ofSeconds(60);
+
+    /** Сколько кадров стека зависшего потока отдаётся в ответ. */
+    static final int STACK_FRAMES = 40;
+
     private final String id;
     private final String tool;
     private final String title;
@@ -42,6 +51,17 @@ public final class McpJob {
     private volatile String cancelReason;
     private volatile IProgressMonitor monitor;
     private volatile Runnable canceller;
+    /** Тождественность операции для {@link McpJobs#attachOrStart}; наружу не отдаётся. */
+    private volatile String identity;
+    /** Замок базы, который держит задание; {@code null} — такого нет. */
+    private volatile String lockKey;
+    private volatile Instant cancelRequestedAt;
+    /** Когда вышел лимит времени; {@code null} — не выходил. */
+    private volatile Instant timedOutAt;
+    private volatile Duration limit;
+    /** Поток тела задания: нужен для снимка стека зависшего задания. */
+    private volatile Thread bodyThread;
+    private volatile String lateNote;
 
     McpJob(String id, String tool, String title, Clock clock) {
         this.id = id;
@@ -57,9 +77,35 @@ public final class McpJob {
 
     public String title() { return title; }
 
-    public JobStatus status() { return status; }
+    /**
+     * Статус для клиента. {@link JobStatus#HUNG} вычисляется на чтении: лимит вышел давно, а тело не вернулось.
+     * Хранимый статус остаётся {@code RUNNING} до возврата тела, поэтому {@link #isFinished()} и замок базы не
+     * меняются.
+     */
+    public JobStatus status() {
+        JobStatus s = status;
+        return s == JobStatus.RUNNING && isHung() ? JobStatus.HUNG : s;
+    }
+
+    /** Лимит времени вышел {@link #HUNG_AFTER} назад или раньше, а тело ещё не вернулось. */
+    public boolean isHung() {
+        Instant at = timedOutAt;
+        return status == JobStatus.RUNNING && at != null
+            && !clock.instant().isBefore(at.plus(HUNG_AFTER));
+    }
 
     public boolean isFinished() { return status != JobStatus.RUNNING; }
+
+    /** Что сказать про лимит времени, пока тело не вернулось; {@code null} — лимит не выходил или задание завершено. */
+    public String timeoutNote() {
+        if (timedOutAt == null || isFinished()) return null;
+        return "лимит времени" + (limit == null ? "" : " (" + McpJobs.formatLimit(limit) + ")") + " вышел, отмена "
+            + "запрошена, но принудительно задание не прерывается: тело может ещё работать и менять базу, замок "
+            + "базы не снят. Зависшим оно считается через " + HUNG_AFTER.toSeconds() + " с после лимита";
+    }
+
+    /** Пометка о позднем возврате тела после зависания; {@code null} — такого не было. */
+    public String lateNote() { return lateNote; }
 
     public Instant startedAt() { return startedAt; }
 
@@ -68,6 +114,34 @@ public final class McpJob {
     public String error() { return error; }
 
     public String currentStep() { return currentStep; }
+
+    /** Отмена запрошена: через {@code cancel_job}, лимитом времени или из Progress view EDT (монитор отменён). */
+    public boolean isCancelRequested() {
+        if (cancelReason != null) return true;
+        IProgressMonitor m = monitor;
+        return m != null && m.isCanceled();
+    }
+
+    /**
+     * Подсказка, если отмена запрошена давно, а задание всё идёт: операция EDT не слушает монитор. Задание не
+     * убивается и замок не снимается, потому что операция продолжает менять базу; остаётся перезапуск EDT. Отмену
+     * из Progress view реестр не видит в момент запроса, её отсчёт идёт от первого замеченного вызова.
+     *
+     * @return текст подсказки; {@code null} — подсказывать нечего
+     */
+    public String stuckCancelHint() {
+        if (isFinished() || !isCancelRequested()) return null;
+        Instant now = clock.instant();
+        Instant since = cancelRequestedAt;
+        if (since == null) {
+            cancelRequestedAt = now;
+            since = now;
+        }
+        long seconds = Duration.between(since, now).toSeconds();
+        if (seconds < CANCEL_STUCK_AFTER.toSeconds()) return null;
+        return "отмена запрошена " + seconds + " с назад, а операция EDT её не замечает. Задание не убивается и замок "
+            + "базы не снимается: операция ещё может менять базу. Если ждать нельзя, перезапустите эту инстанцию 1C:EDT";
+    }
 
     public List<JobStep> steps() { return List.copyOf(steps); }
 
@@ -106,9 +180,46 @@ public final class McpJob {
         m.put("steps", steps.stream().map(JobStep::toMap).toList());
         m.put("result", result());
         m.put("error", error);
+        m.put("cancelRequested", isCancelRequested());
         String reason = cancelReason;
-        if (reason != null) m.put("cancelRequested", reason);
+        if (reason != null) m.put("cancelReason", reason);
+        String hint = stuckCancelHint();
+        if (hint != null) m.put("cancelHint", hint);
+        String timeoutNote = timeoutNote();
+        if (timeoutNote != null) m.put("timeoutNote", timeoutNote);
+        String late = lateNote;
+        if (late != null) m.put("lateNote", late);
+        if (isHung()) {
+            m.put("hungFor", Duration.between(timedOutAt, clock.instant()).toSeconds());
+            String stage = currentStep;
+            m.put("stage", stage != null ? stage : "стадия не опубликована");
+            m.put("stack", stackSnapshot());
+        }
         return m;
+    }
+
+    /** Снимок стека потока тела: где именно оно стоит. Пусто, если потока нет. */
+    private List<String> stackSnapshot() {
+        Thread t = bodyThread;
+        if (t == null) return List.of();
+        StackTraceElement[] frames = t.getStackTrace();
+        return java.util.Arrays.stream(frames).limit(STACK_FRAMES).map(StackTraceElement::toString).toList();
+    }
+
+    /** Штатный обработчик синхронно ждёт SWT в потоке именно этого задания.
+     * Несколько операций могут ждать один UI-поток, поэтому ID окна отсюда не выводится. */
+    public boolean waitingForSyncQuestion() {
+        Thread worker = bodyThread;
+        if (worker == null) return false;
+        boolean question = false;
+        boolean syncExec = false;
+        for (var frame : worker.getStackTrace()) {
+            if (frame.getClassName().equals("com._1c.g5.v8.dt.internal.platform.services.ui.infobases.sync.InfobaseSynchonizationQuestionHandler")
+                    && frame.getMethodName().equals("handleQuestion")) question = true;
+            if (frame.getClassName().equals("org.eclipse.swt.widgets.Display")
+                    && frame.getMethodName().equals("syncExec")) syncExec = true;
+        }
+        return question && syncExec && worker == bodyThread;
     }
 
     /** Краткое состояние — строка {@code list_jobs}. */
@@ -117,7 +228,7 @@ public final class McpJob {
         m.put("jobId", id);
         m.put("tool", tool);
         m.put("title", title);
-        m.put("status", status.name());
+        m.put("status", status().name());
         m.put("startedAt", startedAt.toString());
         Instant end = finishedAt;
         m.put("finishedAt", end == null ? null : end.toString());
@@ -127,7 +238,12 @@ public final class McpJob {
 
     // ---- жизненный цикл: вызывает только McpJobs ----
 
+    void limit(Duration value) { limit = value; }
+
+    void lateNote(String value) { lateNote = value; }
+
     void attach(IProgressMonitor m) {
+        bodyThread = Thread.currentThread();
         monitor = m;
         if (cancelReason != null) m.setCanceled(true);
     }
@@ -144,7 +260,9 @@ public final class McpJob {
 
     void requestCancel(String reason) {
         if (isFinished()) return;
+        if (cancelRequestedAt == null) cancelRequestedAt = clock.instant();
         if (cancelReason == null) cancelReason = reason;
+        if (McpJobs.TIMEOUT_REASON.equals(reason) && timedOutAt == null) timedOutAt = clock.instant();
         IProgressMonitor m = monitor;
         if (m != null) {
             m.setCanceled(true);
@@ -155,6 +273,14 @@ public final class McpJob {
     }
 
     String cancelReason() { return cancelReason; }
+
+    String identity() { return identity; }
+
+    void identity(String value) { identity = value; }
+
+    String lockKey() { return lockKey; }
+
+    void lockKey(String value) { lockKey = value; }
 
     List<String> failedStepNames() {
         return steps.stream().filter(s -> s.status() == StepStatus.FAILED).map(JobStep::name).toList();
@@ -168,10 +294,14 @@ public final class McpJob {
      */
     void finish(JobStatus finalStatus, String errorMessage) {
         if (!finishing.compareAndSet(false, true)) return;
+        // Монитор сейчас будет отвязан: отмена из Progress view иначе исчезла бы из ответа о завершённом задании.
+        IProgressMonitor m = monitor;
+        if (cancelReason == null && m != null && m.isCanceled()) cancelReason = "monitor";
         error = errorMessage;
         currentStep = null;
         canceller = null;
         monitor = null;
+        bodyThread = null;
         finishedAt = clock.instant();
         status = finalStatus;
         done.complete(null);

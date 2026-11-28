@@ -3,8 +3,7 @@ package ru.fedukhin.edt.mcp.tools.form;
 import jakarta.inject.Inject;
 import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
+import java.io.IOException;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -16,8 +15,12 @@ import org.eclipse.core.resources.IWorkspaceRoot;
 import org.eclipse.core.resources.ResourcesPlugin;
 import org.eclipse.core.runtime.CoreException;
 import org.eclipse.core.runtime.NullProgressMonitor;
+import ru.fedukhin.edt.mcp.core.api.ToolProperty;
+import ru.fedukhin.edt.mcp.core.api.BslMethodInsertion;
 import ru.fedukhin.edt.mcp.core.api.IMcpTool;
 import ru.fedukhin.edt.mcp.core.api.ToolException;
+import ru.fedukhin.edt.mcp.tools.md.internal.EditorBuffers;
+import ru.fedukhin.edt.mcp.tools.md.internal.FileEditLocks;
 import ru.fedukhin.edt.mcp.tools.form.internal.FormFileEditor;
 import ru.fedukhin.edt.mcp.tools.form.internal.FormHandlerStubFactory;
 
@@ -39,36 +42,51 @@ import ru.fedukhin.edt.mcp.tools.form.internal.FormHandlerStubFactory;
  */
 public final class SetFormHandlerTool implements IMcpTool {
 
+    @Override public boolean destructive() { return true; }
+
     private final Supplier<IWorkspaceRoot> rootSupplier;
     private final FormFileEditor           editor;
+    private final EditorBuffers            buffers;
 
     @Inject
     public SetFormHandlerTool(FormFileEditor editor) {
-        this(() -> ResourcesPlugin.getWorkspace().getRoot(), editor);
+        this(() -> ResourcesPlugin.getWorkspace().getRoot(), editor, new EditorBuffers());
     }
 
     public SetFormHandlerTool(Supplier<IWorkspaceRoot> rootSupplier, FormFileEditor editor) {
+        this(rootSupplier, editor, new EditorBuffers());
+    }
+
+    /** Test seam: свой источник состояния редакторов. */
+    public SetFormHandlerTool(Supplier<IWorkspaceRoot> rootSupplier, FormFileEditor editor, EditorBuffers buffers) {
         this.rootSupplier = rootSupplier;
         this.editor       = editor;
+        this.buffers      = buffers;
     }
 
     @Override public String name()        { return "set_form_handler"; }
     @Override public String description() {
         return "Bind an event handler on a form or item. itemPath=null targets form root "
              + "(ПриСозданииНаСервере, ПриОткрытии), else item by '/'-separated path. "
-             + "Creates the form Module.bsl if missing; write the handler procedure body "
-             + "separately via write_module.";
+             + "The handler is written where EDT keeps the event: on the element itself or "
+             + "inside its extInfo (e.g. OnWriteAtServer, field StartChoice); result.placement "
+             + "says which. Creates the form Module.bsl if missing; write the handler procedure "
+             + "body separately via write_module.";
     }
 
     @Override
     public Map<String, Object> inputSchema() {
         Map<String, Object> str = Map.of("type", "string");
         Map<String, Object> props = new LinkedHashMap<>();
-        props.put("project",     str);
-        props.put("formFqn",     str);
-        props.put("event",       str);
-        props.put("handlerName", str);
-        props.put("itemPath",    str);
+        props.put("project",     ToolProperty.described(str, "EDT workspace project name"));
+        props.put("formFqn",     ToolProperty.described(str, "Fully qualified form name"));
+        props.put("event",       ToolProperty.described(str, "Form event to bind"));
+        props.put("handlerName", ToolProperty.described(str, "BSL event handler name"));
+        props.put("itemPath",    ToolProperty.described(str, "Form item path"));
+        props.put("region", ToolProperty.described(str, "BSL region for the generated handler"));
+        props.put("generateStub", Map.of("type", "boolean", "description", "Create a handler stub in the form module"));
+        props.put("callType", ToolProperty.described(Map.of("type", "string", "enum", List.of("Before", "After", "Override", "ChangeAndValidate")),
+            "Call type for the form event handler"));
         Map<String, Object> schema = new LinkedHashMap<>();
         schema.put("type", "object");
         schema.put("properties", props);
@@ -85,6 +103,12 @@ public final class SetFormHandlerTool implements IMcpTool {
         String handlerName = requireString(args, "handlerName");
         String itemPath    = args.get("itemPath") instanceof String s ? s : null;
 
+        String region = args.get("region") instanceof String s ? s : null;
+        boolean generateStub = !Boolean.FALSE.equals(args.get("generateStub"));
+        String callType = args.get("callType") instanceof String s ? s : null;
+        if (callType != null && !List.of("Before", "After", "Override", "ChangeAndValidate").contains(callType)) {
+            throw new ToolException("недопустимый callType: " + callType);
+        }
         IProject project = rootSupplier.get().getProject(projectName);
         if (project == null || !project.exists() || !project.isOpen()) {
             throw new ToolException("project '" + projectName + "' not found or not open");
@@ -96,20 +120,37 @@ public final class SetFormHandlerTool implements IMcpTool {
             throw new ToolException("Form.form not found at '" + formPath + "'");
         }
 
-        editor.setHandler(formFile, new FormFileEditor.HandlerSpec(
-                itemPath, event, handlerName));
+        // Модуль формы с несохранёнными правками в редакторе не перезаписывается: отказ раньше любой записи,
+        // иначе форма уже получила бы привязку, а заглушка не легла бы.
+        IFile moduleResource = moduleFile(project, formPath);
+        if (generateStub && moduleResource != null && moduleResource.exists()) {
+            buffers.requireSaved(moduleResource);
+        }
+
+        if (generateStub && region != null) {
+            planStub(moduleResource, event, handlerName, region);
+        }
+
+        // Узел выбирает редактор: сам элемент или его extInfo (как держит EDT, см. FormEventPlacement).
+        String placement = editor.setHandler(formFile, new FormFileEditor.HandlerSpec(
+                itemPath, event, handlerName, callType));
 
         // BUG-06 fix: ensure the form has a Module.bsl with a stub procedure carrying
         // the correct &НаСервере/&НаКлиенте annotation and a standard parameter
         // signature for the bound event. Idempotent: a re-bind for the same handler
         // name does not duplicate the procedure body.
-        ModuleStubResult moduleRes = ensureModuleAndStub(project, formPath, event, handlerName);
+        // Чтение модуля и дозапись заглушки: два обработчика одной формы параллельно иначе теряли бы
+        // заглушку при успешной привязке. Форму редактор уже отпустил, вложенного захвата нет.
+        ModuleStubResult moduleRes = generateStub
+                ? FileEditLocks.withLock(moduleResource, () -> ensureModuleAndStub(project, formPath, event, handlerName, region))
+                : new ModuleStubResult(moduleRelPath(formPath), false);
 
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("formFqn",     formFqn);
         result.put("event",       event);
         result.put("handlerName", handlerName);
         result.put("itemPath",    itemPath);
+        result.put("placement",   placement);
         result.put("formPath",    formPath);
         result.put("modulePath",  moduleRes.modulePath);
         result.put("stubAdded",   moduleRes.stubAdded);
@@ -118,58 +159,62 @@ public final class SetFormHandlerTool implements IMcpTool {
 
     private record ModuleStubResult(String modulePath, boolean stubAdded) {}
 
+    private static String moduleRelPath(String formPath) {
+        return formPath.substring(0, formPath.length() - "Form.form".length()) + "Module.bsl";
+    }
+
+    private static IFile moduleFile(IProject project, String formPath) {
+        return project.getFile(moduleRelPath(formPath));
+    }
+
     /**
      * Creates {@code Module.bsl} next to {@code Form.form} if missing, then appends a
      * BSL stub procedure for {@code handlerName} unless one already exists. Returns
      * the relative module path and whether a stub was actually appended.
      */
-    private static ModuleStubResult ensureModuleAndStub(IProject project, String formPath,
-                                                        String event, String handlerName)
+    private ModuleStubResult ensureModuleAndStub(IProject project, String formPath,
+                                              String event, String handlerName, String region)
             throws ToolException {
-        String modulePath = formPath.substring(0, formPath.length() - "Form.form".length())
-                + "Module.bsl";
+        String modulePath = moduleRelPath(formPath);
         IFile module = project.getFile(modulePath);
-        boolean created = false;
-        if (!module.exists()) {
+        boolean exists = module.exists();
+        if (exists) {
             try {
-                module.create(new ByteArrayInputStream(new byte[0]), true, new NullProgressMonitor());
-                created = true;
-            } catch (CoreException e) {
-                throw new ToolException("failed to create form module '" + modulePath
-                        + "': " + e.getMessage());
+                buffers.requireSaved(module);   // повторно под замком: редактор мог измениться за это время
+            } catch (ToolException e) {
+                throw new ToolException(e.getMessage().replace("Nothing was written",
+                    "The form binding is already written, the module is unchanged"), e);
             }
         }
 
-        // Read existing source to check for an already-defined procedure.
-        String existing;
-        Path osPath = module.getLocation().toFile().toPath();
-        try {
-            existing = created ? "" : Files.readString(osPath, StandardCharsets.UTF_8);
-        } catch (java.io.IOException e) {
-            throw new ToolException("failed to read form module '" + modulePath
-                    + "': " + e.getMessage());
-        }
-        if (hasProcedure(existing, handlerName)) {
-            return new ModuleStubResult(modulePath, false);
-        }
-
-        StringBuilder updated = new StringBuilder(existing);
-        if (!existing.isEmpty() && !existing.endsWith("\n")) {
-            updated.append('\n');
-        }
-        if (!existing.isEmpty()) {
-            updated.append('\n');
-        }
-        updated.append(FormHandlerStubFactory.stub(event, handlerName));
-
-        try {
-            Files.writeString(osPath, updated.toString(), StandardCharsets.UTF_8);
-            module.refreshLocal(IFile.DEPTH_ZERO, new NullProgressMonitor());
-        } catch (java.io.IOException | CoreException e) {
-            throw new ToolException("failed to write form module '" + modulePath
-                    + "': " + e.getMessage());
+        String updated = planStub(module, event, handlerName, region);
+        if (updated == null) return new ModuleStubResult(modulePath, false);
+        try (var in = new ByteArrayInputStream(updated.getBytes(StandardCharsets.UTF_8))) {
+            if (exists) module.setContents(in, true, true, new NullProgressMonitor());
+            else module.create(in, false, new NullProgressMonitor());
+        } catch (CoreException | IOException e) {
+            throw new ToolException("привязка формы записана, ошибка записи модуля '" + modulePath + "': " + e.getMessage(), e);
         }
         return new ModuleStubResult(modulePath, true);
+    }
+
+    private static String planStub(IFile module, String event, String name, String region) throws ToolException {
+        String existing = "";
+        if (module.exists()) {
+            try (var in = module.getContents()) {
+                existing = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+            } catch (IOException | CoreException e) {
+                throw new ToolException("ошибка чтения модуля формы: " + e.getMessage(), e);
+            }
+        }
+        if (hasProcedure(existing, name)) return null;
+        String eol = BslMethodInsertion.detectEol(existing);
+        String stub = FormHandlerStubFactory.stub(event, name).replace("\n", eol);
+        try {
+            return BslMethodInsertion.insertMethod(existing, stub, eol, region);
+        } catch (IllegalArgumentException e) {
+            throw new ToolException(e.getMessage(), e);
+        }
     }
 
     /**
@@ -185,7 +230,7 @@ public final class SetFormHandlerTool implements IMcpTool {
         // отступленное объявление, но не комментарий — комментарий начинается с "//"
         // и не имеет "Процедура" в начале строки после whitespace.
         Pattern p = Pattern.compile(
-                "(?ium)^[ \\t]*Процедура[ \\t]+" + escaped + "[ \\t]*\\(");
+                "(?ium)^\uFEFF?[ \\t]*(?:(?:Асинх|Async)[ \\t]+)?(?:Процедура|Procedure)[ \\t]+" + escaped + "[ \\t]*\\(");
         return p.matcher(source).find();
     }
 

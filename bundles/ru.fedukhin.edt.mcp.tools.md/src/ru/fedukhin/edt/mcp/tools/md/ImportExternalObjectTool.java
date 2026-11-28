@@ -13,14 +13,13 @@ import java.util.Map;
 import java.util.Set;
 import java.util.function.Supplier;
 import org.eclipse.core.resources.IProject;
-import org.eclipse.core.resources.IResource;
 import org.eclipse.core.resources.IWorkspaceRoot;
 import org.eclipse.core.resources.ResourcesPlugin;
-import org.eclipse.core.runtime.CoreException;
-import org.eclipse.core.runtime.NullProgressMonitor;
+import ru.fedukhin.edt.mcp.core.api.ToolProperty;
 import ru.fedukhin.edt.mcp.core.api.IMcpTool;
 import ru.fedukhin.edt.mcp.core.api.ToolException;
 import ru.fedukhin.edt.mcp.tools.md.internal.ExternalObjectImporter;
+import ru.fedukhin.edt.mcp.tools.md.internal.BmSyncWaiter;
 
 /**
  * {@code import_external_object} — заводит готовый {@code .epf}/{@code .erf} в проект внешних
@@ -38,6 +37,8 @@ import ru.fedukhin.edt.mcp.tools.md.internal.ExternalObjectImporter;
  * ({@code associate_infobase}) — как и при {@code build_external_object}.
  */
 public final class ImportExternalObjectTool implements IMcpTool {
+
+    @Override public boolean destructive() { return true; }
 
     private static final Set<String> SUPPORTED_EXTENSIONS = Set.of(".epf", ".erf");
 
@@ -96,7 +97,7 @@ public final class ImportExternalObjectTool implements IMcpTool {
         props.put("project",        project);
         props.put("file",           file);
         props.put("overwrite",      overwrite);
-        props.put("timeoutSeconds", timeout);
+        props.put("timeoutSeconds", ToolProperty.described(timeout, "Overall operation timeout in seconds"));
 
         Map<String, Object> schema = new LinkedHashMap<>();
         schema.put("type", "object");
@@ -117,8 +118,7 @@ public final class ImportExternalObjectTool implements IMcpTool {
         if (project == null || !project.exists() || !project.isOpen()) {
             throw new ToolException("project '" + projectName + "' not found or not open");
         }
-        try { project.refreshLocal(IResource.DEPTH_INFINITE, new NullProgressMonitor()); }
-        catch (CoreException ignored) { /* best-effort */ }
+        BmSyncWaiter.refresh(project);
 
         // Замок по проекту: распаковка поднимает платформу на связанной с проектом
         // информационной базе (для серверной ИБ — агента конфигуратора), и параллельный

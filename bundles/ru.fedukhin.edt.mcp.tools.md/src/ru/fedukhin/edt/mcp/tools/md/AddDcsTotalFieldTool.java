@@ -9,7 +9,9 @@ import java.util.function.Supplier;
 import org.eclipse.core.resources.IFile;
 import org.eclipse.core.resources.IWorkspaceRoot;
 import org.eclipse.core.resources.ResourcesPlugin;
+import ru.fedukhin.edt.mcp.core.api.ToolProperty;
 import ru.fedukhin.edt.mcp.core.api.IMcpTool;
+import ru.fedukhin.edt.mcp.core.api.PostWriteMarkers;
 import ru.fedukhin.edt.mcp.core.api.ToolException;
 import ru.fedukhin.edt.mcp.tools.md.internal.DcsFileEditor;
 
@@ -27,6 +29,8 @@ import ru.fedukhin.edt.mcp.tools.md.internal.DcsFileEditor;
  */
 public final class AddDcsTotalFieldTool implements IMcpTool {
 
+    @Override public boolean readOnly() { return false; }
+
     private final Supplier<IWorkspaceRoot> rootSupplier;
     private final DcsFileEditor           editor;
 
@@ -42,9 +46,10 @@ public final class AddDcsTotalFieldTool implements IMcpTool {
 
     @Override public String name()        { return "add_dcs_total_field"; }
     @Override public String description() {
-        return "Stage 8f: append a <totalField> (aggregation) to Template.dcs root. Args: "
+        return "Append a <totalField> (aggregation) to Template.dcs root. Args: "
              + "reportFqn, templateName?, dataPath, expression (e.g. 'Сумма(X)' / 'Минимум(X)'), "
-             + "groupKeys (array of group field names; may be empty). Idempotent on dataPath.";
+             + "groupKeys (array of group field names; may be empty). Idempotent on (dataPath, expression): "
+             + "the same field may have several resources with different expressions.";
     }
 
     @Override
@@ -52,12 +57,13 @@ public final class AddDcsTotalFieldTool implements IMcpTool {
         Map<String, Object> str = Map.of("type", "string");
         Map<String, Object> arr = Map.of("type", "array", "items", Map.of("type", "string"));
         Map<String, Object> props = new LinkedHashMap<>();
-        props.put("project",      str);
-        props.put("reportFqn",    str);
-        props.put("templateName", str);
-        props.put("dataPath",     str);
-        props.put("expression",   str);
-        props.put("groupKeys",    arr);
+        props.put("waitMarkers", PostWriteMarkers.option());
+        props.put("project",      ToolProperty.described(str, "EDT workspace project name"));
+        props.put("reportFqn",    ToolProperty.described(str, "Fully qualified report or external report name"));
+        props.put("templateName", ToolProperty.described(str, "Metadata template name"));
+        props.put("dataPath",     ToolProperty.described(str, "Form data path bound to the item"));
+        props.put("expression",   ToolProperty.described(str, "BSL expression"));
+        props.put("groupKeys",    ToolProperty.described(arr, "Grouping fields for the calculated total"));
         Map<String, Object> schema = new LinkedHashMap<>();
         schema.put("type", "object");
         schema.put("properties", props);
@@ -87,6 +93,7 @@ public final class AddDcsTotalFieldTool implements IMcpTool {
         result.put("dataPath",     dataPath);
         result.put("groupKeys",    groupKeys);
         result.put("added",        added);
+        if (Boolean.TRUE.equals(args.get("waitMarkers"))) PostWriteMarkers.collect(dcsFile, result);
         return result;
     }
 

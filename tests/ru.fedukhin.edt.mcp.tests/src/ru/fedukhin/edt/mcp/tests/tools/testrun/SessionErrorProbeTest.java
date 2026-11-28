@@ -49,6 +49,8 @@ public class SessionErrorProbeTest {
         + "{4,\"_$Session$_.Start\",1},\r\n"
         + "{4,\"_$PerformError$_\",2},\r\n"
         + "{4,\"_$Data$_.Update\",3},\r\n"
+        + "{4,\"_$Session$_.Finish\",4},\r\n"
+        + "{4,\"_$Session$_.AuthenticationError\",5},\r\n"
         + "{6,\"ASUS-TUF\",1},\r\n"
         + "{7,1560,1}\r\n";
 
@@ -93,7 +95,7 @@ public class SessionErrorProbeTest {
     }
 
     private SessionErrorProbe probe(String user) throws Exception {
-        return new SessionErrorProbe(logDir, user, Set.of("asus-tuf"));
+        return new SessionErrorProbe(logDir, user, Set.of("asus-tuf"), "1CV8");
     }
 
     @Test
@@ -110,15 +112,172 @@ public class SessionErrorProbeTest {
         assertTrue("номер сеанса — чтобы искать дальше в журнале: " + found, found.contains("5"));
     }
 
-    /** Тонкий клиент тоже наш: раннер может открыть его, если так настроена база. */
+    /** Прогон запускает толстый клиент: тонкий клиент той же учётки — чужой сеанс. */
     @Test
-    public void thinClientSession_isOurs() throws Exception {
+    public void thinClientSession_isNotOurs() throws Exception {
         writePartition("20261012000000.lgp", start(4, 1, 1, 3));
         SessionErrorProbe probe = probe(null);
 
         append("20261012000000.lgp", start(1, 1, 2, 9), error("Переменная не определена", 9));
 
-        assertNotNull(probe.unhandledError());
+        assertNull("ошибка чужого сеанса прогон не снимает", probe.unhandledError());
+    }
+
+    /** Свой сеанс — первый подходящий после запуска; второй толстый клиент той же учётки — чужой. */
+    @Test
+    public void secondThickSession_afterOurs_isNotOurs() throws Exception {
+        writePartition("20261012000000.lgp", start(4, 1, 1, 3));
+        SessionErrorProbe probe = probe("Админ");
+
+        append("20261012000000.lgp", start(4, 1, 1, 5), start(4, 1, 1, 9),
+            error("ошибка второго клиента", 9));
+
+        assertNull(probe.unhandledError());
+        assertNotNull(probe.foreignErrorNote());
+        assertNull(probe.matchedSession());
+    }
+
+    @Test public void previousRunRequiresFinishAfterItsOwnStart() throws Exception {
+        String part = "20261012000000.lgp";
+        String finish = rec(20261012100000L, 4, 1, 1, 4, "I", "", 5);
+        writePartition(part, start(4, 1, 1, 5), finish);
+        var probe = probe("Админ");
+        append(part, start(4, 1, 1, 5));
+        probe.unhandledError();
+        var session = probe.observedSession();
+        assertNotNull(session);
+        org.junit.Assert.assertFalse(session.finishConfirmed());
+        append(part, finish);
+        assertTrue(session.finishConfirmed());
+    }
+
+    @Test public void finishOfReusedSessionDoesNotConfirmOriginalRun() throws Exception {
+        String part = "20261012000000.lgp";
+        writePartition(part, start(4, 1, 1, 3));
+        var probe = probe("Админ");
+        append(part, start(4, 1, 1, 5));
+        probe.unhandledError();
+        append(part, start(4, 1, 1, 5), rec(20261012101000L, 4, 1, 1, 4, "I", "", 5));
+        org.junit.Assert.assertFalse(probe.observedSession().finishConfirmed());
+    }
+
+    @Test public void finishInPrefixOfLargePartitionIsConfirmed() throws Exception {
+        String part = "20261012000000.lgp";
+        writePartition(part);
+        var probe = probe("Админ");
+        append(part, start(4, 1, 1, 5), rec(20261012101000L, 4, 1, 1, 4, "I", "", 5));
+        probe.unhandledError();
+        try (var file = new java.io.RandomAccessFile(logDir.resolve(part).toFile(), "rw")) {
+            file.setLength(4 * 1024 * 1024 + 1024);
+        }
+        assertTrue(probe.observedSession().finishConfirmed());
+    }
+
+    @Test public void connectionMustMatchAndTruncatedPartitionBreaksContinuity() throws Exception {
+        String part = "20261012000000.lgp";
+        writePartition(part);
+        var probe = probe("Админ");
+        append(part, start(4, 1, 1, 5), error("другое соединение", 5).replace(",123,", ",124,"));
+        assertNull(probe.unhandledError());
+        assertTrue(probe.foreignErrorNote().contains("другое соединение"));
+        append(part, error("незаконченная запись", 5).substring(0, 32));
+        writePartition("20261013000000.lgp", error("после пропуска", 5));
+        assertNull(probe.unhandledError());
+    }
+
+    @Test public void remoteServerDoesNotUseLocalClusterDirectory() {
+        var server = mock(com._1c.g5.v8.dt.platform.services.model.ServerConnectionString.class);
+        when(server.getServer()).thenReturn("remote:1541");
+        var ref = mock(InfobaseReference.class);
+        when(ref.getConnectionString()).thenReturn(server);
+        assertNull(SessionErrorProbe.forInfobase(ref, null, "1cv8.exe"));
+        org.mockito.Mockito.verify(ref, org.mockito.Mockito.never()).getInfobaseType();
+    }
+
+    @Test public void noSessionRequiresEvidenceThatStartsAreLogged() throws Exception {
+        String part = "20261012000000.lgp";
+        writePartition(part);
+        var probe = probe(null);
+        probe.unhandledError();
+        assertNull(probe.sessionStarted());
+        append(part, start(1, 2, 2, 17));
+        probe.unhandledError();
+        org.junit.Assert.assertEquals(Boolean.FALSE, probe.sessionStarted());
+        Files.delete(logDir.resolve(part));
+        probe.unhandledError();
+        assertNull(probe.sessionStarted());
+    }
+
+    @Test public void unknownUserOrCompetingStartDoesNotAttributeError() throws Exception {
+        String part = "20261012000000.lgp";
+        writePartition(part);
+        var unknown = probe(null);
+        var named = probe("Админ");
+        append(part, start(4, 1, 1, 5), error("текст другого клиента", 5));
+        assertNull(unknown.unhandledError());
+        assertNull(unknown.matchedSession());
+        assertNull(unknown.sessionStarted());
+        assertNull(unknown.observedSession());
+        assertNotNull(unknown.foreignErrorNote());
+        assertNotNull(named.unhandledError());
+        append(part, start(4, 1, 1, 6));
+        assertNull(named.unhandledError());
+        assertNotNull(named.foreignErrorNote());
+    }
+
+    @Test public void failedLoginMatchesOnlyConfiguredUserOnThisClient() throws Exception {
+        String part = "20261012000000.lgp";
+        writePartition(part);
+        var matching = probe("Проверка");
+        var other = probe("Другой");
+        String failed = rec(20261012114500L, 0, 1, 1, 5, "I", "", 8)
+            .replace("{\"U\"}", "{\"P\",{518,{\"S\",\"Проверка\"},{\"S\",\"OS\"},{\"N\",1}}}");
+        append(part, failed);
+        matching.unhandledError();
+        other.unhandledError();
+        assertTrue(matching.authenticationFailed());
+        org.junit.Assert.assertFalse(other.authenticationFailed());
+        append(part, start(4, 1, 1, 5));
+        var unknown = probe(null);
+        append(part, failed);
+        unknown.unhandledError();
+        org.junit.Assert.assertFalse(unknown.authenticationFailed());
+    }
+
+    @Test public void rotationDoesNotReassignSessionToNewClient() throws Exception {
+        writePartition("20261012000000.lgp", start(4, 1, 1, 3));
+        SessionErrorProbe probe = probe("Админ");
+        append("20261012000000.lgp", start(4, 1, 1, 5));
+        assertNull(probe.unhandledError());
+        Files.delete(logDir.resolve("20261012000000.lgp"));
+        writePartition("20261013000000.lgp", start(4, 1, 1, 9), error("ошибка другого сеанса", 9));
+        assertNull(probe.unhandledError());
+        assertNull(probe.matchedSession());
+        assertNotNull(probe.foreignErrorNote());
+    }
+
+    /** Ошибка чужого сеанса не снимает прогон, а попадает в примечание для ответа. */
+    @Test
+    public void foreignError_isReportedAsNote() throws Exception {
+        writePartition("20261012000000.lgp", start(4, 1, 1, 3));
+        SessionErrorProbe probe = probe("Админ");
+        assertNull("ошибок ещё нет", probe.foreignErrorNote());
+
+        append("20261012000000.lgp", start(4, 1, 1, 5), start(1, 1, 2, 9),
+            error("Переменная не определена", 9));
+
+        assertNull(probe.unhandledError());
+        String note = probe.foreignErrorNote();
+        assertNotNull(note);
+        assertTrue(note, note.contains("Переменная не определена"));
+        assertTrue(note, note.contains("9"));
+    }
+
+    @Test
+    public void applicationOf_executableName() {
+        org.junit.Assert.assertEquals("1CV8", SessionErrorProbe.applicationOf("C:\\1C\\bin\\1cv8.exe"));
+        org.junit.Assert.assertEquals("1CV8C", SessionErrorProbe.applicationOf("C:\\1C\\bin\\1cv8c.exe"));
+        org.junit.Assert.assertEquals("1CV8", SessionErrorProbe.applicationOf(null));
     }
 
     /** То, что было в журнале до запуска, к прогону отношения не имеет. */
@@ -195,7 +354,7 @@ public class SessionErrorProbeTest {
         when(ref.getConnectionString()).thenReturn(fcs);
 
         assertNull("нет журнала — нет детектора, прогон идёт как раньше",
-            SessionErrorProbe.forInfobase(ref, "Админ"));
+            SessionErrorProbe.forInfobase(ref, "Админ", "1cv8.exe"));
     }
 
     @Test
@@ -209,6 +368,6 @@ public class SessionErrorProbeTest {
         when(ref.getInfobaseType()).thenReturn(InfobaseType.FILE);
         when(ref.getConnectionString()).thenReturn(fcs);
 
-        assertNotNull(SessionErrorProbe.forInfobase(ref, null));
+        assertNotNull(SessionErrorProbe.forInfobase(ref, null, "1cv8.exe"));
     }
 }

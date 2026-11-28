@@ -11,6 +11,8 @@ import ru.fedukhin.edt.mcp.tools.form.internal.FormHandlerStubFactory;
  */
 public class FormHandlerStubFactoryTest {
 
+    private static final String NL = "\n";
+
     @Test public void onCreateAtServer_isServerWithCancelAndStandardProcessing() {
         String stub = FormHandlerStubFactory.stub("OnCreateAtServer", "ПриСозданииНаСервере");
         assertTrue(stub, stub.startsWith("&НаСервере\n"));
@@ -79,5 +81,64 @@ public class FormHandlerStubFactoryTest {
     @Test public void isServerEvent_unknownIsFalse() {
         assertFalse(FormHandlerStubFactory.isServerEvent("Click"));
         assertFalse(FormHandlerStubFactory.isServerEvent("DoesNotExist"));
+    }
+
+    /** Событие с суффиксом AtServer — серверное, даже если его нет в таблице сигнатур. */
+    @Test public void unknownAtServerEvent_isServer() {
+        assertTrue(FormHandlerStubFactory.isServerEvent("OnSaveVariantAtServer"));
+        assertTrue(FormHandlerStubFactory.isServerEvent("СовсемНовоеСобытиеAtServer"));
+        String stub = FormHandlerStubFactory.stub("OnSaveVariantAtServer", "ПриСохраненииВарианта");
+        assertTrue(stub, stub.startsWith("&НаСервере" + NL));
+        assertFalse(FormHandlerStubFactory.isServerEvent("OnGetData"));
+    }
+
+    /** Все события корпуса UT-Demo (4854 форм): директива по суффиксу, а не по белому списку. */
+    @Test public void stubCoversCorpusEvents() {
+        String[] corpus = {
+            "OnCreateAtServer", "OnOpen", "NotificationProcessing", "OnClose", "BeforeClose",
+            "FillCheckProcessingAtServer", "ChoiceProcessing", "URLProcessing", "NewWriteProcessing",
+            "ExternalEvent", "OnReopen", "BeforeLoadDataFromSettingsAtServer",
+            "OnLoadDataFromSettingsAtServer", "OnSaveDataInSettingsAtServer", "NavigationProcessing",
+            "OnMainServerAvailabilityChange", "URLGetProcessing", "URLListGetProcessing",
+            "OnChangeDisplaySettings", "OnReadAtServer", "AfterWriteAtServer", "AfterWrite",
+            "BeforeWriteAtServer", "BeforeWrite", "OnWriteAtServer", "OnLoadUserSettingsAtServer",
+            "OnSaveUserSettingsAtServer", "OnLoadVariantAtServer", "OnUpdateUserSettingSetAtServer",
+            "BeforeLoadVariantAtServer", "BeforeLoadUserSettingsAtServer", "OnSaveVariantAtServer",
+            "OnChange", "StartChoice", "Clearing", "AutoComplete", "Click", "TextEditEnd", "Opening",
+            "Creating", "EditTextChange", "OnClick", "Tuning", "DetailProcessing", "Selection",
+            "DocumentComplete", "OnActivate", "StartListChoice", "AdditionalDetailProcessing",
+            "OnPeriodOutput", "Drag", "MultipleValueOpening", "OnChangeAreaContent", "DragCheck",
+            "BeforePrint", "OnActivateRow", "BeforeAddRow", "BeforeDeleteRow", "OnStartEdit",
+            "BeforeRowChange", "AfterDeleteRow", "OnEditEnd", "OnActivateCell", "ValueChoice",
+            "DragStart", "BeforeEditEnd", "BeforeExpand", "DragEnd", "BeforeCollapse",
+            "OnActivateField", "RefreshRequestProcessing", "OnCurrentParentChange",
+            "OnGetDataAtServer", "OnCurrentPageChange"};
+        for (String event : corpus) {
+            String stub = FormHandlerStubFactory.stub(event, "Обработчик");
+            boolean server = event.endsWith("AtServer");
+            assertEquals(event, server, FormHandlerStubFactory.isServerEvent(event));
+            String directive = event.equals("OnGetDataAtServer") ? "&НаСервереБезКонтекста"
+                : server ? "&НаСервере" : "&НаКлиенте";
+            assertTrue(event + ": " + stub, stub.startsWith(directive + NL));
+            assertTrue(event + ": " + stub, stub.contains("Процедура Обработчик("));
+        }
+        // сигнатуры событий поля: не запасная (Элемент)
+        assertTrue(FormHandlerStubFactory.stub("StartChoice", "Н")
+            .contains("(Элемент, ДанныеВыбора, СтандартнаяОбработка)"));
+        assertTrue(FormHandlerStubFactory.stub("Clearing", "Н").contains("(Элемент, СтандартнаяОбработка)"));
+        assertTrue(FormHandlerStubFactory.stub("Selection", "Н")
+            .contains("(Элемент, ВыбраннаяСтрока, Поле, СтандартнаяОбработка)"));
+    }
+
+    /**
+     * Синтакс-помощник, «Расширение таблицы формы для динамического списка.ПриПолученииДанныхНаСервере»:
+     * директива обязана быть {@code &НаСервереБезКонтекста}, параметры — имя элемента, настройки, строки.
+     */
+    @Test public void onGetDataAtServer_contextlessDirectiveAndSignature() {
+        assertEquals("&НаСервереБезКонтекста" + NL
+            + "Процедура СписокПриПолученииДанныхНаСервере(ИмяЭлемента, Настройки, Строки)" + NL
+            + "\t// TODO: implement" + NL + "КонецПроцедуры" + NL,
+            FormHandlerStubFactory.stub("OnGetDataAtServer", "СписокПриПолученииДанныхНаСервере"));
+        assertTrue("серверное, хоть и без контекста", FormHandlerStubFactory.isServerEvent("OnGetDataAtServer"));
     }
 }

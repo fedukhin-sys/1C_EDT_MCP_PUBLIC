@@ -235,6 +235,17 @@ public class ProjectFromInfobaseUpdater {
      */
     public Outcome update(IProject project, InfobaseReference infobase, boolean discardProjectChanges,
             IProgressMonitor monitor) throws ToolException {
+        return update(project, infobase, discardProjectChanges, false, monitor);
+    }
+
+    /** Полный забор для ремонта сохраняет обе проверки незалитых правок, если их потеря не разрешена явно. */
+    public Outcome fullResync(IProject project, InfobaseReference infobase, boolean discardProjectChanges,
+            IProgressMonitor monitor) throws ToolException {
+        return update(project, infobase, discardProjectChanges, true, monitor);
+    }
+
+    private Outcome update(IProject project, InfobaseReference infobase, boolean discardProjectChanges,
+            boolean requireFullReload, IProgressMonitor monitor) throws ToolException {
         Object stateManager = syncV2.stateManager();
         if (stateManager == null) throw new ToolException(SyncV2.UNAVAILABLE);
         long t0 = System.currentTimeMillis();
@@ -268,25 +279,59 @@ public class ProjectFromInfobaseUpdater {
         // F4: всегда — базу могли поменять в обход EDT (.dt, .cfe, конфигуратор), а быстрая проверка EDT по
         // идентификатору поколения этого не видит. Полная замена (ConfigDumpInfo откладывается) — только при
         // открытом шлюзе (R7-2): иначе забор мог бы ответить NO_CHANGES, ничего не выгрузив.
-        boolean fullReload = discardProjectChanges && gateFailure == null;
+        boolean fullReload = (discardProjectChanges || requireFullReload) && gateFailure == null;
         String busyBeforeRecheck = busy != null ? busy : syncV2.awaitNoActiveFlow(infobase, monitor, SyncV2.FLOW_WAIT);
-        SyncV2.Recheck recheck = busyBeforeRecheck != null ? new SyncV2.Recheck(false, busyBeforeRecheck)
-            : syncV2.forceRecheck(project, infobase, fullReload);
-        if (!discardProjectChanges) {
-            // m1 (fix round 9): между первой проверкой и забором — ожидания чужой синхронизации и закрытие сеанса
-            // агента (до минут). Правку, сделанную за это время в файле, который потом запишет инкрементальное
-            // слияние, оно молча перезаписало бы, а отметка сочла бы своей. Поэтому прямо перед забором — снова
-            // модель EDT, снимок подписей и проверка; не совпадает — отказ, как у первой проверки (O1); снимок —
-            // новый «до». Без переноса ConfigDumpInfo (он только для полной замены) — возвращать нечего.
+        if (requireFullReload && (gateFailure != null || busyBeforeRecheck != null)) {
+            throw new ToolException("Полная выгрузка недоступна: " + (gateFailure != null ? gateFailure : busyBeforeRecheck));
+        }
+        if (requireFullReload && !discardProjectChanges) {
+            String refreshFailure = refresh(project, monitor);
+            if (refreshFailure != null) throw new ToolException(refreshFailure);
+            // После переноса ConfigDumpInfo EDT считает пару новой. Сверяем базу, пока снимок ещё на месте.
             String modelAgain = waitForModel(project);
             before = snapshot(project, store);
             checked = check(project, infobase, modelAgain);
             if (!checked.clean()) throw new ProjectsAtRiskException(List.of(checked.risk()));
+            if (before.signatures() == null || before.signatures().isEmpty()) {
+                throw new ToolException("Не получены подписи перед полной загрузкой проекта");
+            }
         }
+        SyncV2.Recheck recheck = busyBeforeRecheck != null ? new SyncV2.Recheck(false, busyBeforeRecheck)
+            : syncV2.forceRecheck(project, infobase, fullReload);
         Retrieval retrieval;
         try {
+            if (requireFullReload && !recheck.done()) {
+                throw new ToolException("Не удалось подготовить полную выгрузку: " + recheck.reason());
+            }
+            if (requireFullReload && !discardProjectChanges) {
+                String failure = waitForModel(project);
+                Snapshot latest = snapshot(project, store);
+                if (failure != null || latest.signatures() == null || !before.signatures().equals(latest.signatures())) {
+                    throw new ToolException("Подписи проекта изменились или недоступны после подготовки полной загрузки");
+                }
+                try {
+                    var lag = ModelLagCheck.inspect(project, new SyncStateProbe.Current(
+                        EdtSyncSnapshot.signatures(latest.signatures()), null), 10);
+                    if (lag.count() != 0 || lag.warning() != null || !project.isSynchronized(IResource.DEPTH_INFINITE)) {
+                        throw new ToolException("Исходники на диске и модель EDT не синхронизированы: "
+                            + lag.paths() + (lag.warning() == null ? "" : " (" + lag.warning() + ")"));
+                    }
+                } catch (ReflectiveOperationException e) {
+                    throw new ToolException("Не удалось проверить подписи модулей перед полной загрузкой", e);
+                }
+            } else if (!discardProjectChanges) {
+                String modelAgain = waitForModel(project);
+                before = snapshot(project, store);
+                checked = check(project, infobase, modelAgain);
+                if (!checked.clean()) throw new ProjectsAtRiskException(List.of(checked.risk()));
+            }
             retrieval = HeadlessInfobaseChangesResolver.retrieve(sync, stateManager, projects, project, infobase,
                 monitor);
+        } catch (ToolException e) {
+            if (!recheck.dumpInfoMoved()) throw e;
+            String note = failedRestoreNote(syncV2.settleDumpInfo(project, infobase, recheck, false));
+            if (note.isEmpty()) throw e;
+            throw new ToolException(withNote(e.getMessage(), note), e);
         } catch (InfobaseSynchronizationException e) {
             throw new ToolException(withNote(failurePrefix(project, infobase) + statusMessage(e),
                 failedRestoreNote(syncV2.settleDumpInfo(project, infobase, recheck, false))), e);
@@ -321,6 +366,10 @@ public class ProjectFromInfobaseUpdater {
             combineWarnings(noChangesWarning(resolution.result(), discardProjectChanges, pull),
                 combineWarnings(partialReplacementWarning(resolution.result(), discardProjectChanges, retrieval, pull),
                     dirtyAfterUpdateWarning(resolution.result(), mark, trustedNoChanges, project, infobase)))));
+        if (requireFullReload && (!retrieval.fullReload() || !RESULT_CHANGES_RESOLVED.equals(resolution.result()))) {
+            throw new ToolException("EDT не подтвердила полную загрузку проекта из базы: " + resolution.result()
+                + (warning == null ? "" : ". " + warning));
+        }
         return new Outcome(resolution.result(), System.currentTimeMillis() - t0, warning);
     }
 
@@ -646,21 +695,9 @@ public class ProjectFromInfobaseUpdater {
         return String.join(", ", shown) + more;
     }
 
-    /**
-     * {@code IBmModelManager.waitModelSynchronization} — штатное блокирующее ожидание, пока BM обработает
-     * изменения ресурсов проекта (у EDT — не дольше 15 минут); отмена задания его не прерывает.
-     *
-     * @return {@code null} — дождались, иначе причина
-     */
-    private String waitForModel(IProject project) {
-        try {
-            models.waitModelSynchronization(project);
-            return null;
-        } catch (OperationCanceledException e) {
-            throw e;
-        } catch (RuntimeException | LinkageError e) {
-            return McpJobs.describe(e);
-        }
+    /** Ожидание модели BM; общий код с {@link InfobaseDeployer}: {@link ModelWait}. */
+    public String waitForModel(IProject project) {
+        return ModelWait.waitForModel(models, project);
     }
 
     /**

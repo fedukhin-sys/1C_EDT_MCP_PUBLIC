@@ -1,5 +1,9 @@
 package ru.fedukhin.edt.mcp.tools.md.internal;
 
+import com._1c.g5.v8.bm.integration.IBmSingleNamespaceTask;
+import com._1c.g5.v8.dt.md.extension.adopt.IModelObjectAdopter;
+import com._1c.g5.v8.dt.metadata.mdclass.MdObject;
+import com._1c.g5.wiring.ServiceAccess;
 import com._1c.g5.v8.dt.core.platform.IBmModelManager;
 import com._1c.g5.v8.dt.core.platform.IConfigurationProject;
 import com._1c.g5.v8.dt.core.platform.IExtensionProject;
@@ -8,9 +12,6 @@ import com._1c.g5.v8.dt.core.platform.IV8ProjectManager;
 import jakarta.inject.Inject;
 import jakarta.inject.Singleton;
 import java.io.ByteArrayInputStream;
-import java.io.ByteArrayOutputStream;
-import java.io.IOException;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
@@ -22,23 +23,15 @@ import java.util.UUID;
 import javax.xml.parsers.DocumentBuilder;
 import javax.xml.parsers.DocumentBuilderFactory;
 import javax.xml.parsers.ParserConfigurationException;
-import javax.xml.transform.OutputKeys;
-import javax.xml.transform.Transformer;
-import javax.xml.transform.TransformerException;
-import javax.xml.transform.TransformerFactory;
-import javax.xml.transform.dom.DOMSource;
-import javax.xml.transform.stream.StreamResult;
 import org.eclipse.core.resources.IFile;
 import org.eclipse.core.resources.IFolder;
 import org.eclipse.core.resources.IProject;
-import org.eclipse.core.resources.IResource;
 import org.eclipse.core.runtime.CoreException;
 import org.eclipse.core.runtime.NullProgressMonitor;
 import org.w3c.dom.Document;
 import org.w3c.dom.Element;
 import org.w3c.dom.Node;
 import org.w3c.dom.NodeList;
-import org.xml.sax.SAXException;
 import ru.fedukhin.edt.mcp.core.api.ToolException;
 
 /**
@@ -99,6 +92,8 @@ public class MdObjectBorrower {
         KINDS.put("ExchangePlan",               new KindMeta("ExchangePlans",               "exchangePlans",               "ExchangePlanExtension"));
         KINDS.put("DocumentJournal",            new KindMeta("DocumentJournals",            "documentJournals",            "DocumentJournalExtension"));
         // Без producedTypes
+        KINDS.put("Role",                       new KindMeta("Roles",                       "roles",                       "RoleExtension"));
+        KINDS.put("StyleItem",                  new KindMeta("StyleItems",                  "styleItems",                  "StyleItemExtension"));
         KINDS.put("CommonModule",               new KindMeta("CommonModules",               "commonModules",               "CommonModuleExtension"));
         KINDS.put("CommonForm",                 new KindMeta("CommonForms",                 "commonForms",                 "CommonFormExtension"));
         KINDS.put("CommonPicture",              new KindMeta("CommonPictures",              "commonPictures",              "CommonPictureExtension"));
@@ -149,7 +144,12 @@ public class MdObjectBorrower {
     }
 
     public BorrowResult borrow(IProject extIProject, String fqn) throws ToolException {
-        return borrow(extIProject, fqn, new HashSet<>());
+        return borrow(extIProject, fqn, new HashSet<>(), false);
+    }
+
+    /** Повторный каскад принимает уже заимствованный объект с тем же UUID основы. */
+    public BorrowResult ensureReference(IProject extension, String fqn) throws ToolException {
+        return borrow(extension, fqn, new HashSet<>(), true);
     }
 
     /**
@@ -158,15 +158,16 @@ public class MdObjectBorrower {
      * был тоже adopted в extension'е, иначе deploy валится «нельзя добавлять без загрузки
      * родительского». Cascade: при borrow X — auto-borrow всех owners X, которых ещё нет.
      */
-    private BorrowResult borrow(IProject extIProject, String fqn, Set<String> visited)
+    private BorrowResult borrow(IProject extIProject, String fqn, Set<String> visited, boolean reuse)
             throws ToolException {
         // Parse fqn
-        int dot = fqn.indexOf('.');
-        if (dot <= 0 || dot == fqn.length() - 1) {
-            throw new ToolException("fqn must be 'Kind.Name', got: '" + fqn + "'");
+        String[] path = fqn.split("\\.", -1);
+        if (path.length < 2) throw new ToolException("Ожидается Kind.Name: " + fqn);
+        for (String part : path) {
+            if (!MdNames.isValid(part)) throw new ToolException("Некорректное имя метаданных: " + part);
         }
-        String kind = fqn.substring(0, dot);
-        String name = fqn.substring(dot + 1);
+        String kind = path[0];
+        String name = path[1];
         KindMeta meta = KINDS.get(kind);
         if (meta == null) {
             throw new ToolException("kind '" + kind + "' is not supported for borrow; supported: " + KINDS.keySet());
@@ -186,22 +187,48 @@ public class MdObjectBorrower {
 
         // Already borrowed?
         IFile adoptedFile = extIProject.getFile("src/" + meta.folder + "/" + name + "/" + name + ".mdo");
-        if (adoptedFile.exists()) {
-            throw new ToolException(kind + "." + name + " already borrowed in extension '"
-                    + extIProject.getName() + "'");
-        }
-
         // Read base .mdo
         IFile baseFile = baseIProject.getFile("src/" + meta.folder + "/" + name + "/" + name + ".mdo");
         if (!baseFile.exists()) {
             throw new ToolException(kind + "." + name + " not found in base configuration '"
                     + baseIProject.getName() + "' at " + baseFile.getFullPath());
         }
-        Document baseDoc = parseXml(baseFile);
+        Document baseDoc = XmlFiles.read(baseFile);
         Element baseRoot = baseDoc.getDocumentElement();
         String baseUuid = baseRoot.getAttribute("uuid");
         if (baseUuid == null || baseUuid.isEmpty()) {
             throw new ToolException("base " + kind + "." + name + " has no 'uuid' attribute on root");
+        }
+
+        IFile registry = extIProject.getFile("src/Configuration/Configuration.mdo");
+        if (!adoptedFile.exists()) new EditorBuffers().requireSaved(registry);
+        if (path.length > 2) {
+            var sources = NestedAdoption.sources(baseRoot, path);
+            ensureReference(extIProject, kind + "." + name);
+            var nested = FileEditLocks.withLock(adoptedFile, () -> {
+                new EditorBuffers().requireSaved(adoptedFile);
+                Document dest = XmlFiles.read(adoptedFile);
+                NestedAdoption.requireSameSource(dest.getDocumentElement(), baseRoot);
+                var result = NestedAdoption.apply(dest.getDocumentElement(), sources);
+                if (result.changed()) XmlFiles.write(adoptedFile, dest, false);
+                return result;
+            });
+            if (nested.changed()) BmSyncWaiter.awaitModelOrWarn(bmModelManager, extIProject);
+            return new BorrowResult(extIProject.getName(), fqn, nested.uuid(),
+                    sources.get(sources.size() - 1).getAttribute("uuid"), adoptedFile.getProjectRelativePath().toPortableString());
+        }
+        if (adoptedFile.exists()) {
+            Element existing = XmlFiles.read(adoptedFile).getDocumentElement();
+            NestedAdoption.requireSameSource(existing, baseRoot);
+            // Повтор после сбоя регистрации восстанавливает запись уже созданного объекта с тем же UUID основы.
+            boolean repaired = addToExtConfiguration(extIProject, meta.pluralProp, fqn);
+            if (!repaired && !reuse) throw new ToolException(fqn + " already borrowed in extension '" + extIProject.getName() + "'");
+            if (repaired) BmSyncWaiter.awaitModelOrWarn(bmModelManager, extIProject);
+            return new BorrowResult(extIProject.getName(), fqn, existing.getAttribute("uuid"), baseUuid,
+                    adoptedFile.getProjectRelativePath().toPortableString());
+        }
+        if ("Role".equals(kind) || "StyleItem".equals(kind)) {
+            return FileEditLocks.withLock(adoptedFile, () -> adoptWithEdt(extProject, baseIProject, fqn, baseRoot, adoptedFile));
         }
 
         // A1 fix (cascade owners): для Catalog читаем <owners> из base. Для каждого
@@ -220,7 +247,7 @@ public class MdObjectBorrower {
             IFile ownerAdopted = extIProject.getFile("src/Catalogs/" + oName + "/" + oName + ".mdo");
             if (ownerAdopted.exists()) continue; // уже borrowed
             try {
-                borrow(extIProject, ownerFqn, visited);
+                borrow(extIProject, ownerFqn, visited, true);
                 cascaded.add(ownerFqn);
             } catch (ToolException e) {
                 throw new ToolException("cascade borrow of owner '" + ownerFqn + "' failed: "
@@ -233,6 +260,8 @@ public class MdObjectBorrower {
         Document adoptedDoc = buildAdoptedDoc(baseRoot, kind, name, adoptedUuid, baseUuid, meta,
                 ownersFqns);
 
+        XmlFiles.copyEol(baseDoc, adoptedDoc);
+
         // Write adopted .mdo
         try {
             ensureFolder((IFolder) adoptedFile.getParent());
@@ -240,7 +269,16 @@ public class MdObjectBorrower {
             throw new ToolException("failed to create folder for " + adoptedFile.getFullPath()
                     + ": " + e.getMessage());
         }
-        writeXml(adoptedFile, adoptedDoc);
+        // Проверка выше без замка: два параллельных заимствования одного объекта прошли бы её оба,
+        // и второе затёрло бы первое с другим uuid. Решает повтор под замком файла.
+        FileEditLocks.withLock(adoptedFile, () -> {
+            if (adoptedFile.exists()) {
+                throw new ToolException(kind + "." + name + " already borrowed in extension '"
+                        + extIProject.getName() + "'");
+            }
+            XmlFiles.write(adoptedFile, adoptedDoc, !adoptedFile.exists());
+            return null;
+        });
 
         // CommonForm: kind содержит inline-nested Form.form + Module.bsl, которые
         // .mdo skeleton не передаёт. Без них редактор формы зависает и Enterprise
@@ -254,16 +292,67 @@ public class MdObjectBorrower {
         addToExtConfiguration(extIProject, meta.pluralProp, kind + "." + name);
 
         // BM sync
-        try {
-            extIProject.refreshLocal(IResource.DEPTH_INFINITE, new NullProgressMonitor());
-        } catch (CoreException ignored) { /* best-effort */ }
-        try {
-            bmModelManager.waitModelSynchronization(extIProject);
-        } catch (Throwable ignored) { /* best-effort */ }
+        BmSyncWaiter.refresh(extIProject);
+        BmSyncWaiter.awaitModelOrWarnNoRefresh(bmModelManager, extIProject);
 
         return new BorrowResult(extIProject.getName(), fqn, adoptedUuid, baseUuid,
                 "src/" + meta.folder + "/" + name + "/" + name + ".mdo",
                 Collections.unmodifiableList(cascaded));
+    }
+
+    private BorrowResult adoptWithEdt(IExtensionProject extension, IProject base, String fqn,
+                                      Element baseRoot, IFile file) throws ToolException {
+        String baseUuid = baseRoot.getAttribute("uuid");
+        IProject project = file.getProject();
+        IModelObjectAdopter adopter = ServiceAccess.get(IModelObjectAdopter.class);
+        if (adopter == null) throw new ToolException("В EDT недоступен сервис IModelObjectAdopter");
+        // adoptAndAttach открывает собственную глобальную транзакцию после выхода из читающей.
+        MdObject source = bmModelManager.executeReadOnlyTask(base,
+                (IBmSingleNamespaceTask<MdObject>) tx -> (MdObject) tx.getTopObjectByFqn(fqn));
+        if (source == null || !baseUuid.equals(String.valueOf(source.getUuid()))) {
+            throw new ToolException("Модель основы не синхронизирована для " + fqn);
+        }
+        if (file.exists() || adopter.isAdopted(source, extension)) {
+            throw new ToolException(fqn + " already borrowed in extension '" + project.getName() + "'");
+        }
+        if (!adopter.isAdoptable(source)) throw new ToolException("EDT не поддерживает заимствование " + fqn);
+        MdObject adopted;
+        try {
+            adopted = adopter.adoptAndAttach(source, extension, new NullProgressMonitor());
+        } catch (CoreException e) {
+            throw new ToolException("Ошибка заимствования " + fqn + ": " + e.getMessage(), e);
+        }
+        String path = file.getProjectRelativePath().toPortableString();
+        if (adopted == null || !BmSyncWaiter.awaitFile(project, path, 15000)) {
+            throw new ToolException("EDT не подтвердил сохранение заимствованного " + fqn + " в " + path);
+        }
+        Element saved = XmlFiles.read(file).getDocumentElement();
+        verifyNativeAdoption(baseRoot, saved);
+        String uuid = saved.getAttribute("uuid");
+        if (!uuid.equals(String.valueOf(adopted.getUuid()))) throw new ToolException("Не совпали UUID модели и .mdo для " + fqn);
+        if ("Role".equals(baseRoot.getLocalName()) && !file.getParent().getFile(new org.eclipse.core.runtime.Path("Rights.rights")).exists()) {
+            throw new ToolException("EDT не сохранил Rights.rights для " + fqn);
+        }
+        return new BorrowResult(project.getName(), fqn, uuid, baseUuid, path);
+    }
+
+    /** Проверяет сериализованное состояние тех видов, которые заимствует штатный сервис. */
+    public static void verifyNativeAdoption(Element base, Element target) throws ToolException {
+        NestedAdoption.requireSameSource(target, base);
+        boolean role = "Role".equals(base.getLocalName());
+        Element ext = firstChildByName(target, "extension");
+        String feature = role ? "rights" : "type";
+        Element state = ext == null ? null : firstChildByName(ext, feature);
+        if (state == null || !(role ? "Extended" : "Checked").equals(state.getTextContent())) {
+            throw new ToolException("В заимствованном .mdo не подтверждено свойство " + feature);
+        }
+        if (!role) {
+            Element sourceType = firstChildByName(base, "type");
+            Element targetType = firstChildByName(target, "type");
+            String before = sourceType == null ? "Color" : sourceType.getTextContent();
+            String after = targetType == null ? "Color" : targetType.getTextContent();
+            if (!before.equals(after)) throw new ToolException("Тип элемента стиля отличается от основы");
+        }
     }
 
     /** Читает {@code <owners>Catalog.X</owners>} child-элементы корня base catalog .mdo. */
@@ -340,21 +429,19 @@ public class MdObjectBorrower {
             appendText(doc, ext, "form", "Extended");
         }
         root.appendChild(ext);
+        if ("CommonModule".equals(kind)) {
+            for (String flag : List.of("global", "clientManagedApplication", "server", "externalConnection",
+                    "serverCall", "clientOrdinaryApplication")) {
+                appendText(doc, ext, flag, "Checked");
+                Element value = firstChildByName(baseRoot, flag);
+                if (value != null) root.appendChild(doc.importNode(value, true));
+            }
+        }
 
         return doc;
     }
 
-    /**
-     * Копирует inline-nested файлы CommonForm из base в extension:
-     * <ul>
-     *   <li>{@code Form.form} → {@code ext/Form.form} (1:1)</li>
-     *   <li>{@code Form.form} → {@code ext/BaseForm/Form.form} (baseline для EDT diff)</li>
-     *   <li>пустой {@code ext/Module.bsl} (extension Module = только override)</li>
-     * </ul>
-     *
-     * <p>Если base не имеет {@code Form.form} — копирование пропускается; .mdo
-     * с {@code <form>Extended</form>} остаётся валидным (EDT покажет пустой layout).
-     */
+    /** Обе версии общей формы получают одинаковое описание заимствования. Модуль расширения начинается пустым. */
     private static void copyCommonFormFiles(IProject baseProject, IProject extProject, String name)
             throws ToolException {
         IFile baseFormFile = baseProject.getFile("src/CommonForms/" + name + "/Form.form");
@@ -367,8 +454,13 @@ public class MdObjectBorrower {
             } catch (CoreException e) {
                 throw new ToolException("failed to create CommonForm folders: " + e.getMessage());
             }
-            copyFileContents(baseFormFile, extFormFile);
-            copyFileContents(baseFormFile, extBaseFormFile);
+            FileEditLocks.withLocks(List.of(extFormFile, extBaseFormFile), () -> {
+                Document form = XmlFiles.read(baseFormFile);
+                FormAdoptionStripper.strip(form);
+                XmlFiles.write(extFormFile, form, !extFormFile.exists());
+                XmlFiles.write(extBaseFormFile, form, !extBaseFormFile.exists());
+                return null;
+            });
         }
         IFile extModule = extProject.getFile("src/CommonForms/" + name + "/Module.bsl");
         if (!extModule.exists()) {
@@ -381,86 +473,48 @@ public class MdObjectBorrower {
         }
     }
 
-    private static void copyFileContents(IFile src, IFile dst) throws ToolException {
-        try {
-            if (dst.exists()) {
-                dst.setContents(src.getContents(), true, true, new NullProgressMonitor());
-            } else {
-                dst.create(src.getContents(), true, new NullProgressMonitor());
-            }
-        } catch (CoreException e) {
-            throw new ToolException("failed to copy " + src.getFullPath() + " → "
-                    + dst.getFullPath() + ": " + e.getMessage());
-        }
-    }
-
     /**
      * Добавить {@code <pluralProp>Kind.Name</pluralProp>} в extension Configuration.mdo.
      * Якорь: после последнего существующего {@code <pluralProp>} элемента (если есть),
      * иначе append at end of root.
      */
-    private static void addToExtConfiguration(IProject extProject, String pluralProp, String fqn)
+    private static boolean addToExtConfiguration(IProject extProject, String pluralProp, String fqn)
             throws ToolException {
         IFile cfgFile = extProject.getFile("src/Configuration/Configuration.mdo");
         if (!cfgFile.exists()) {
             throw new ToolException("extension Configuration.mdo not found at " + cfgFile.getFullPath());
         }
-        Document doc = parseXml(cfgFile);
-        Element root = doc.getDocumentElement();
+        // Несколько заимствований подряд правят один Configuration.mdo: цикл целиком под замком.
+        return FileEditLocks.withLock(cfgFile, () -> {
+            Document doc = XmlFiles.read(cfgFile);
+            Element root = doc.getDocumentElement();
 
-        // Dup check
-        NodeList existing = root.getElementsByTagName(pluralProp);
-        for (int i = 0; i < existing.getLength(); i++) {
-            if (fqn.equals(existing.item(i).getTextContent())) {
-                return; // idempotent — already listed
+            // Dup check
+            NodeList existing = root.getElementsByTagName(pluralProp);
+            for (int i = 0; i < existing.getLength(); i++) {
+                if (fqn.equals(existing.item(i).getTextContent())) {
+                    return false; // idempotent — already listed
+                }
             }
-        }
 
-        Element entry = doc.createElement(pluralProp);
-        entry.setTextContent(fqn);
+            new EditorBuffers().requireSaved(cfgFile);
+            Element entry = doc.createElement(pluralProp);
+            entry.setTextContent(fqn);
 
-        // Insert after last existing <pluralProp> element if any; else append at end
-        Node anchor = null;
-        if (existing.getLength() > 0) {
-            anchor = existing.item(existing.getLength() - 1).getNextSibling();
-        }
-        if (anchor != null) root.insertBefore(entry, anchor);
-        else                root.appendChild(entry);
+            // Insert after last existing <pluralProp> element if any; else append at end
+            Node anchor = null;
+            if (existing.getLength() > 0) {
+                anchor = existing.item(existing.getLength() - 1).getNextSibling();
+            }
+            if (anchor != null) root.insertBefore(entry, anchor);
+            else                root.appendChild(entry);
 
-        writeXml(cfgFile, doc);
+            XmlFiles.write(cfgFile, doc, !cfgFile.exists());
+            return true;
+        });
     }
 
     // --- XML helpers ---
-
-    private static Document parseXml(IFile file) throws ToolException {
-        try {
-            return newDocumentBuilder().parse(file.getContents());
-        } catch (CoreException | ParserConfigurationException | SAXException | IOException e) {
-            throw new ToolException("failed to parse " + file.getFullPath() + ": " + e.getMessage());
-        }
-    }
-
-    private static void writeXml(IFile file, Document doc) throws ToolException {
-        // Strip whitespace-only text nodes для чистой re-serialization
-        stripWhitespace(doc.getDocumentElement());
-        try {
-            TransformerFactory tf = TransformerFactory.newInstance();
-            Transformer t = tf.newTransformer();
-            t.setOutputProperty(OutputKeys.INDENT, "yes");
-            t.setOutputProperty(OutputKeys.ENCODING, "UTF-8");
-            t.setOutputProperty("{http://xml.apache.org/xslt}indent-amount", "2");
-            ByteArrayOutputStream baos = new ByteArrayOutputStream();
-            t.transform(new DOMSource(doc), new StreamResult(baos));
-            byte[] bytes = baos.toByteArray();
-            if (file.exists()) {
-                file.setContents(new ByteArrayInputStream(bytes), true, true, new NullProgressMonitor());
-            } else {
-                file.create(new ByteArrayInputStream(bytes), true, new NullProgressMonitor());
-            }
-        } catch (TransformerException | CoreException e) {
-            throw new ToolException("failed to write " + file.getFullPath() + ": " + e.getMessage());
-        }
-    }
 
     private static DocumentBuilder newDocumentBuilder() throws ParserConfigurationException {
         DocumentBuilderFactory dbf = DocumentBuilderFactory.newInstance();
@@ -483,18 +537,6 @@ public class MdObjectBorrower {
             }
         }
         return null;
-    }
-
-    private static void stripWhitespace(Node node) {
-        NodeList kids = node.getChildNodes();
-        for (int i = kids.getLength() - 1; i >= 0; i--) {
-            Node k = kids.item(i);
-            if (k.getNodeType() == Node.TEXT_NODE && k.getTextContent().isBlank()) {
-                node.removeChild(k);
-            } else if (k.getNodeType() == Node.ELEMENT_NODE) {
-                stripWhitespace(k);
-            }
-        }
     }
 
     private static void ensureFolder(IFolder folder) throws CoreException {

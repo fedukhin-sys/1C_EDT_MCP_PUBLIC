@@ -20,6 +20,44 @@ import ru.fedukhin.edt.mcp.tools.infobase.internal.InfobaseRegistry;
 
 public class ListInfobasesToolTest {
 
+    @Test public void connectionString_masksPwd() throws Exception {
+        var connection = mock(FileConnectionString.class);
+        when(connection.asConnectionString()).thenReturn("Srvr=localhost;Ref=Fixture;Pwd=sampleOnly;");
+        var ref = mock(InfobaseReference.class);
+        when(ref.getConnectionString()).thenReturn(connection);
+        var registry = mock(InfobaseRegistry.class);
+        when(registry.listAll()).thenReturn(List.of(ref));
+        when(registry.findByName("Fixture")).thenReturn(java.util.Optional.of(ref));
+        var listed = new ListInfobasesTool(registry).call(Map.of()).get(0);
+        var single = new ru.fedukhin.edt.mcp.tools.infobase.GetInfobaseTool(registry).call(Map.of("name", "Fixture"));
+        assertEquals("Srvr=localhost;Ref=Fixture;Pwd=***;", listed.get("connection"));
+        assertEquals(listed.get("connection"), single.get("connection"));
+    }
+
+
+    @Test
+    public void versionAndSnapshotAreReportedForAssociatedProject() throws Exception {
+        var registry = mock(InfobaseRegistry.class);
+        var ref = mock(InfobaseReference.class);
+        when(ref.getVersion()).thenReturn("8.5.1.1423");
+        when(registry.listAll()).thenReturn(List.of(ref));
+        var associations = mock(com._1c.g5.v8.dt.platform.services.core.infobases.IInfobaseAssociationManager.class);
+        var association = mock(com._1c.g5.v8.dt.platform.services.core.infobases.IInfobaseAssociation.class);
+        var project = mock(org.eclipse.core.resources.IProject.class);
+        when(project.getName()).thenReturn("Demo");
+        when(association.getProject()).thenReturn(project);
+        when(associations.getAssociation(ref)).thenReturn(java.util.Optional.of(association));
+        var sync = mock(ru.fedukhin.edt.mcp.tools.infobase.internal.SyncV2.class);
+        String uuid = UUID.randomUUID().toString();
+        when(sync.previousConfiguration(project, ref)).thenReturn(
+                ru.fedukhin.edt.mcp.tools.infobase.internal.EdtSyncSnapshot.Previous.recorded(uuid));
+
+        var row = new ListInfobasesTool(registry, associations, sync).call(Map.of()).get(0);
+        assertEquals("8.5.1.1423", row.get("version"));
+        assertEquals("Demo", row.get("associatedProject"));
+        assertEquals(uuid, row.get("snapshotUuid"));
+    }
+
     @Test
     public void name_isListInfobases() {
         ListInfobasesTool tool = new ListInfobasesTool(mock(InfobaseRegistry.class));

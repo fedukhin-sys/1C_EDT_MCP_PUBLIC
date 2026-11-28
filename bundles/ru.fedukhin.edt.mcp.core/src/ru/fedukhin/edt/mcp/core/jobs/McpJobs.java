@@ -17,11 +17,13 @@ import org.eclipse.core.runtime.IProgressMonitor;
 import org.eclipse.core.runtime.OperationCanceledException;
 import org.eclipse.core.runtime.Platform;
 import org.eclipse.core.runtime.Status;
+import ru.fedukhin.edt.mcp.core.api.ToolException;
+import ru.fedukhin.edt.mcp.core.api.EdtErrorChain;
 
 /**
  * Реестр фоновых заданий MCP.
  *
- * <p><b>Зачем.</b> Транспорт MCP обрывает вызов примерно через 5 минут, а загрузка {@code .dt}
+ * <p><b>Зачем.</b> В проверенной конфигурации Codex ожидает ответ tools/call до 300 секунд, а загрузка {@code .dt}
  * рабочей базы и полный импорт конфигурации в проект идут десятки минут. Длинные инструменты
  * запускают задание и сразу отвечают его id, итог забирается {@code get_job_status}.
  *
@@ -44,7 +46,23 @@ public final class McpJobs {
     private final JobLauncher launcher;
     private final Clock clock;
     private final Map<String, McpJob> jobs = new ConcurrentHashMap<>();
+    /** Монитор на каждую тождественность операции: см. {@link #attachOrStart}. */
+    private final Map<String, Object> gates = new ConcurrentHashMap<>();
     private ScheduledThreadPoolExecutor watchdog;
+
+    /**
+     * Итог {@link #attachOrStart}.
+     *
+     * @param job задание, за которым теперь следит вызов
+     * @param attached {@code true} — новый запуск не выполнялся, вызов подключён к уже идущему заданию
+     */
+    public record Launch(McpJob job, boolean attached) { }
+
+    /** Запуск задания из {@link #attachOrStart}; может отказать, например занятой базой. */
+    @FunctionalInterface
+    public interface Starter<E extends Exception> {
+        McpJob start() throws E;
+    }
 
     public McpJobs(JobLauncher launcher, Clock clock) {
         this.launcher = launcher;
@@ -74,8 +92,19 @@ public final class McpJobs {
      *     снимает замок базы, взятый вызывающим инструментом. {@code null} — ничего
      */
     public McpJob start(String tool, String title, Duration timeout, JobBody body, Runnable onFinish) {
+        return start(tool, title, timeout, body, onFinish, null);
+    }
+
+    /**
+     * То же для задания, которое держит замок базы.
+     *
+     * @param lockKey ключ замка: по нему отказ и {@code get_infobase_lock} называют задание ({@link #liveHolder})
+     */
+    public McpJob start(String tool, String title, Duration timeout, JobBody body, Runnable onFinish, String lockKey) {
         prune();
         McpJob job = new McpJob(newId(), tool, title, clock);
+        job.lockKey(lockKey);
+        job.limit(timeout);
         jobs.put(job.id(), job);
         Runnable finishOnce = once(onFinish);
         ScheduledFuture<?> timer = timeout == null || timeout.isZero() || timeout.isNegative() ? null
@@ -111,9 +140,8 @@ public final class McpJobs {
         JobStatus finalStatus;
         String message;
         if (TIMEOUT_REASON.equals(job.cancelReason())) {
-            long minutes = timeout == null ? 0 : timeout.toMinutes();
             finalStatus = JobStatus.FAILED;
-            message = "превышен лимит времени задания (" + minutes + " мин): задание не успело начаться";
+            message = "превышен лимит времени задания (" + formatLimit(timeout) + "): задание не успело начаться";
         } else {
             finalStatus = JobStatus.CANCELLED;
             message = "задание отменено до начала выполнения";
@@ -128,6 +156,66 @@ public final class McpJobs {
 
     public Optional<McpJob> find(String id) {
         return Optional.ofNullable(id == null ? null : jobs.get(id));
+    }
+
+    /**
+     * Повторный идентичный вызов подключается к живому заданию, иначе запускает новое: транспорт MCP рвёт вызов,
+     * клиент повторяет его, и второй прогон той же операции не нужен.
+     *
+     * <p>{@code identity} — только для этого решения и никогда не выдаётся наружу: адресуются задания одним
+     * {@code jobId}. Завершённое задание и задание, которому уже запрошена отмена (в том числе из Progress view),
+     * не подхватываются: первое означает новый запуск, а второе итога не даст. Остановиться оно может и не скоро:
+     * операция EDT не обязана слушать монитор. Такое задание не убивается и замок держит, см.
+     * {@link McpJob#stuckCancelHint}.
+     *
+     * <p>Монитор на {@code identity} делает проверку и запуск атомарными, в том числе пока {@code starter} ждёт
+     * замок базы: иначе второй одинаковый вызов не увидел бы задания и после снятия замка выполнил бы операцию
+     * ещё раз. Разные операции друг друга здесь не ждут.
+     */
+    public <E extends Exception> Launch attachOrStart(String identity, Starter<E> starter) throws E {
+        return attachOrStart(identity, false, starter);
+    }
+
+    /** При запуске клиента делегат EDT может открыть процесс даже после запроса отмены. */
+    public <E extends Exception> Launch attachOrStart(String identity, boolean includeCancelling, Starter<E> starter) throws E {
+        synchronized (gates.computeIfAbsent(identity, k -> new Object())) {
+            Optional<McpJob> live = findLive(identity, includeCancelling);
+            if (live.isPresent()) return new Launch(live.get(), true);
+            McpJob job = starter.start();
+            job.identity(identity);
+            return new Launch(job, false);
+        }
+    }
+
+    /** Живое задание этой операции, к которому можно подключиться: см. {@link #attachOrStart}. */
+    public Optional<McpJob> findLive(String identity) {
+        return findLive(identity, false);
+    }
+
+    private Optional<McpJob> findLive(String identity, boolean includeCancelling) {
+        return jobs.values().stream()
+            .filter(j -> identity.equals(j.identity()) && !j.isFinished() && (includeCancelling || !j.isCancelRequested()))
+            .findFirst();
+    }
+
+    /** Живое задание этого процесса, держащее замок {@code lockKey}. */
+    public Optional<McpJob> liveHolder(String lockKey) {
+        return jobs.values().stream()
+            .filter(j -> lockKey.equals(j.lockKey()) && !j.isFinished())
+            .findFirst();
+    }
+
+    /**
+     * Просит задание остановиться. Отмена кооперативная: живое исполнение узнаёт о ней через монитор, а задание в
+     * очереди снимается сразу. Завершённое задание не меняется. Не услышавшее отмену задание не убивается и замок
+     * не снимает: см. {@link McpJob#stuckCancelHint}.
+     *
+     * @return задание; пусто, если такого нет
+     */
+    public Optional<McpJob> cancel(String id, String reason) {
+        Optional<McpJob> job = find(id);
+        job.ifPresent(j -> j.requestCancel(reason));
+        return job;
     }
 
     /** Задания этой инстанции EDT, новые сверху. */
@@ -149,7 +237,8 @@ public final class McpJobs {
         if (e instanceof OperationCanceledException) {
             return blank ? CANCELLED : CANCELLED + ": " + message;
         }
-        return blank ? e.getClass().getName() : message;
+        String text = blank ? e.getClass().getName() : message;
+        return EdtErrorChain.maskSecrets(EdtErrorChain.withRootCause(text, e));
     }
 
     /**
@@ -172,11 +261,14 @@ public final class McpJobs {
         Throwable failure = null;
         try {
             body.run(job.context());
-            String timeoutMessage = timeoutMessage(job, timeout);
+            // Тело вернулось после признака HUNG: итог настоящий, лимит времени в нём только пометка.
+            boolean late = job.isHung();
+            String timeoutMessage = late ? null : timeoutMessage(job, timeout);
+            if (late) job.lateNote(lateNote(timeout));
             if (timeoutMessage != null) {
                 finalStatus = JobStatus.FAILED;
                 message = timeoutMessage;
-            } else if (monitor.isCanceled()) {
+            } else if (monitor.isCanceled() && !late) {
                 finalStatus = JobStatus.CANCELLED;
                 message = "задание отменено";
             } else {
@@ -191,11 +283,13 @@ public final class McpJobs {
             }
         } catch (Throwable e) {
             failure = e;
-            String timeoutMessage = timeoutMessage(job, timeout);
+            boolean late = job.isHung() && !(e instanceof OperationCanceledException);
+            if (late) job.lateNote(lateNote(timeout));
+            String timeoutMessage = late ? null : timeoutMessage(job, timeout);
             if (timeoutMessage != null) {
                 finalStatus = JobStatus.FAILED;
                 message = timeoutMessage + ": " + describe(e);
-            } else if (monitor.isCanceled()) {
+            } else if (monitor.isCanceled() && !late) {
                 finalStatus = JobStatus.CANCELLED;
                 message = "задание отменено: " + describe(e);
             } else {
@@ -204,7 +298,7 @@ public final class McpJobs {
             }
         }
         try {
-            if (failure != null) log(job, failure, message);
+            if (failure != null) log(job, failure, message, finalStatus);
         } finally {
             try {
                 if (timer != null) timer.cancel(false);
@@ -219,8 +313,19 @@ public final class McpJobs {
     /** Сообщение о превышении лимита времени, если отмена вызвана именно им — иначе {@code null}. */
     private static String timeoutMessage(McpJob job, Duration timeout) {
         if (!TIMEOUT_REASON.equals(job.cancelReason())) return null;
-        long minutes = timeout == null ? 0 : timeout.toMinutes();
-        return "превышен лимит времени задания (" + minutes + " мин)";
+        return "превышен лимит времени задания (" + formatLimit(timeout) + "); принудительно задание не прерывается, "
+            + "тело вернулось после лимита";
+    }
+
+    private static String lateNote(Duration timeout) {
+        return "тело вернулось после лимита времени (" + formatLimit(timeout) + ") и признака HUNG; принудительно "
+            + "задание не прерывалось, итог ниже настоящий";
+    }
+
+    /** Некратный минуте лимит — в секундах: у {@code deploy_project} он от 30 с, и «0 мин» ничего бы не сказало. */
+    static String formatLimit(Duration timeout) {
+        long seconds = timeout == null ? 0 : timeout.toSeconds();
+        return seconds % 60 == 0 ? (seconds / 60) + " мин" : seconds + " с";
     }
 
     private static Runnable once(Runnable action) {
@@ -269,14 +374,20 @@ public final class McpJobs {
 
     /**
      * Сбой — {@code ERROR} со стеком. Отмена ({@link OperationCanceledException}: Progress view,
-     * лимит времени) — штатный исход: {@code INFO} с итоговым текстом задания и без стека, иначе
+     * лимит времени; или любой сбой, когда задание уже отменено) — штатный исход: {@code INFO} с итоговым текстом задания и без стека, иначе
      * каждая отмена пользователем выглядела бы в логе EDT аварией.
      */
-    private static void log(McpJob job, Throwable e, String jobMessage) {
+    private static void log(McpJob job, Throwable e, String jobMessage, JobStatus finalStatus) {
         try {
-            if (e instanceof OperationCanceledException) {
+            // Сбой на пути отмены (EDT оборвала операцию по монитору): задание отменено, в журнале это не авария.
+            if (e instanceof OperationCanceledException || finalStatus == JobStatus.CANCELLED) {
                 Platform.getLog(McpJobs.class).log(Status.info(
                     "EDT MCP: задание " + job.id() + " (" + job.tool() + ") — " + jobMessage));
+                return;
+            }
+            if (e instanceof ToolException.ConfirmationRequired) {
+                Platform.getLog(McpJobs.class).log(Status.info(
+                    "EDT MCP: задание " + job.id() + " (" + job.tool() + ") требует подтверждения"));
                 return;
             }
             Platform.getLog(McpJobs.class).log(Status.error(

@@ -147,4 +147,62 @@ public class EdtApplicationStateTest {
         String noConstructor = EdtApplicationState.query(new FakeManager(), String.class, project("Demo"), ib).error();
         assertTrue(noConstructor, noConstructor.contains("нет метода"));
     }
+
+    // ---- контекст бандла: не зависит от вызывающего класса, ленивый запуск
+
+    private static org.osgi.framework.Bundle bundle(org.osgi.framework.BundleContext first,
+                                                    org.osgi.framework.BundleContext afterStart, int[] starts,
+                                                    boolean failStart) {
+        return (org.osgi.framework.Bundle) java.lang.reflect.Proxy.newProxyInstance(
+            EdtApplicationStateTest.class.getClassLoader(), new Class<?>[] {org.osgi.framework.Bundle.class},
+            (proxy, method, args) -> {
+                switch (method.getName()) {
+                    case "getBundleContext":
+                        return starts[0] == 0 ? first : afterStart;
+                    case "start":
+                        starts[0]++;
+                        if (failStart) throw new org.osgi.framework.BundleException("нет");
+                        return null;
+                    default:
+                        return null;
+                }
+            });
+    }
+
+    private static org.osgi.framework.BundleContext context() {
+        return (org.osgi.framework.BundleContext) java.lang.reflect.Proxy.newProxyInstance(
+            EdtApplicationStateTest.class.getClassLoader(), new Class<?>[] {org.osgi.framework.BundleContext.class},
+            (proxy, method, args) -> null);
+    }
+
+    @Test
+    public void contextOfStartsInactiveBundleOnce() {
+        org.osgi.framework.BundleContext ctx = context();
+        int[] starts = new int[1];
+        assertSame(ctx, EdtApplicationState.contextOf(bundle(null, ctx, starts, false)));
+        assertEquals(1, starts[0]);
+    }
+
+    @Test
+    public void contextOfReturnsActiveContextWithoutStart() {
+        org.osgi.framework.BundleContext ctx = context();
+        int[] starts = new int[1];
+        assertSame(ctx, EdtApplicationState.contextOf(bundle(ctx, ctx, starts, false)));
+        assertEquals(0, starts[0]);
+    }
+
+    @Test
+    public void contextOfFailedStartIsNullNotException() {
+        int[] starts = new int[1];
+        assertNull(EdtApplicationState.contextOf(bundle(null, null, starts, true)));
+        assertNull(EdtApplicationState.contextOf(null));
+    }
+
+    @Test
+    public void queryOwnDoesNotDependOnCaller() {
+        // вызов — из тестового класса, чей бандл другой: контекст берётся у бандла самого EdtApplicationState,
+        // и результат — осмысленная причина или состояние, но не NPE и не «нет OSGi-контекста» от чужого бандла
+        EdtApplicationState.Result r = EdtApplicationState.queryOwn(project("Demo"), infobase("DemoIB", UUID.randomUUID()));
+        assertTrue(r.state() != null || r.error() != null);
+    }
 }

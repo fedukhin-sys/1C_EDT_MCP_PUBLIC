@@ -9,14 +9,14 @@ import java.util.Set;
 import java.util.function.Supplier;
 import org.eclipse.core.resources.IFile;
 import org.eclipse.core.resources.IProject;
-import org.eclipse.core.resources.IResource;
 import org.eclipse.core.resources.IWorkspaceRoot;
 import org.eclipse.core.resources.ResourcesPlugin;
-import org.eclipse.core.runtime.CoreException;
-import org.eclipse.core.runtime.NullProgressMonitor;
+import ru.fedukhin.edt.mcp.core.api.ToolProperty;
 import ru.fedukhin.edt.mcp.core.api.IMcpTool;
+import ru.fedukhin.edt.mcp.core.api.PostWriteMarkers;
 import ru.fedukhin.edt.mcp.core.api.ToolException;
 import ru.fedukhin.edt.mcp.tools.md.internal.MdoFileEditor;
+import ru.fedukhin.edt.mcp.tools.md.internal.BmSyncWaiter;
 
 /**
  * {@code add_register_recorder} — связывает Document как регистратор Register'а.
@@ -40,6 +40,8 @@ import ru.fedukhin.edt.mcp.tools.md.internal.MdoFileEditor;
  * <p>Идемпотентно: если связь уже есть — soft-noop (флаги в response false).
  */
 public final class AddRegisterRecorderTool implements IMcpTool {
+
+    @Override public boolean readOnly() { return false; }
 
     /** Kinds, принимаемые аргументом {@code register}. DocumentJournal — с 1.20.x. */
     private static final Map<String, String> REGISTER_FOLDER = Map.of(
@@ -87,9 +89,10 @@ public final class AddRegisterRecorderTool implements IMcpTool {
     public Map<String, Object> inputSchema() {
         Map<String, Object> str = Map.of("type", "string");
         Map<String, Object> props = new LinkedHashMap<>();
-        props.put("project",  str);
-        props.put("register", str);
-        props.put("document", str);
+        props.put("waitMarkers", PostWriteMarkers.option());
+        props.put("project",  ToolProperty.described(str, "EDT workspace project name"));
+        props.put("register", ToolProperty.described(str, "Fully qualified register name"));
+        props.put("document", ToolProperty.described(str, "Fully qualified recorder document name"));
         Map<String, Object> schema = new LinkedHashMap<>();
         schema.put("type", "object");
         schema.put("properties", props);
@@ -122,8 +125,7 @@ public final class AddRegisterRecorderTool implements IMcpTool {
         if (project == null || !project.exists() || !project.isOpen()) {
             throw new ToolException("project '" + projectName + "' not found or not open");
         }
-        try { project.refreshLocal(IResource.DEPTH_INFINITE, new NullProgressMonitor()); }
-        catch (CoreException ignored) { /* best-effort */ }
+        BmSyncWaiter.refresh(project);
 
         String regMdoPath = "src/" + regFolder + "/" + regName + "/" + regName + ".mdo";
         String docMdoPath = "src/" + DOCUMENT_FOLDER + "/" + docName + "/" + docName + ".mdo";
@@ -147,10 +149,7 @@ public final class AddRegisterRecorderTool implements IMcpTool {
             registerRecordAdded = mdoEditor.addRegisterRecord(docMdo, registerFqn);
         }
 
-        if (bmModelManager != null) {
-            try { bmModelManager.waitModelSynchronization(project); }
-            catch (Throwable ignored) { /* best-effort */ }
-        }
+        BmSyncWaiter.awaitModelOrWarnNoRefresh(bmModelManager, project);
 
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("register",            registerFqn);
@@ -159,6 +158,10 @@ public final class AddRegisterRecorderTool implements IMcpTool {
         result.put("documentMdoPath",     docMdoPath);
         result.put("recorderAdded",       recorderAdded);
         result.put("registerRecordAdded", registerRecordAdded);
+        if (Boolean.TRUE.equals(args.get("waitMarkers"))) {
+            if ("DocumentJournal".equals(regKind)) PostWriteMarkers.collect(regMdo, result);
+            else PostWriteMarkers.collect(regMdo, docMdo, result);
+        }
         return result;
     }
 

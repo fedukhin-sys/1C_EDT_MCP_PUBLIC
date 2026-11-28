@@ -17,10 +17,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.function.Supplier;
 import org.eclipse.core.resources.IProject;
-import org.osgi.framework.Bundle;
 import org.osgi.framework.BundleContext;
-import org.osgi.framework.FrameworkUtil;
-import org.osgi.framework.ServiceReference;
 import ru.fedukhin.edt.mcp.core.jobs.McpJobs;
 
 /**
@@ -129,30 +126,10 @@ public class SyncStateProbe {
             return new EdtApplicationState.Result(null, "нет OSGi-контекста бандла: " + McpJobs.describe(e));
         }
         if (context == null) return new EdtApplicationState.Result(null, "нет OSGi-контекста бандла");
-        ServiceReference<?> reference;
-        Object manager;
-        try {
-            reference = context.getServiceReference(EdtApplicationState.MANAGER);
-            if (reference == null) {
-                return new EdtApplicationState.Result(null,
-                    "сервис приложений EDT (IApplicationManager) не зарегистрирован");
-            }
-            manager = context.getService(reference);
-        } catch (RuntimeException e) {
-            return new EdtApplicationState.Result(null, "сервис приложений EDT недоступен: " + McpJobs.describe(e));
-        }
-        try {
-            return EdtApplicationState.query(manager, infobaseApplicationClass(context), configuration, infobase);
-        } finally {
-            if (manager != null) {
-                try {
-                    context.ungetService(reference);
-                } catch (RuntimeException e) {
-                    // бандл уже остановлен — освобождать нечего
-                }
-            }
-        }
+        return EdtApplicationState.queryFromContext(context, configuration, infobase);
     }
+
+    public Boolean flowActive(InfobaseReference infobase) { return syncV2.flowActive(infobase); }
 
     /** Текущие подписи ресурсов проекта — путь → подпись ({@code getEffectiveResourceMetadata}); иначе причина. */
     public record Current(Map<String, byte[]> files, String failure) {}
@@ -188,25 +165,7 @@ public class SyncStateProbe {
         return syncV2.readSnapshot(configuration, infobase, extensionProjects, true);
     }
 
-    /**
-     * Внутренний класс приложения-базы — загрузчиком бандла {@link EdtApplicationState#INFOBASES_BUNDLE}: пакет не
-     * экспортируется. Нет бандла или класса — {@code null}, чего не хватает, скажет {@link EdtApplicationState#query}.
-     */
-    private static Class<?> infobaseApplicationClass(BundleContext context) {
-        try {
-            for (Bundle bundle : context.getBundles()) {
-                if (EdtApplicationState.INFOBASES_BUNDLE.equals(bundle.getSymbolicName())) {
-                    return bundle.loadClass(EdtApplicationState.INFOBASE_APPLICATION);
-                }
-            }
-        } catch (ClassNotFoundException | RuntimeException | LinkageError e) {
-            // класса нет в этой версии EDT
-        }
-        return null;
-    }
-
     private static BundleContext ownContext() {
-        Bundle bundle = FrameworkUtil.getBundle(SyncStateProbe.class);
-        return bundle == null ? null : bundle.getBundleContext();
+        return EdtApplicationState.ownContext();
     }
 }

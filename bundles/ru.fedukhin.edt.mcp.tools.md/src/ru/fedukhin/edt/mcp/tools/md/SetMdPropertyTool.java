@@ -1,6 +1,8 @@
 package ru.fedukhin.edt.mcp.tools.md;
 
 import com._1c.g5.v8.bm.core.IBmObject;
+import com._1c.g5.v8.dt.core.platform.IResourceLookup;
+import org.eclipse.core.resources.IFile;
 import com._1c.g5.v8.bm.integration.IBmSingleNamespaceTask;
 import jakarta.inject.Inject;
 import java.util.LinkedHashMap;
@@ -11,9 +13,14 @@ import org.eclipse.core.resources.IProject;
 import org.eclipse.core.resources.IWorkspaceRoot;
 import org.eclipse.core.resources.ResourcesPlugin;
 import org.eclipse.emf.ecore.EObject;
+import ru.fedukhin.edt.mcp.core.api.ToolProperty;
 import ru.fedukhin.edt.mcp.core.api.IMcpTool;
+import ru.fedukhin.edt.mcp.core.api.PostWriteMarkers;
+import ru.fedukhin.edt.mcp.tools.md.internal.MdObjectRegistry;
 import ru.fedukhin.edt.mcp.core.api.ToolException;
+import ru.fedukhin.edt.mcp.core.api.ToolWarnings;
 import ru.fedukhin.edt.mcp.tools.md.internal.BmPersistentExecutor;
+import ru.fedukhin.edt.mcp.tools.md.internal.BmReadiness;
 import ru.fedukhin.edt.mcp.tools.md.internal.MdObjectLocator;
 import ru.fedukhin.edt.mcp.tools.md.internal.PropertyAccessor;
 
@@ -27,21 +34,31 @@ import ru.fedukhin.edt.mcp.tools.md.internal.PropertyAccessor;
  */
 public final class SetMdPropertyTool implements IMcpTool {
 
+    @Override public boolean destructive() { return true; }
+
     private final Supplier<IWorkspaceRoot> rootSupplier;
     private final BmPersistentExecutor    executor;
     private final MdObjectLocator         locator;
     private final PropertyAccessor        accessor;
 
+    private final IResourceLookup resources;
+
     @Inject
     public SetMdPropertyTool(BmPersistentExecutor executor, MdObjectLocator locator,
-                             PropertyAccessor accessor) {
-        this(() -> ResourcesPlugin.getWorkspace().getRoot(), executor, locator, accessor);
+                             PropertyAccessor accessor, IResourceLookup resources) {
+        this(() -> ResourcesPlugin.getWorkspace().getRoot(), executor, locator, accessor, resources);
     }
 
     /** Test seam. */
     public SetMdPropertyTool(Supplier<IWorkspaceRoot> rootSupplier,
                              BmPersistentExecutor executor, MdObjectLocator locator,
                              PropertyAccessor accessor) {
+        this(rootSupplier, executor, locator, accessor, null);
+    }
+
+    private SetMdPropertyTool(Supplier<IWorkspaceRoot> rootSupplier, BmPersistentExecutor executor,
+                              MdObjectLocator locator, PropertyAccessor accessor, IResourceLookup resources) {
+        this.resources = resources;
         this.rootSupplier   = rootSupplier;
         this.executor       = executor;
         this.locator        = locator;
@@ -50,20 +67,19 @@ public final class SetMdPropertyTool implements IMcpTool {
 
     @Override public String name()        { return "set_md_property"; }
     @Override public String description() {
-        return "Set a property on an MdObject or its attribute. Whitelisted: synonym/comment "
-             + "(any), CommonModule flags, writeMode (InformationRegister), defaultForm "
-             + "(value = form FQN), task (BusinessProcess; value = 'Task.X' FQN).";
+        return "Set metadata scalar or enum properties (also Configuration), synonym, defaultForm or BusinessProcess.task by FQN.";
     }
 
     @Override
     public Map<String, Object> inputSchema() {
         Map<String, Object> strType = Map.of("type", "string");
         Map<String, Object> props = new LinkedHashMap<>();
-        props.put("project",  strType);
-        props.put("fqn",      strType);
-        props.put("path",     strType);
-        props.put("property", strType);
-        props.put("value",    Map.of());
+        props.put("waitMarkers", PostWriteMarkers.option());
+        props.put("project",  ToolProperty.described(strType, "EDT workspace project name"));
+        props.put("fqn",      ToolProperty.described(strType, "Fully qualified metadata name"));
+        props.put("path",     ToolProperty.described(strType, "Optional child path in Collection/Name form, e.g. Attributes/Code"));
+        props.put("property", ToolProperty.described(strType, "Metadata property name"));
+        props.put("value",    ToolProperty.described(Map.of(), "Value to assign"));
         Map<String, Object> schema = new LinkedHashMap<>();
         schema.put("type", "object");
         schema.put("properties", props);
@@ -81,20 +97,31 @@ public final class SetMdPropertyTool implements IMcpTool {
         Object value       = args.get("value");
 
         int dot = fqn.indexOf('.');
-        if (dot <= 0) {
+        boolean root = "Configuration".equals(fqn);
+        if (!root && dot <= 0) {
             throw new ToolException("fqn '" + fqn + "' must be in form Kind.Name");
         }
-        String kind = fqn.substring(0, dot);
+        String kind = root ? "Configuration" : fqn.substring(0, dot);
 
         IProject project = rootSupplier.get().getProject(projectName);
         if (!project.exists() || !project.isOpen()) {
             throw new ToolException("project '" + projectName + "' not found or not open");
         }
 
-        Throwable[] err = new Throwable[1];
+        executor.requireEditable(project, fqn);
 
+        boolean waitMarkers = Boolean.TRUE.equals(args.get("waitMarkers"));
+        IFile[] markerFile = new IFile[1];
+        Throwable[] err = new Throwable[1];
+        // Предупреждение собирается в задаче (поток BM), а отдаётся с потока вызова: ToolWarnings чужой поток теряет.
+        String[] adoptedWarning = new String[1];
+        // Задача может идти на другом потоке BM: флаг обязан быть виден вызывающему.
+        java.util.concurrent.atomic.AtomicBoolean started = new java.util.concurrent.atomic.AtomicBoolean();
+
+        try {
         executor.execute(project, "MCP set_md_property " + fqn + "/" + property,
             (IBmSingleNamespaceTask<Void>) txn -> {
+                started.set(true);
                 try {
                     IBmObject bmObj = locator.findTop(txn, fqn, projectName);
                     EObject parent = (EObject) bmObj;
@@ -137,6 +164,9 @@ public final class SetMdPropertyTool implements IMcpTool {
                         target = found;
                     }
 
+                    if (waitMarkers && resources != null && !root && MdObjectRegistry.folderName(kind) == null) {
+                        markerFile[0] = resources.getPlatformResource(parent);
+                    }
                     Object effectiveValue = value;
                     if ("task".equals(property) && path == null) {
                         // 1.20.x: задача бизнес-процесса — резолвим Task.X до EObject,
@@ -163,21 +193,58 @@ public final class SetMdPropertyTool implements IMcpTool {
                         }
                         effectiveValue = resolveFormByFqn(txn, formFqn, projectName);
                     }
+                    adoptedWarning[0] = checkAdopted(target, property, fqn);
                     accessor.set(target, targetKind, project, property, effectiveValue);
                 } catch (ToolException te) {
                     err[0] = te;
                 }
                 return null;
             });
+        } catch (RuntimeException e) {
+            ToolException refusal = BmReadiness.refusal(projectName, e, started.get());
+            if (refusal != null) throw refusal;
+            throw e;
+        }
 
         if (err[0] instanceof ToolException te) throw te;
+        ToolWarnings.add(adoptedWarning[0]);
 
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("fqn",      fqn);
         if (path != null) result.put("path", path);
         result.put("property", property);
         result.put("value",    value);
+        if (waitMarkers) {
+            String folder = MdObjectRegistry.folderName(kind);
+            String name = fqn.substring(dot + 1);
+            var file = root ? project.getFile("src/Configuration/Configuration.mdo") : folder == null ? markerFile[0] : project.getFile("src/" + folder + "/" + name + "/" + name + ".mdo");
+            PostWriteMarkers.collect(file, result);
+        }
         return result;
+    }
+
+    /** Свойства, которые у заимствованного объекта подтверждённо теряются при выгрузке (A31: {@code synonym}). */
+    private static final java.util.Set<String> ADOPTED_LOST = java.util.Set.of("synonym");
+
+    /**
+     * У заимствованного объекта родные свойства задаёт основная конфигурация: запись через модель проходит, а
+     * форматтер EDT выбрасывает её при выгрузке, и ответ «успех» был бы ложью (A31, {@code synonym} подтверждён).
+     * Отказ до записи с перечнем того, что можно менять.
+     */
+    public static String checkAdopted(EObject target, String property, String fqn) throws ToolException {
+        if (target instanceof com._1c.g5.v8.dt.metadata.mdclass.MdObject md
+                && md.getObjectBelonging() == com._1c.g5.v8.dt.metadata.mdclass.ObjectBelonging.ADOPTED) {
+            if (PropertyAccessor.isOwnExtensionProperty(target, property)) return null;
+            if (ADOPTED_LOST.contains(property)) {
+                throw new ToolException("'" + fqn + "' is adopted from the main configuration: its property '" + property
+                    + "' is defined there, and the EDT formatter drops a value written here on export (confirmed). "
+                    + "Change '" + property + "' in the main configuration. Nothing was written");
+            }
+            return "adopted object '" + fqn + "': check property '" + property + "' after export - "
+                    + "the formatter may drop values of properties defined in the main configuration "
+                    + "(synonym is confirmed lost, comment is confirmed kept)";
+        }
+        return null;
     }
 
     /**

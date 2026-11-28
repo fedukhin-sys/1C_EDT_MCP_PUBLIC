@@ -1,20 +1,21 @@
 package ru.fedukhin.edt.mcp.tools.md;
 
 import jakarta.inject.Inject;
+import ru.fedukhin.edt.mcp.core.api.ToolProperty;
+import ru.fedukhin.edt.mcp.tools.md.internal.MdFqnResolver;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Supplier;
 import org.eclipse.core.resources.IFile;
 import org.eclipse.core.resources.IProject;
-import org.eclipse.core.resources.IResource;
 import org.eclipse.core.resources.IWorkspaceRoot;
 import org.eclipse.core.resources.ResourcesPlugin;
-import org.eclipse.core.runtime.CoreException;
-import org.eclipse.core.runtime.NullProgressMonitor;
 import ru.fedukhin.edt.mcp.core.api.IMcpTool;
+import ru.fedukhin.edt.mcp.core.api.PostWriteMarkers;
 import ru.fedukhin.edt.mcp.core.api.ToolException;
 import ru.fedukhin.edt.mcp.tools.md.internal.DcsFileEditor;
+import ru.fedukhin.edt.mcp.tools.md.internal.BmSyncWaiter;
 
 /**
  * {@code add_dcs_parameter} — Stage 8f sub-tool: добавить {@code <parameter>} в .dcs.
@@ -22,8 +23,9 @@ import ru.fedukhin.edt.mcp.tools.md.internal.DcsFileEditor;
  * <p>Args: {@code { project, reportFqn, templateName?, parameterName, valueType?, title? }}.
  * <ul>
  *   <li>{@code valueType} — XSD-имя ({@code xs:boolean}/{@code xs:string}/{@code xs:dateTime}/
- *       {@code xs:decimal}) или 1С-тип (например {@code v8:CatalogRef.X}). Если пропущен —
- *       параметр untyped (xsi:nil="true").</li>
+ *       {@code xs:decimal}), {@code Date}/{@code DateTime} (пишутся как {@code xs:dateTime} с
+ *       {@code DateQualifiers}) или ссылочный тип конфигурации ({@code CatalogRef.X}; пишется как
+ *       {@code d4p1:CatalogRef.X} с {@code xmlns:d4p1}). Если пропущен — параметр untyped.</li>
  * </ul>
  *
  * <p>Result: {@code { reportFqn, templateName, dcsPath, parameterName, added }}.
@@ -31,6 +33,8 @@ import ru.fedukhin.edt.mcp.tools.md.internal.DcsFileEditor;
  * <p>Идемпотентно: параметр с таким именем не дублируется.
  */
 public final class AddDcsParameterTool implements IMcpTool {
+
+    @Override public boolean readOnly() { return false; }
 
     private final Supplier<IWorkspaceRoot> rootSupplier;
     private final DcsFileEditor           editor;
@@ -47,21 +51,23 @@ public final class AddDcsParameterTool implements IMcpTool {
 
     @Override public String name()        { return "add_dcs_parameter"; }
     @Override public String description() {
-        return "Stage 8f: append a <parameter> to Template.dcs. Args: reportFqn='Report.X', "
-             + "templateName (default 'ОсновнаяСхема'), parameterName, valueType (XSD/v8 type, "
-             + "optional), title (optional). Idempotent on parameterName.";
+        return "Append a <parameter> to Template.dcs. Args: reportFqn (Report/ExternalReport), "
+             + "templateName (default 'ОсновнаяСхема'), parameterName, valueType (xs:string/xs:decimal/"
+             + "xs:boolean, Date/DateTime -> xs:dateTime, v8:StandardPeriod, or a config ref type like "
+             + "CatalogRef.X), title (optional). Idempotent on parameterName.";
     }
 
     @Override
     public Map<String, Object> inputSchema() {
         Map<String, Object> str = Map.of("type", "string");
         Map<String, Object> props = new LinkedHashMap<>();
-        props.put("project",       str);
-        props.put("reportFqn",     str);
-        props.put("templateName",  str);
-        props.put("parameterName", str);
-        props.put("valueType",     str);
-        props.put("title",         str);
+        props.put("waitMarkers", PostWriteMarkers.option());
+        props.put("project",       ToolProperty.described(str, "EDT workspace project name"));
+        props.put("reportFqn",     ToolProperty.described(str, "Fully qualified report or external report name"));
+        props.put("templateName",  ToolProperty.described(str, "Metadata template name"));
+        props.put("parameterName", ToolProperty.described(str, "DCS parameter name"));
+        props.put("valueType",     ToolProperty.described(str, "1C value type"));
+        props.put("title",         ToolProperty.described(str, "Display title"));
         Map<String, Object> schema = new LinkedHashMap<>();
         schema.put("type", "object");
         schema.put("properties", props);
@@ -80,22 +86,17 @@ public final class AddDcsParameterTool implements IMcpTool {
         String templateName  = args.get("templateName") instanceof String n && !n.isEmpty()
                 ? n : "ОсновнаяСхема";
 
-        if (!reportFqn.startsWith("Report.")) {
-            throw new ToolException("reportFqn must be 'Report.<Name>', got: " + reportFqn);
-        }
-        String reportName = reportFqn.substring("Report.".length());
-
+        var report = MdFqnResolver.report(reportFqn, templateName);
         IProject project = rootSupplier.get().getProject(projectName);
         if (project == null || !project.exists() || !project.isOpen()) {
             throw new ToolException("project '" + projectName + "' not found or not open");
         }
-        try { project.refreshLocal(IResource.DEPTH_INFINITE, new NullProgressMonitor()); }
-        catch (CoreException ignored) { /* best-effort */ }
+        BmSyncWaiter.refresh(project);
 
-        String dcsRel = "src/Reports/" + reportName + "/Templates/" + templateName + "/Template.dcs";
+        String dcsRel = MdFqnResolver.portable(report.dcsPath());
         IFile dcsFile = project.getFile(dcsRel);
         if (!dcsFile.exists()) {
-            throw new ToolException("Template.dcs not found at " + dcsRel);
+            throw AddDcsCalculatedFieldTool.templateNotFound(dcsRel, templateName);
         }
 
         boolean added = editor.addParameter(dcsFile, parameterName, valueType, title);
@@ -106,6 +107,7 @@ public final class AddDcsParameterTool implements IMcpTool {
         result.put("dcsPath",       dcsRel);
         result.put("parameterName", parameterName);
         result.put("added",         added);
+        if (Boolean.TRUE.equals(args.get("waitMarkers"))) PostWriteMarkers.collect(dcsFile, result);
         return result;
     }
 

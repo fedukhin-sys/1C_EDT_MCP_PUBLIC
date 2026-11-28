@@ -12,6 +12,8 @@ import ru.fedukhin.edt.mcp.core.privacy.PiiCatalog;
  */
 public final class GetPiiCatalogTool implements IMcpTool {
 
+    @Override public boolean readOnly() { return true; }
+
     private final CatalogStore store;
 
     @Inject

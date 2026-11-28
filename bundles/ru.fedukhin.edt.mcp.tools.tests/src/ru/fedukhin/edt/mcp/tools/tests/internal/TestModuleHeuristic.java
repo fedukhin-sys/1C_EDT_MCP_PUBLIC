@@ -6,8 +6,8 @@ import java.util.regex.Pattern;
 @Singleton
 public class TestModuleHeuristic {
 
-    private static final Pattern RU_PROC = Pattern.compile("(?im)^\\s*Процедура\\s+ИсполняемыеСценарии\\s*\\(");
-    private static final Pattern EN_PROC = Pattern.compile("(?im)^\\s*Procedure\\s+ExecutableScenarios\\s*\\(");
+    private static final Pattern RU_PROC = Pattern.compile("(?imU)^\\s*Процедура\\s+ИсполняемыеСценарии\\s*\\(");
+    private static final Pattern EN_PROC = Pattern.compile("(?imU)^\\s*Procedure\\s+ExecutableScenarios\\s*\\(");
 
     /** Returns "ru" / "en" / null based on module name and content. */
     public String detectLanguage(String moduleName, String moduleText) {

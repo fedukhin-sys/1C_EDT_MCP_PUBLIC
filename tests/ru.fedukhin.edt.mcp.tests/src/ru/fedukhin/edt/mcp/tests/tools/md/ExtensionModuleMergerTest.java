@@ -13,7 +13,7 @@ import ru.fedukhin.edt.mcp.tools.md.internal.ExtensionModuleMerger.Result;
 public class ExtensionModuleMergerTest {
 
     @Test
-    public void appendToEmptyModule() {
+    public void appendToEmptyModule() throws Exception {
         Result r = ExtensionModuleMerger.merge("", procSource("Расш1_ПриЗаписи_После", "  // A"));
         assertEquals(Action.APPENDED, r.action());
         assertEquals("Расш1_ПриЗаписи_После", r.procName());
@@ -23,7 +23,7 @@ public class ExtensionModuleMergerTest {
     }
 
     @Test
-    public void appendsNewProcedureWhenNoDuplicate() {
+    public void appendsNewProcedureWhenNoDuplicate() throws Exception {
         String existing = procSource("Расш1_ПриЗаписи_Перед", "  // before");
         Result r = ExtensionModuleMerger.merge(existing, procSource("Расш1_ПриЗаписи_После", "  // after"));
         assertEquals(Action.APPENDED, r.action());
@@ -35,7 +35,7 @@ public class ExtensionModuleMergerTest {
     }
 
     @Test
-    public void mergesBodyWhenProcedureNameAlreadyExists() {
+    public void mergesBodyWhenProcedureNameAlreadyExists() throws Exception {
         String existing = procSource("Расш1_ПриЗаписи_После", "  // body1");
         Result r = ExtensionModuleMerger.merge(existing, procSource("Расш1_ПриЗаписи_После", "  // body2"));
         assertEquals(Action.MERGED, r.action());
@@ -60,7 +60,7 @@ public class ExtensionModuleMergerTest {
     }
 
     @Test
-    public void mergesFunctionsToo() {
+    public void mergesFunctionsToo() throws Exception {
         String existing = "&Перед(\"X\")\nФункция Расш1_X_Перед() Экспорт\n  Возврат 1;\nКонецФункции\n";
         String newSrc = "&Перед(\"X\")\nФункция Расш1_X_Перед() Экспорт\n  Возврат 2;\nКонецФункции\n";
         Result r = ExtensionModuleMerger.merge(existing, newSrc);
@@ -73,7 +73,7 @@ public class ExtensionModuleMergerTest {
     }
 
     @Test
-    public void differentProcedureNamesNotMerged() {
+    public void differentProcedureNamesNotMerged() throws Exception {
         // Не должно ложно срабатывать для процедур с разными именами но одной базовой
         String existing = procSource("Расш1_ПриЗаписи_Перед", "  // before");
         String newSrc   = procSource("Расш2_ПриЗаписи_Перед", "  // also before, second ext");
@@ -84,7 +84,7 @@ public class ExtensionModuleMergerTest {
     }
 
     @Test
-    public void sourceWithoutProcedure_appended() {
+    public void sourceWithoutProcedure_appended() throws Exception {
         // Например, юзер передал только аннотацию без Процедура — приложение
         // лежит на нём, мы просто append.
         Result r = ExtensionModuleMerger.merge("// existing\n", "// just a comment\n");
@@ -95,7 +95,7 @@ public class ExtensionModuleMergerTest {
     }
 
     @Test
-    public void emptyNewSource_returnsTrimmedExisting() {
+    public void emptyNewSource_returnsTrimmedExisting() throws Exception {
         Result r = ExtensionModuleMerger.merge("// keep\n\n\n", "");
         assertEquals(Action.APPENDED, r.action());
         assertEquals("// keep", r.text());
@@ -106,5 +106,44 @@ public class ExtensionModuleMergerTest {
                 + "Процедура " + procName + "(Отказ)\n"
                 + bodyLine + "\n"
                 + "КонецПроцедуры\n";
+    }
+
+    @Test
+    public void mergesIntoUpperCaseAndLowerCaseCyrillicKeywords() throws Exception {
+        String existing = "&После(\"ПриЗаписи\")\nПРОЦЕДУРА Расш1_А(Отказ)\n  // body1\nКОНЕЦПРОЦЕДУРЫ\n";
+        Result r = ExtensionModuleMerger.merge(existing, procSource("Расш1_А", "  // body2"));
+        assertEquals(Action.MERGED, r.action());
+        existing = "&После(\"ПриЗаписи\")\nпроцедура Расш1_А(Отказ)\n  // body1\nконецпроцедуры\n";
+        r = ExtensionModuleMerger.merge(existing, procSource("Расш1_А", "  // body2"));
+        assertEquals(Action.MERGED, r.action());
+        assertTrue(r.text().contains("// body2"));
+    }
+
+    @Test
+    public void endKeywordWithSuffixIsNotAnEnd() throws Exception {
+        String existing = "Процедура Расш1_А(Отказ)\n  // body1\nКонецПроцедурыХ\n";
+        assertThrows(ru.fedukhin.edt.mcp.core.api.ToolException.class,
+                () -> ExtensionModuleMerger.merge(existing, procSource("Расш1_А", "  // body2")));
+    }
+    @Test public void multilineHeaderIsNotInjectedIntoBody() throws Exception {
+        String original = "&After(\"Run\")\nProcedure Ext(A,\n B = \"),\")\nMessage(A);\nEndProcedure";
+        String merged = ExtensionModuleMerger.merge(original, original.replace("Message(A)", "Message(B)")).text();
+        assertEquals(merged, merged.indexOf(" B = "), merged.lastIndexOf(" B = "));
+        assertTrue(merged.contains("Message(B)"));
+    }
+
+    @Test public void differentTargetOrParameterNameRefused() {
+        String old = procSource("Тест", " // старый");
+        for (String next : new String[] { old.replace("ПриЗаписи", "ПередЗаписью"), old.replace("Отказ", "Другой") }) {
+            assertThrows(ru.fedukhin.edt.mcp.core.api.ToolException.class, () -> ExtensionModuleMerger.merge(old, next));
+        }
+    }
+    @Test public void differentCompilationBranchesAreNotMerged() throws Exception {
+        String source = procSource("Тест", " // вставка");
+        String guarded = "#Если Сервер Тогда\n" + source + "#КонецЕсли\n";
+        assertThrows(ru.fedukhin.edt.mcp.core.api.ToolException.class, () -> ExtensionModuleMerger.merge(source, guarded));
+        assertThrows(ru.fedukhin.edt.mcp.core.api.ToolException.class, () ->
+                ExtensionModuleMerger.merge(guarded, guarded.replace("Сервер", "Клиент")));
+        assertEquals(Action.MERGED, ExtensionModuleMerger.merge(guarded, guarded).action());
     }
 }

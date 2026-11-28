@@ -58,6 +58,17 @@ public class ListProjectFilesToolTest {
         assertEquals("folder", result.get(1).get("type"));
         assertEquals("src/Module.bsl", result.get(2).get("path"));
         assertEquals("file", result.get(2).get("type"));
+        ru.fedukhin.edt.mcp.core.api.IMcpTool tool = new ListProjectFilesTool(() -> root);
+        args.put("offset", 1);
+        args.put("limit", 1);
+        var page = (Map<?, ?>) tool.call(args);
+        assertEquals(List.of(result.get(1)), page.get("files"));
+        assertEquals(2, page.get("nextOffset"));
+        assertEquals(3, page.get("total"));
+        args.put("offset", Integer.MAX_VALUE);
+        page = (Map<?, ?>) tool.call(args);
+        assertEquals(List.of(), page.get("files"));
+        assertEquals(null, page.get("nextOffset"));
     }
 
     @Test

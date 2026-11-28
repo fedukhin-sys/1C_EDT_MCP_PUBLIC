@@ -6,7 +6,9 @@ import jakarta.inject.Singleton;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.util.List;
+import java.util.concurrent.Callable;
 import javax.xml.parsers.DocumentBuilder;
 import javax.xml.parsers.DocumentBuilderFactory;
 import javax.xml.parsers.ParserConfigurationException;
@@ -48,10 +50,17 @@ import ru.fedukhin.edt.mcp.core.api.ToolException;
 public class DcsFileEditor {
 
     private final IBmModelManager bmModelManager;
+    private final EditGate gate;
 
     @Inject
     public DcsFileEditor(IBmModelManager bmModelManager) {
+        this(bmModelManager, bmModelManager == null ? null : EditGate.forModel(bmModelManager));
+    }
+
+    /** Test seam. */
+    public DcsFileEditor(IBmModelManager bmModelManager, EditGate gate) {
         this.bmModelManager = bmModelManager;
+        this.gate = gate;
     }
 
     /** Test seam. */
@@ -76,10 +85,12 @@ public class DcsFileEditor {
         if (dataSetName == null || dataSetName.isEmpty()) {
             throw new ToolException("dataSetName required");
         }
-        Document doc = load(dcsFile);
-        boolean changed = applyAddDataSetQuery(doc, dataSetName, dataSource, query);
-        if (changed) save(dcsFile, doc);
-        return changed;
+        return edit(dcsFile, () -> {
+            Document doc = load(dcsFile);
+            boolean changed = applyAddDataSetQuery(doc, dataSetName, dataSource, query);
+            if (changed) save(dcsFile, doc);
+            return changed;
+        });
     }
 
     /** Pure-DOM helper для {@link #addDataSetQuery}; тестируется без живого IFile. */
@@ -88,8 +99,10 @@ public class DcsFileEditor {
         Element root = doc.getDocumentElement();
         if (root == null) throw new ToolException("empty .dcs document");
 
-        // Dup check
-        if (findChildByNameTag(root, "dataSet", dataSetName) != null) {
+        // Dup check. Пустой скелетный набор повтором не считается: запрос с именем НаборДанных1
+        // заменяет скелет (иначе added=false и в схеме остаётся пустой набор-объект).
+        Element skeletonSet = emptySkeletonDataSet(root);
+        if (skeletonSet == null && findChildByNameTag(root, "dataSet", dataSetName) != null) {
             return false;
         }
 
@@ -112,15 +125,70 @@ public class DcsFileEditor {
         appendText(doc, dataSet, "dataSource", dsName);
         appendText(doc, dataSet, "query", query != null ? query : "");
 
-        // Insert before first <settingsVariant>/<parameter>/<calculatedField>/<totalField>,
-        // иначе после последнего <dataSet>, иначе после <dataSource>, иначе append.
-        Node anchor = firstChildByTag(root, "settingsVariant");
-        if (anchor == null) anchor = firstChildByTag(root, "parameter");
+        // Пустой скелетный набор, оставшийся от create_data_composition_schema, заменяется
+        // первым настоящим набором (dcs.2); чужой или непустой набор не трогаем.
+        if (skeletonSet != null) {
+            root.replaceChild(dataSet, skeletonSet);
+            return true;
+        }
+
+        // Корпус: dataSet идут подряд, сразу за ними dataSetLink, затем остальное (dcs.3).
+        // Новый набор встаёт сразу после последнего dataSet, иначе после последнего dataSource,
+        // иначе перед первым из остальных корневых элементов, иначе в конец.
+        Element after = lastChildByTag(root, "dataSet");
+        if (after == null) after = lastChildByTag(root, "dataSource");
+        if (after != null) {
+            root.insertBefore(dataSet, after.getNextSibling());
+            return true;
+        }
+        Node anchor = firstChildByTag(root, "dataSetLink");
         if (anchor == null) anchor = firstChildByTag(root, "calculatedField");
         if (anchor == null) anchor = firstChildByTag(root, "totalField");
+        if (anchor == null) anchor = firstChildByTag(root, "parameter");
+        if (anchor == null) anchor = firstChildByTag(root, "settingsVariant");
         if (anchor != null) root.insertBefore(dataSet, anchor);
         else                root.appendChild(dataSet);
         return true;
+    }
+
+    /** Имя набора, который кладёт {@code create_data_composition_schema}. */
+    private static final String SKELETON_DATASET_NAME = "НаборДанных1";
+
+    /**
+     * Пустой скелетный {@code DataSetObject НаборДанных1}: единственный набор схемы, у которого есть
+     * только {@code name}, {@code dataSource}, {@code objectName} (оба имени равны скелетному) и на
+     * которого не ссылается ни одна связь наборов. Иначе {@code null}.
+     */
+    private static Element emptySkeletonDataSet(Element root) {
+        Element only = null;
+        NodeList kids = root.getChildNodes();
+        for (int i = 0; i < kids.getLength(); i++) {
+            Node k = kids.item(i);
+            if (k.getNodeType() != Node.ELEMENT_NODE || !"dataSet".equals(k.getNodeName())) continue;
+            if (only != null) return null;
+            only = (Element) k;
+        }
+        if (only == null) return null;
+        if (!"DataSetObject".equals(only.getAttribute("xsi:type"))) return null;
+        if (!SKELETON_DATASET_NAME.equals(childText(only, "name"))) return null;
+        if (!SKELETON_DATASET_NAME.equals(childText(only, "objectName"))) return null;
+        NodeList own = only.getChildNodes();
+        for (int i = 0; i < own.getLength(); i++) {
+            Node k = own.item(i);
+            if (k.getNodeType() != Node.ELEMENT_NODE) continue;
+            String n = k.getNodeName();
+            if (!"name".equals(n) && !"dataSource".equals(n) && !"objectName".equals(n)) return null;
+        }
+        for (int i = 0; i < kids.getLength(); i++) {
+            Node k = kids.item(i);
+            if (k.getNodeType() != Node.ELEMENT_NODE || !"dataSetLink".equals(k.getNodeName())) continue;
+            Element link = (Element) k;
+            if (SKELETON_DATASET_NAME.equals(childText(link, "sourceDataSet"))
+                    || SKELETON_DATASET_NAME.equals(childText(link, "destinationDataSet"))) {
+                return null;
+            }
+        }
+        return only;
     }
 
     /**
@@ -145,10 +213,12 @@ public class DcsFileEditor {
         if (fieldName == null || fieldName.isEmpty()) {
             throw new ToolException("fieldName required");
         }
-        Document doc = load(dcsFile);
-        boolean changed = applyAddDataSetField(doc, dataSetName, fieldName, title);
-        if (changed) save(dcsFile, doc);
-        return changed;
+        return edit(dcsFile, () -> {
+            Document doc = load(dcsFile);
+            boolean changed = applyAddDataSetField(doc, dataSetName, fieldName, title);
+            if (changed) save(dcsFile, doc);
+            return changed;
+        });
     }
 
     /** Pure-DOM helper для {@link #addDataSetField}. */
@@ -207,10 +277,12 @@ public class DcsFileEditor {
         if (parameterName == null || parameterName.isEmpty()) {
             throw new ToolException("parameterName required");
         }
-        Document doc = load(dcsFile);
-        boolean changed = applyAddParameter(doc, parameterName, valueType, title);
-        if (changed) save(dcsFile, doc);
-        return changed;
+        return edit(dcsFile, () -> {
+            Document doc = load(dcsFile);
+            boolean changed = applyAddParameter(doc, parameterName, valueType, title);
+            if (changed) save(dcsFile, doc);
+            return changed;
+        });
     }
 
     /** Pure-DOM helper для {@link #addParameter}. */
@@ -230,11 +302,7 @@ public class DcsFileEditor {
             param.appendChild(buildTitle(doc, title));
         }
         if (valueType != null && !valueType.isEmpty()) {
-            Element vt = doc.createElement("valueType");
-            Element t  = doc.createElement("v8:Type");
-            t.setTextContent(valueType);
-            vt.appendChild(t);
-            param.appendChild(vt);
+            param.appendChild(buildParameterValueType(doc, valueType));
         }
         Element nil = doc.createElement("value");
         nil.setAttribute("xsi:nil", "true");
@@ -247,6 +315,36 @@ public class DcsFileEditor {
         if (anchor != null) root.insertBefore(param, anchor);
         else                root.appendChild(param);
         return true;
+    }
+
+    private static final String D4P1_NS = "http://v8.1c.ru/8.1/data/enterprise/current-config";
+
+    /**
+     * {@code <valueType>} параметра в виде реальных схем (dcs.1): {@code Date}/{@code DateTime} пишутся
+     * как {@code xs:dateTime} с {@code DateQualifiers} (явный {@code xs:dateTime} - как {@code DateTime}); ссылочный тип конфигурации (в имени есть точка,
+     * любой префикс {@code v8:}/{@code d4p1:} отбрасывается) как {@code d4p1:Вид.Имя} с объявлением
+     * {@code xmlns:d4p1} на самом {@code <v8:Type>}; остальное ({@code xs:*}, {@code v8:StandardPeriod})
+     * как есть.
+     */
+    private static Element buildParameterValueType(Document doc, String valueType) {
+        String raw = valueType.trim();
+        Element vt = doc.createElement("valueType");
+        Element t = doc.createElement("v8:Type");
+        vt.appendChild(t);
+        if ("Date".equalsIgnoreCase(raw) || "DateTime".equalsIgnoreCase(raw)
+                || "xs:dateTime".equals(raw)) {
+            t.setTextContent("xs:dateTime");
+            Element q = doc.createElement("v8:DateQualifiers");
+            appendText(doc, q, "v8:DateFractions", "Date".equalsIgnoreCase(raw) ? "Date" : "DateTime");
+            vt.appendChild(q);
+        } else if (raw.indexOf('.') >= 0) {
+            int colon = raw.indexOf(':');
+            t.setAttribute("xmlns:d4p1", D4P1_NS);
+            t.setTextContent("d4p1:" + (colon >= 0 ? raw.substring(colon + 1) : raw));
+        } else {
+            t.setTextContent(raw);
+        }
+        return vt;
     }
 
     /**
@@ -266,10 +364,12 @@ public class DcsFileEditor {
         if (newQuery == null) {
             throw new ToolException("query required (use empty string for empty query)");
         }
-        Document doc = load(dcsFile);
-        boolean changed = applySetDataSetQuery(doc, dataSetName, newQuery);
-        if (changed) save(dcsFile, doc);
-        return changed;
+        return edit(dcsFile, () -> {
+            Document doc = load(dcsFile);
+            boolean changed = applySetDataSetQuery(doc, dataSetName, newQuery);
+            if (changed) save(dcsFile, doc);
+            return changed;
+        });
     }
 
     /** Pure-DOM helper для {@link #setDataSetQuery}. */
@@ -315,10 +415,12 @@ public class DcsFileEditor {
         if (expression == null) {
             throw new ToolException("expression required");
         }
-        Document doc = load(dcsFile);
-        boolean changed = applyAddCalculatedField(doc, dataPath, expression, title);
-        if (changed) save(dcsFile, doc);
-        return changed;
+        return edit(dcsFile, () -> {
+            Document doc = load(dcsFile);
+            boolean changed = applyAddCalculatedField(doc, dataPath, expression, title);
+            if (changed) save(dcsFile, doc);
+            return changed;
+        });
     }
 
     /** Pure-DOM helper для {@link #addCalculatedField}. */
@@ -358,7 +460,8 @@ public class DcsFileEditor {
      * <p>{@code groupKeys} — список ключей-группировок, для которых работает агрегат.
      * Пустой список допустим (общий total без привязки к группе).
      *
-     * <p>Идемпотентно по {@code dataPath}.
+     * <p>Идемпотентно по тройке {@code (dataPath, expression, groupKeys)}: у одного поля может быть
+     * несколько ресурсов с разными формулами или разными группами.
      */
     public boolean addTotalField(IFile dcsFile, String dataPath, String expression,
                                   List<String> groupKeys) throws ToolException {
@@ -368,10 +471,32 @@ public class DcsFileEditor {
         if (expression == null || expression.isEmpty()) {
             throw new ToolException("expression required");
         }
-        Document doc = load(dcsFile);
-        boolean changed = applyAddTotalField(doc, dataPath, expression, groupKeys);
-        if (changed) save(dcsFile, doc);
-        return changed;
+        return edit(dcsFile, () -> {
+            Document doc = load(dcsFile);
+            boolean changed = applyAddTotalField(doc, dataPath, expression, groupKeys);
+            if (changed) save(dcsFile, doc);
+            return changed;
+        });
+    }
+
+    private static java.util.Set<String> wantedGroups(List<String> groupKeys) {
+        java.util.Set<String> out = new java.util.LinkedHashSet<>();
+        if (groupKeys != null) {
+            for (String g : groupKeys) if (g != null && !g.isEmpty()) out.add(g);
+        }
+        return out;
+    }
+
+    private static java.util.Set<String> writtenGroups(Element totalField) {
+        java.util.Set<String> out = new java.util.LinkedHashSet<>();
+        NodeList kids = totalField.getChildNodes();
+        for (int i = 0; i < kids.getLength(); i++) {
+            Node k = kids.item(i);
+            if (k.getNodeType() == Node.ELEMENT_NODE && "group".equals(k.getNodeName())) {
+                out.add(k.getTextContent());
+            }
+        }
+        return out;
     }
 
     /** Pure-DOM helper для {@link #addTotalField}. */
@@ -380,8 +505,16 @@ public class DcsFileEditor {
         Element root = doc.getDocumentElement();
         if (root == null) throw new ToolException("empty .dcs document");
 
-        if (findChildByDataPathTag(root, "totalField", dataPath) != null) {
-            return false;
+        // Ключ повтора: (dataPath, expression). В реальных схемах у одного поля бывает несколько
+        // ресурсов с разными формулами (dcs.6).
+        NodeList existing = root.getElementsByTagName("totalField");
+        for (int i = 0; i < existing.getLength(); i++) {
+            Element e = (Element) existing.item(i);
+            if (e.getParentNode() != root) continue;
+            if (dataPath.equals(childText(e, "dataPath")) && expression.equals(childText(e, "expression"))
+                    && wantedGroups(groupKeys).equals(writtenGroups(e))) {
+                return false;
+            }
         }
 
         Element tf = doc.createElement("totalField");
@@ -422,11 +555,13 @@ public class DcsFileEditor {
             throw new ToolException("sourceExpression required");
         if (destinationExpression == null || destinationExpression.isEmpty())
             throw new ToolException("destinationExpression required");
-        Document doc = load(dcsFile);
-        boolean changed = applyAddDataSetLink(doc, source, destination, sourceExpression,
-                                              destinationExpression, parameter);
-        if (changed) save(dcsFile, doc);
-        return changed;
+        return edit(dcsFile, () -> {
+            Document doc = load(dcsFile);
+            boolean changed = applyAddDataSetLink(doc, source, destination, sourceExpression,
+                                                  destinationExpression, parameter);
+            if (changed) save(dcsFile, doc);
+            return changed;
+        });
     }
 
     /** Pure-DOM helper для {@link #addDataSetLink}. */
@@ -511,10 +646,12 @@ public class DcsFileEditor {
     public boolean addSettingsGrouping(IFile dcsFile, String variantName, String field,
                                        String groupType) throws ToolException {
         if (field == null || field.isEmpty()) throw new ToolException("field required");
-        Document doc = load(dcsFile);
-        boolean changed = applyAddSettingsGrouping(doc, variantName, field, groupType);
-        if (changed) save(dcsFile, doc);
-        return changed;
+        return edit(dcsFile, () -> {
+            Document doc = load(dcsFile);
+            boolean changed = applyAddSettingsGrouping(doc, variantName, field, groupType);
+            if (changed) save(dcsFile, doc);
+            return changed;
+        });
     }
 
     /** Pure-DOM helper для {@link #addSettingsGrouping}. */
@@ -572,42 +709,69 @@ public class DcsFileEditor {
     /**
      * Добавить filter-условие {@code FilterItemComparison} в settingsVariant.
      *
-     * <p>{@code <dcsset:filter>} создаётся при первом filter'е. Дубль (по left+comparisonType)
+     * <p>{@code <dcsset:filter>} создаётся при первом filter'е. Дубль (по left+comparisonType+right)
      * — no-op.
      *
      * @param variantName     имя settingsVariant'а
      * @param leftField       выражение слева (поле DCS, e.g. "Номенклатура.ВидНоменклатуры")
      * @param comparisonType  тип сравнения: Equal | NotEqual | Greater | Less | Contains | ...
      * @param use             начальное значение {@code <use>} (default false — отключён до явного use)
+     * @param right           правое значение или {@code null} (без {@code <dcsset:right>})
+     * @param rightType       {@code xsi:type} правого значения ({@code xs:decimal}, {@code xs:string},
+     *                        {@code dcscor:DesignTimeValue} ...) или {@code null} — вывести по виду значения
      */
     public boolean addSettingsFilter(IFile dcsFile, String variantName, String leftField,
-                                     String comparisonType, boolean use) throws ToolException {
+                                     String comparisonType, boolean use, String right,
+                                     String rightType) throws ToolException {
         if (leftField == null || leftField.isEmpty()) throw new ToolException("leftField required");
         if (comparisonType == null || comparisonType.isEmpty()) {
             throw new ToolException("comparisonType required (Equal|NotEqual|Greater|Less|...)");
         }
-        Document doc = load(dcsFile);
-        boolean changed = applyAddSettingsFilter(doc, variantName, leftField, comparisonType, use);
-        if (changed) save(dcsFile, doc);
-        return changed;
+        checkXsiType(rightType, "rightType");
+        if (right == null && rightType != null && !rightType.isEmpty()) {
+            throw new ToolException("'rightType' задан без 'right': тип без значения не пишется");
+        }
+        return edit(dcsFile, () -> {
+            Document doc = load(dcsFile);
+            boolean changed = applyAddSettingsFilter(doc, variantName, leftField, comparisonType, use,
+                                                     right, rightType);
+            if (changed) save(dcsFile, doc);
+            return changed;
+        });
+    }
+
+    /** Без правого значения. */
+    public boolean addSettingsFilter(IFile dcsFile, String variantName, String leftField,
+                                     String comparisonType, boolean use) throws ToolException {
+        return addSettingsFilter(dcsFile, variantName, leftField, comparisonType, use, null, null);
     }
 
     /** Pure-DOM helper для {@link #addSettingsFilter}. */
     public static boolean applyAddSettingsFilter(Document doc, String variantName, String leftField,
                                                  String comparisonType, boolean use)
             throws ToolException {
+        return applyAddSettingsFilter(doc, variantName, leftField, comparisonType, use, null, null);
+    }
+
+    /** Pure-DOM helper для {@link #addSettingsFilter}. */
+    public static boolean applyAddSettingsFilter(Document doc, String variantName, String leftField,
+                                                 String comparisonType, boolean use,
+                                                 String right, String rightType)
+            throws ToolException {
+        checkXsiType(rightType, "rightType");
+        if (right == null && rightType != null && !rightType.isEmpty()) {
+            throw new ToolException("'rightType' задан без 'right': тип без значения не пишется");
+        }
         Element settings = findSettings(doc, variantName);
 
         Element filter = firstChildByTag(settings, "dcsset:filter");
         if (filter == null) {
             filter = doc.createElement("dcsset:filter");
-            // dcsset:filter идёт после dataParameters/selection, перед StructureItemGroup
-            Node anchor = findStructureItemGroup(settings);
-            if (anchor != null) settings.insertBefore(filter, anchor);
-            else                settings.appendChild(filter);
+            insertSettingsChild(settings, filter);
         }
 
-        // Dup check
+        // Dup check: (left, comparisonType, right, тип правого значения)
+        String appliedType = right == null ? null : effectiveValueType(right, rightType);
         NodeList items = filter.getChildNodes();
         for (int i = 0; i < items.getLength(); i++) {
             Node n = items.item(i);
@@ -616,7 +780,11 @@ public class DcsFileEditor {
             if (!"dcsset:FilterItemComparison".equals(it.getAttribute("xsi:type"))) continue;
             String lf = childTextStr(it, "dcsset:left");
             String ct = childTextStr(it, "dcsset:comparisonType");
-            if (leftField.equals(lf) && comparisonType.equals(ct)) return false;
+            if (leftField.equals(lf) && comparisonType.equals(ct)
+                    && java.util.Objects.equals(right, childTextStr(it, "dcsset:right"))
+                    && (right == null || appliedType.equals(rightTypeOf(it)))) {
+                return false;
+            }
         }
 
         Element item = doc.createElement("dcsset:item");
@@ -627,6 +795,12 @@ public class DcsFileEditor {
         left.setTextContent(leftField);
         item.appendChild(left);
         appendText(doc, item, "dcsset:comparisonType", comparisonType);
+        if (right != null) {
+            Element r = doc.createElement("dcsset:right");
+            r.setAttribute("xsi:type", appliedType);
+            r.setTextContent(right);
+            item.appendChild(r);
+        }
 
         filter.appendChild(item);
         return true;
@@ -640,31 +814,48 @@ public class DcsFileEditor {
      * @param variantName   имя settingsVariant'а
      * @param parameterName имя параметра (must match an existing root {@code <parameter>})
      * @param value         текстовое значение; {@code null} → {@code xsi:nil="true"}
+     * @param valueType     {@code xsi:type} значения или {@code null} — вывести по виду значения
      */
     public boolean setSettingsParameterValue(IFile dcsFile, String variantName, String parameterName,
-                                              String value) throws ToolException {
+                                              String value, String valueType) throws ToolException {
         if (parameterName == null || parameterName.isEmpty()) {
             throw new ToolException("parameterName required");
         }
-        Document doc = load(dcsFile);
-        boolean changed = applySetSettingsParameterValue(doc, variantName, parameterName, value);
-        if (changed) save(dcsFile, doc);
-        return changed;
+        checkXsiType(valueType, "valueType");
+        return edit(dcsFile, () -> {
+            Document doc = load(dcsFile);
+            boolean changed = applySetSettingsParameterValue(doc, variantName, parameterName, value,
+                                                             valueType);
+            if (changed) save(dcsFile, doc);
+            return changed;
+        });
+    }
+
+    /** Тип значения выводится по его виду. */
+    public boolean setSettingsParameterValue(IFile dcsFile, String variantName, String parameterName,
+                                              String value) throws ToolException {
+        return setSettingsParameterValue(dcsFile, variantName, parameterName, value, null);
     }
 
     /** Pure-DOM helper для {@link #setSettingsParameterValue}. */
     public static boolean applySetSettingsParameterValue(Document doc, String variantName,
                                                           String parameterName, String value)
             throws ToolException {
+        return applySetSettingsParameterValue(doc, variantName, parameterName, value, null);
+    }
+
+    /** Pure-DOM helper для {@link #setSettingsParameterValue}. */
+    public static boolean applySetSettingsParameterValue(Document doc, String variantName,
+                                                          String parameterName, String value,
+                                                          String valueType)
+            throws ToolException {
+        checkXsiType(valueType, "valueType");
         Element settings = findSettings(doc, variantName);
 
         Element dataParameters = firstChildByTag(settings, "dcsset:dataParameters");
         if (dataParameters == null) {
             dataParameters = doc.createElement("dcsset:dataParameters");
-            // Канонически dataParameters идёт первым в <dcsset:settings>
-            Node first = settings.getFirstChild();
-            if (first != null) settings.insertBefore(dataParameters, first);
-            else               settings.appendChild(dataParameters);
+            insertSettingsChild(settings, dataParameters);
         }
 
         // Replace-or-add: найти существующий item с этим параметром
@@ -676,10 +867,11 @@ public class DcsFileEditor {
             if (!"dcsset:SettingsParameterValue".equals(it.getAttribute("xsi:type"))) continue;
             String pName = childTextStr(it, "dcscor:parameter");
             if (!parameterName.equals(pName)) continue;
-            // Update existing value
+            // Update existing value на месте: после value могут стоять userSettingID и др.
             Element existingVal = firstChildByTag(it, "dcscor:value");
-            if (existingVal != null) it.removeChild(existingVal);
-            it.appendChild(buildValue(doc, value));
+            Element fresh = buildValue(doc, value, valueType);
+            if (existingVal != null) it.replaceChild(fresh, existingVal);
+            else                     it.appendChild(fresh);
             return true;
         }
 
@@ -687,19 +879,109 @@ public class DcsFileEditor {
         Element item = doc.createElement("dcscor:item");
         item.setAttribute("xsi:type", "dcsset:SettingsParameterValue");
         appendText(doc, item, "dcscor:parameter", parameterName);
-        item.appendChild(buildValue(doc, value));
+        item.appendChild(buildValue(doc, value, valueType));
         dataParameters.appendChild(item);
         return true;
     }
 
-    private static Element buildValue(Document doc, String value) {
+    private static String rightTypeOf(Element filterItem) {
+        Element r = firstChildByTag(filterItem, "dcsset:right");
+        return r == null ? null : r.getAttribute("xsi:type");
+    }
+
+    /** Применяемый тип значения: заданный явно или выведенный по виду значения. */
+    public static String effectiveValueType(String value, String explicitType) {
+        return explicitType != null && !explicitType.isEmpty() ? explicitType : inferValueType(value);
+    }
+
+    private static Element buildValue(Document doc, String value, String valueType) {
         Element v = doc.createElement("dcscor:value");
         if (value == null) {
             v.setAttribute("xsi:nil", "true");
         } else {
+            // В реальных схемах непустое значение всегда типизировано (dcs.4).
+            v.setAttribute("xsi:type", effectiveValueType(value, valueType));
             v.setTextContent(value);
         }
         return v;
+    }
+
+    private static final java.util.regex.Pattern XSI_TYPE_NAME =
+        java.util.regex.Pattern.compile("(xs|v8|v8ui|dcscor|dcsset|dcscom):[A-Za-z][A-Za-z0-9]*");
+    private static final java.util.regex.Pattern DECIMAL_VALUE =
+        java.util.regex.Pattern.compile("-?[0-9]+(\\.[0-9]+)?");
+    private static final java.util.regex.Pattern DATE_TIME_VALUE =
+        java.util.regex.Pattern.compile("[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}");
+
+    /**
+     * Число, которое безопасно выводить как {@code xs:decimal}: без ведущего нуля (кроме {@code 0} и
+     * {@code 0.x}: «0001», штрихкод «0460…» - это коды, а не числа) и не длиннее 15 цифр (дальше double
+     * теряет точность).
+     */
+    private static boolean isSafeDecimal(String value) {
+        if (!DECIMAL_VALUE.matcher(value).matches()) return false;
+        String digits = value.startsWith("-") ? value.substring(1) : value;
+        int dot = digits.indexOf('.');
+        String intPart = dot >= 0 ? digits.substring(0, dot) : digits;
+        if (intPart.length() > 1 && intPart.charAt(0) == '0') return false;
+        return digits.replace(".", "").length() <= 15;
+    }
+
+    private static final java.util.Set<String> COMPOSITE_TYPES = java.util.Set.of(
+        "v8:StandardBeginningDate", "v8:StandardPeriod", "v8:ValueListType", "v8:LocalStringType",
+        "dcscor:ChoiceParameters", "dcscor:ChoiceParameterLinks");
+
+    /** Тип значения по его виду: boolean, число, дата-время, иначе строка. */
+    private static String inferValueType(String value) {
+        if ("true".equals(value) || "false".equals(value)) return "xs:boolean";
+        if (isSafeDecimal(value)) return "xs:decimal";
+        if (DATE_TIME_VALUE.matcher(value).matches()) return "xs:dateTime";
+        return "xs:string";
+    }
+
+    /** {@code xsi:type} пишется в атрибут: только {@code префикс:Имя} известных пространств. */
+    private static void checkXsiType(String type, String argName) throws ToolException {
+        if (type == null || type.isEmpty()) return;
+        if (COMPOSITE_TYPES.contains(type)) {
+            throw new ToolException("'" + argName + "' = " + type + " - составное значение: оно пишется "
+                    + "вложенными элементами, а не текстом, и этим аргументом не задаётся. Впиши его правкой "
+                    + "файла .dcs (образец: references/parameters.md скилла edt-skd)");
+        }
+        if (!XSI_TYPE_NAME.matcher(type).matches()) {
+            throw new ToolException("'" + argName + "' must look like prefix:Name with prefix one of "
+                    + "xs|v8|v8ui|dcscor|dcsset|dcscom (e.g. xs:string, dcscor:DesignTimeValue), got: " + type);
+        }
+    }
+
+    /**
+     * Порядок дочерних элементов {@code <dcsset:settings>} в реальных схемах (корпус из 4509 настроек):
+     * userFields, selection, filter, dataParameters, order, conditionalAppearance, outputParameters,
+     * затем item/itemsViewMode/itemsUserSettingID. Неизвестные теги считаются «после».
+     */
+    private static final java.util.List<String> SETTINGS_ORDER = java.util.List.of(
+        "dcsset:userFields", "dcsset:selection", "dcsset:filter", "dcsset:dataParameters",
+        "dcsset:order", "dcsset:conditionalAppearance", "dcsset:outputParameters");
+
+    private static int settingsRank(String tag) {
+        int i = SETTINGS_ORDER.indexOf(tag);
+        return i >= 0 ? i : SETTINGS_ORDER.size();
+    }
+
+    /**
+     * Вставляет новый контейнер настроек перед первым элементом с большим рангом, иначе в конец.
+     * Уже стоящие элементы не двигаются: чужой порядок в существующих вариантах остаётся как был.
+     */
+    private static void insertSettingsChild(Element settings, Element created) {
+        int rank = settingsRank(created.getNodeName());
+        NodeList kids = settings.getChildNodes();
+        for (int i = 0; i < kids.getLength(); i++) {
+            Node k = kids.item(i);
+            if (k.getNodeType() == Node.ELEMENT_NODE && settingsRank(k.getNodeName()) > rank) {
+                settings.insertBefore(created, k);
+                return;
+            }
+        }
+        settings.appendChild(created);
     }
 
     /** Находит {@code <dcsset:settings>} внутри settingsVariant с именем variantName. */
@@ -777,6 +1059,16 @@ public class DcsFileEditor {
         return null;
     }
 
+    private static Element lastChildByTag(Element parent, String tag) {
+        Element last = null;
+        NodeList kids = parent.getChildNodes();
+        for (int i = 0; i < kids.getLength(); i++) {
+            Node k = kids.item(i);
+            if (k.getNodeType() == Node.ELEMENT_NODE && tag.equals(k.getNodeName())) last = (Element) k;
+        }
+        return last;
+    }
+
     private static Element firstChildByTag(Element parent, String tag) {
         NodeList kids = parent.getChildNodes();
         for (int i = 0; i < kids.getLength(); i++) {
@@ -799,6 +1091,25 @@ public class DcsFileEditor {
 
     // --- IO ---
 
+    /**
+     * Единственный вход в цикл «чтение, правка, запись». Сначала гейт редактируемости (A12): файл
+     * существует, цель резолвится, отказ приходит до чтения и записи. Затем тело под замком файла, иначе
+     * параллельные вызовы затирают правки друг друга (A13). Ожидание BM-синхронизации снаружи замка:
+     * она не часть цикла, а на большой конфигурации упиралась бы в предел ожидания следующий вызов.
+     */
+    private <T> T edit(IFile file, Callable<T> body) throws ToolException {
+        if (gate != null) {
+            gate.requireEditable(file.getProject(), file);
+        }
+        T result = FileEditLocks.withLock(file, body);
+        awaitModel(file);
+        return result;
+    }
+
+    private void awaitModel(IFile file) {
+        BmSyncWaiter.awaitModelOrWarnNoRefresh(bmModelManager, file.getProject());
+    }
+
     private static Document load(IFile file) throws ToolException {
         try {
             DocumentBuilderFactory dbf = DocumentBuilderFactory.newInstance();
@@ -806,7 +1117,10 @@ public class DcsFileEditor {
             // namespaceAware=false → лексический разбор, createElement без NS работает чисто.
             dbf.setNamespaceAware(false);
             DocumentBuilder db = dbf.newDocumentBuilder();
-            Document doc = db.parse(file.getContents());
+            Document doc;
+            try (InputStream in = file.getContents()) {
+                doc = db.parse(in);
+            }
             stripWhitespace(doc.getDocumentElement());
             return doc;
         } catch (CoreException | ParserConfigurationException | SAXException | IOException e) {
@@ -839,11 +1153,6 @@ public class DcsFileEditor {
             file.setContents(new ByteArrayInputStream(bytes), true, true, new NullProgressMonitor());
         } catch (TransformerException | CoreException e) {
             throw new ToolException("failed to write " + file.getFullPath() + ": " + e.getMessage());
-        }
-        if (bmModelManager != null) {
-            try {
-                bmModelManager.waitModelSynchronization(file.getProject());
-            } catch (Throwable ignored) { /* best-effort */ }
         }
     }
 }

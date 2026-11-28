@@ -35,9 +35,22 @@ public class EquinoxSecureStringStore implements ISecureStringStore {
         }
     }
 
+    /**
+     * @throws IllegalStateException запись не удалась. На чистом профиле это обычно временно: у Equinox
+     *     {@code JavaEncryption.init()} ставит флаг готовности сразу, а алгоритмы задаёт в Job
+     *     (не на потоке UI, см. {@code UICallbackProvider.execute}). Пока IDE стартует, JobManager
+     *     приостановлен ({@code IDEApplication.start}), {@code Job.join} возвращается без ожидания, и
+     *     {@code SecretKeyFactory.getInstance(null)} падает NPE «null algorithm name». Значение не записано,
+     *     следующая попытка после старта проходит. Внутренний API Equinox здесь не трогаем: на старой
+     *     ветке EDT он может быть другим.
+     */
     @Override public void put(String key, String value) {
         try { node.put(key, value, true); }
         catch (StorageException e) { throw new IllegalStateException("Cannot persist secure value", e); }
+        catch (NullPointerException e) {
+            throw new IllegalStateException("хранилище секретов Eclipse ещё инициализируется (первый запуск "
+                + "на этом профиле)", e);
+        }
     }
 
     /**

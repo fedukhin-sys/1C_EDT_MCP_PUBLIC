@@ -10,6 +10,7 @@ import com._1c.g5.v8.dt.core.platform.IBmModelManager;
 import jakarta.inject.Inject;
 import jakarta.inject.Singleton;
 import org.eclipse.core.resources.IProject;
+import ru.fedukhin.edt.mcp.core.api.ToolException;
 
 /**
  * Выполняет single-namespace BM-задачу в <b>глобальном</b> контексте редактирования
@@ -36,10 +37,26 @@ import org.eclipse.core.resources.IProject;
 public class BmPersistentExecutor {
 
     private final IBmModelManager bmModelManager;
+    private final EditGate gate;
 
     @Inject
     public BmPersistentExecutor(IBmModelManager bmModelManager) {
+        this(bmModelManager, EditGate.forModel(bmModelManager));
+    }
+
+    /** Test seam. */
+    public BmPersistentExecutor(IBmModelManager bmModelManager, EditGate gate) {
         this.bmModelManager = bmModelManager;
+        this.gate = gate;
+    }
+
+    /**
+     * Гейт редактируемости перед {@link #execute}: отказ приходит до открытия пишущей транзакции.
+     * Вызывает инструмент, потому что цель знает только он; ненайденный FQN не запрет, про него
+     * ответит сама задача.
+     */
+    public void requireEditable(IProject project, String fqn) throws ToolException {
+        gate.requireEditable(project, fqn);
     }
 
     /**
@@ -63,7 +80,7 @@ public class BmPersistentExecutor {
         // Ждём здесь, в единственной точке мутаций, — иначе каждый инструмент обязан помнить
         // про это сам, а rename_*/set_md_property не помнили, и немедленное чтение с диска
         // после них отдавало прежнее имя/значение (класс гонок BUG-03).
-        BmSyncWaiter.awaitModel(bmModelManager, project);
+        BmSyncWaiter.awaitModelOrWarn(bmModelManager, project);
         return result;
     }
 }

@@ -44,10 +44,33 @@ public final class MxlxTemplateBuilder {
           + "xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" "
           + "xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"";
 
+    /** Границы перечислены в порядке полей формата MXLX. */
+    public enum Border {
+        LEFT("borderLeft", "leftBorder"), TOP("borderTop", "topBorder"),
+        RIGHT("borderRight", "rightBorder"), BOTTOM("borderBottom", "bottomBorder");
+
+        public final String argument;
+        private final String tag;
+
+        Border(String argument, String tag) {
+            this.argument = argument;
+            this.tag = tag;
+        }
+    }
+
+    /** Первая и последняя строки области включительно, нумерация с единицы как в 1С. */
+    public record Area(String name, int fromRow, int toRow) {}
+
     /** Одна ячейка макета. {@code text} XOR {@code parameter} (оба null ⇒ пустая ячейка). */
     public record Cell(String text, String parameter, int span, int rowSpan,
-                       boolean bold, int fontSize, String hAlign, String vAlign, boolean wrap) {
+                       boolean bold, int fontSize, String hAlign, String vAlign, boolean wrap,
+                       java.util.Set<Border> borders) {
+        public Cell(String text, String parameter, int span, int rowSpan, boolean bold,
+                    int fontSize, String hAlign, String vAlign, boolean wrap) {
+            this(text, parameter, span, rowSpan, bold, fontSize, hAlign, vAlign, wrap, java.util.Set.of());
+        }
         public Cell {
+            borders = java.util.Set.copyOf(borders);
             if (span < 1)    span = 1;
             if (rowSpan < 1) rowSpan = 1;
             if (fontSize <= 0) fontSize = DEFAULT_SIZE;
@@ -71,6 +94,10 @@ public final class MxlxTemplateBuilder {
      * @param rows         строки (если пусто — одна пустая строка с одной ячейкой)
      */
     public String build(String areaName, List<Integer> columnWidths, List<Row> rows) {
+        return build(areaName, columnWidths, rows, List.of());
+    }
+
+    public String build(String areaName, List<Integer> columnWidths, List<Row> rows, List<Area> areas) {
         if (areaName == null || areaName.isEmpty()) areaName = "Область1";
         List<Integer> widths = (columnWidths == null || columnWidths.isEmpty())
                 ? List.of(800) : columnWidths;
@@ -163,12 +190,14 @@ public final class MxlxTemplateBuilder {
             o.append("\t</merge>\n");
         }
 
-        // namedItem
-        o.append("\t<namedItem xsi:type=\"NamedItemCells\">\n\t\t<name>").append(esc(areaName)).append("</name>\n")
-         .append("\t\t<area>\n\t\t\t<type>Rows</type>\n\t\t\t<beginRow>0</beginRow>\n")
-         .append("\t\t\t<endRow>").append(body.size() - 1).append("</endRow>\n")
-         .append("\t\t\t<beginColumn>-1</beginColumn>\n\t\t\t<endColumn>-1</endColumn>\n")
-         .append("\t\t</area>\n\t</namedItem>\n");
+        List<Area> ranges = areas.isEmpty() ? List.of(new Area(areaName, 1, body.size())) : areas;
+        for (Area area : ranges) {
+            o.append("\t<namedItem xsi:type=\"NamedItemCells\">\n\t\t<name>").append(esc(area.name())).append("</name>\n")
+             .append("\t\t<area>\n\t\t\t<type>Rows</type>\n\t\t\t<beginRow>").append(area.fromRow() - 1).append("</beginRow>\n")
+             .append("\t\t\t<endRow>").append(area.toRow() - 1).append("</endRow>\n")
+             .append("\t\t\t<beginColumn>-1</beginColumn>\n\t\t\t<endColumn>-1</endColumn>\n")
+             .append("\t\t</area>\n\t</namedItem>\n");
+        }
 
         // printSettings (портрет A4, поля 500)
         o.append("\t<printSettings>\n\t\t<pageOrientation>Portrait</pageOrientation>\n\t\t<scale>100</scale>\n")
@@ -199,8 +228,13 @@ public final class MxlxTemplateBuilder {
         for (int i = 0; i < flatCells.size(); i++) {
             Cell c = flatCells.get(i);
             int fi = fontIdx.get(new Font(DEFAULT_FACE, c.fontSize(), c.bold()));
-            o.append("\t<format>\n\t\t<font>").append(fi).append("</font>\n")
-             .append("\t\t<horizontalAlignment>").append(c.hAlign()).append("</horizontalAlignment>\n")
+            o.append("\t<format>\n\t\t<font>").append(fi).append("</font>\n");
+            for (Border border : Border.values()) {
+                if (c.borders().contains(border)) {
+                    o.append("\t\t<").append(border.tag).append(">0</").append(border.tag).append(">\n");
+                }
+            }
+            o.append("\t\t<horizontalAlignment>").append(c.hAlign()).append("</horizontalAlignment>\n")
              .append("\t\t<verticalAlignment>").append(c.vAlign()).append("</verticalAlignment>\n")
              .append("\t\t<textColor>#000000</textColor>\n")
              .append("\t\t<textPlacement>").append(c.wrap() ? "Wrap" : "Auto").append("</textPlacement>\n");

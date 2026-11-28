@@ -7,14 +7,14 @@ import java.util.Map;
 import java.util.function.Supplier;
 import org.eclipse.core.resources.IFile;
 import org.eclipse.core.resources.IProject;
-import org.eclipse.core.resources.IResource;
 import org.eclipse.core.resources.IWorkspaceRoot;
 import org.eclipse.core.resources.ResourcesPlugin;
-import org.eclipse.core.runtime.CoreException;
-import org.eclipse.core.runtime.NullProgressMonitor;
+import ru.fedukhin.edt.mcp.core.api.ToolProperty;
 import ru.fedukhin.edt.mcp.core.api.IMcpTool;
+import ru.fedukhin.edt.mcp.core.api.PostWriteMarkers;
 import ru.fedukhin.edt.mcp.core.api.ToolException;
 import ru.fedukhin.edt.mcp.tools.md.internal.MdoFileEditor;
+import ru.fedukhin.edt.mcp.tools.md.internal.BmSyncWaiter;
 
 /**
  * {@code add_enum_value} — добавляет значение в перечисление.
@@ -27,6 +27,8 @@ import ru.fedukhin.edt.mcp.tools.md.internal.MdoFileEditor;
  * {@code add_attribute}/{@code add_tabular_section}: BM-route на .mdo даёт гонки сериализации).
  */
 public final class AddEnumValueTool implements IMcpTool {
+
+    @Override public boolean readOnly() { return false; }
 
     private static final String ENUM_KIND = "Enum";
 
@@ -54,9 +56,10 @@ public final class AddEnumValueTool implements IMcpTool {
     public Map<String, Object> inputSchema() {
         Map<String, Object> str = Map.of("type", "string");
         Map<String, Object> props = new LinkedHashMap<>();
-        props.put("project", str);
+        props.put("waitMarkers", PostWriteMarkers.option());
+        props.put("project", ToolProperty.described(str, "EDT workspace project name"));
         props.put("fqn",     Map.of("type", "string", "description", "Enum FQN, e.g. Enum.OrderStatuses"));
-        props.put("name",    str);
+        props.put("name",    ToolProperty.described(str, "Name of the metadata item"));
         props.put("synonym", Map.of("type", "string", "description", "ru synonym; omitted if empty"));
         props.put("comment", Map.of("type", "string", "description", "comment; omitted if empty"));
         Map<String, Object> schema = new LinkedHashMap<>();
@@ -92,8 +95,7 @@ public final class AddEnumValueTool implements IMcpTool {
 
         // BmPersistentExecutor пишет .mdo мимо workspace cache, поэтому сразу после
         // create_md_object файл может числиться несуществующим — как в add_tabular_section.
-        try { project.refreshLocal(IResource.DEPTH_INFINITE, new NullProgressMonitor()); }
-        catch (CoreException ignored) { /* best-effort */ }
+        BmSyncWaiter.refresh(project);
 
         String mdoPath = "src/Enums/" + enumName + "/" + enumName + ".mdo";
         IFile mdoFile = project.getFile(mdoPath);
@@ -107,6 +109,7 @@ public final class AddEnumValueTool implements IMcpTool {
         result.put("fqn",     fqn);
         result.put("name",    valueName);
         result.put("mdoPath", mdoPath);
+        if (Boolean.TRUE.equals(args.get("waitMarkers"))) PostWriteMarkers.collect(mdoFile, result);
         return result;
     }
 

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="a9a80eda-0cb7-4fa7-9da2-e2e5d6807c32">
+  <name>E2eBroken</name>
+  <scriptVariant>Russian</scriptVariant>
+  <defaultLanguage>Language.Русский</defaultLanguage>
+  <dataLockControlMode>Managed</dataLockControlMode>
+  <compatibilityMode>8.3.27</compatibilityMode>
+  <languages uuid="d9c50fac-b7c2-489d-9a7c-8823c1c40a6c">
+    <name>Русский</name>
+    <languageCode>ru</languageCode>
+  </languages>
+  <commonModules>CommonModule.E2eБитый</commonModules>
+</mdclass:Configuration>

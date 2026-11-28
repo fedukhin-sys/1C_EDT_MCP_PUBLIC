@@ -95,6 +95,76 @@ public class BuildPrecheckTest {
         assertEquals(7, v.warnings().size());
     }
 
+    /**
+     * После того как ERRORS стал error, эти стилевые замечания v8codestyle приходят в severity=error
+     * с checkId=BslEditor и не должны блокировать сборку (запись C4). Временно, до классификатора.
+     */
+    @Test
+    public void styleMessages_doNotBlock() {
+        BuildPrecheck.Verdict v = BuildPrecheck.of(List.of(
+            marker("error", "BslEditor", "Декларируемое свойство \"Вид\" не возвращается"),
+            marker("error", "BslEditor", "Свойство устарело"),
+            marker("error", "BslEditor", "Тип устарел"),
+            marker("error", "BslEditor", "Поле \"Вид\" не имеет определения типа"),
+            marker("error", "BslEditor", "Описание не содержит возвращаемые типы Произвольный")));
+
+        assertEquals(0, v.blockers().size());
+        assertEquals(5, v.warnings().size());
+    }
+
+    /** Неопределённый символ — компиляционная ошибка при любой серьёзности. */
+    @Test
+    public void undefinedVariable_blocks() {
+        BuildPrecheck.Verdict v = BuildPrecheck.of(List.of(
+            marker("error", "BslEditor", "Переменная 'X' не определена [Тонкий клиент]")));
+
+        assertEquals(1, v.blockers().size());
+    }
+
+    private static CheckMarker real(String sourceType, String source, String path, String message,
+                                    String raw, String code) {
+        return new CheckMarker("m", "Demo", path, 3, "error", sourceType, source, message, null,
+                raw, code, false, null);
+    }
+
+    /** C3: форма с обработчиком без метода больше не уезжает в готовый .epf. */
+    @Test
+    public void formHandlerMissing_blocksBuild() {
+        BuildPrecheck.Verdict v = BuildPrecheck.of(List.of(real("FormValidationChecker", "other",
+            "src/DataProcessors/Obr/Forms/Форма/Form.form",
+            "В форме назначен обработчик \"ПриОткрытии\", но метод с таким именем отсутствует в модуле формы",
+            "MAJOR", null)));
+
+        assertEquals(1, v.blockers().size());
+    }
+
+    /** C4: каждое сообщение из заметок не блокирует сборку ни как BslEditor+ERRORS, ни от вкладчика. */
+    @Test
+    public void everyC4Message_doesNotBlock() {
+        String[] messages = {
+            "Декларируемое свойство \"Вид\" не возвращается",
+            "Описание не содержит возвращаемые типы Произвольный",
+            "Поле \"Вид\" не имеет определения типа",
+            "Свойство устарело",
+            "Тип устарел",
+        };
+        for (String text : messages) {
+            assertEquals(text, 0, BuildPrecheck.of(List.of(
+                real("BslEditor", "other", "src/X/Module.bsl", text, "ERRORS", null))).blockers().size());
+            assertEquals(text, 0, BuildPrecheck.of(List.of(
+                real("com.e1c.v8codestyle.bsl.strict.check.Z", "v8codestyle", "src/X/Module.bsl", text,
+                     "ERRORS", null))).blockers().size());
+        }
+    }
+
+    /** Неопределённый символ блокирует по коду, даже если серьёзность в DTO info. */
+    @Test
+    public void undefinedSymbolByCode_blocksEvenAsInfo() {
+        CheckMarker info = new CheckMarker("m", "Demo", "src/X/Module.bsl", 3, "info", "BslEditor", "other",
+            "Процедура 'Нечто' не определена [Сервер]", null, "TRIVIAL", "undefined-function", false, null);
+        assertEquals(1, BuildPrecheck.of(List.of(info)).blockers().size());
+    }
+
     /** Незнакомое сообщение от BslEditor считаем компиляционным — fail-closed. */
     @Test
     public void unknownBslEditorError_isTreatedAsBlocker() {

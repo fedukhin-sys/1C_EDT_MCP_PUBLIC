@@ -7,7 +7,7 @@ import static org.junit.Assert.assertTrue;
 
 import java.util.Set;
 import org.junit.Test;
-import ru.fedukhin.edt.mcp.tools.client.internal.ForeignProcessScanner;
+import ru.fedukhin.edt.mcp.core.ipc.ForeignProcessScanner;
 
 /**
  * Разбор командной строки 1cv8: по нему определяется, какую базу держит чужой
@@ -147,5 +147,16 @@ public class ForeignProcessScannerTest {
             assertTrue("ключ — валидный pid: " + e.getKey(), e.getKey() > 0);
             assertNotNull("значение — командная строка", e.getValue());
         }
+    }
+
+    /** Ключ только как отдельное слово: /F внутри пути и чужие ключи на ту же букву базой не считаются. */
+    @Test
+    public void keyMustStandAlone() {
+        assertNull(ForeignProcessScanner.infobaseOf("\"C:/Foo/1cv8.exe\" ENTERPRISE /N user"));
+        assertNull(ForeignProcessScanner.infobaseOf("C:/Soft/1cv8.exe DESIGNER"));
+        assertNull(ForeignProcessScanner.infobaseOf("1cv8.exe ENTERPRISE /SAOnRestart /N user"));
+        assertNull("значение не ключ", ForeignProcessScanner.infobaseOf("1cv8.exe DESIGNER /F /N user"));
+        assertEquals("E:\\Bases\\Demo",
+            ForeignProcessScanner.infobaseOf("C:/Foo/1cv8.exe ENTERPRISE /S srv\\X /F\"E:\\Bases\\Demo\""));
     }
 }

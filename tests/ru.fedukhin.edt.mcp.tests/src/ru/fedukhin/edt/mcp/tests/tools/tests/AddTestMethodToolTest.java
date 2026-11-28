@@ -41,6 +41,7 @@ public class AddTestMethodToolTest {
         when(root.getProject("Demo")).thenReturn(project);
 
         IFile bslFile = mock(IFile.class);
+        when(bslFile.getFullPath()).thenReturn(new org.eclipse.core.runtime.Path("/P/src/CommonModules/" + moduleName + "/Module.bsl"));
         when(project.getFile("src/CommonModules/" + moduleName + "/Module.bsl")).thenReturn(bslFile);
         when(bslFile.exists()).thenReturn(true);
         when(bslFile.getCharset()).thenReturn(charset);

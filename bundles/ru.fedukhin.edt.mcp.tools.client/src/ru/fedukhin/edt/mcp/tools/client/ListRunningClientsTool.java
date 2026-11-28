@@ -5,13 +5,16 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import ru.fedukhin.edt.mcp.core.api.ToolProperty;
 import ru.fedukhin.edt.mcp.core.api.IMcpTool;
 import ru.fedukhin.edt.mcp.core.api.ToolException;
 import ru.fedukhin.edt.mcp.tools.client.internal.ClientProcessRegistry;
 import ru.fedukhin.edt.mcp.tools.client.internal.ClientProcessRegistry.ClientSession;
-import ru.fedukhin.edt.mcp.tools.client.internal.ForeignProcessScanner;
+import ru.fedukhin.edt.mcp.core.ipc.ForeignProcessScanner;
 
 public class ListRunningClientsTool implements IMcpTool {
+
+    @Override public boolean readOnly() { return true; }
 
     private final ClientProcessRegistry registry;
 
@@ -37,8 +40,8 @@ public class ListRunningClientsTool implements IMcpTool {
         includeForeign.put("type", "boolean");
         includeForeign.put("description", "Include platform processes of other EDT instances (default false)");
         Map<String, Object> properties = new LinkedHashMap<>();
-        properties.put("infobase", infobase);
-        properties.put("clientType", clientType);
+        properties.put("infobase", ToolProperty.described(infobase, "Name of the infobase registered in EDT"));
+        properties.put("clientType", ToolProperty.described(clientType, "1C client type"));
         properties.put("includeForeign", includeForeign);
         Map<String, Object> schema = new LinkedHashMap<>();
         schema.put("type", "object");

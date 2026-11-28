@@ -135,6 +135,43 @@ public final class InterProcessLock implements AutoCloseable {
         }
     }
 
+    /**
+     * Состояние замка.
+     *
+     * @param locked занят ли он сейчас
+     * @param heldByThisProcess держит этот процесс; {@code false} у свободного и у занятого другим процессом
+     * @param holder кто держит; {@code null} у свободного и пока держатель не записан
+     */
+    public record State(boolean locked, boolean heldByThisProcess, String holder) { }
+
+    /**
+     * Занят ли замок прямо сейчас. {@link #holderOf} на это не отвечает: текст держателя остаётся в файле и после
+     * снятия замка, а занятость знают только семафор и файловый замок. Поэтому они здесь и пробуются, на мгновение:
+     * семафор сначала, чтобы своя пробная блокировка файла не дала параллельному {@link #acquire} этого процесса
+     * ложное «занято» через {@link OverlappingFileLockException}. Чужой {@code acquire} в этот миг повторит попытку
+     * через {@value #POLL_MS} мс.
+     */
+    public static State inspect(String key) throws IOException {
+        Semaphore local = LOCAL.computeIfAbsent(key, k -> new Semaphore(1, true));
+        if (!local.tryAcquire()) {
+            return new State(true, true, holderOf(key).orElse(null));
+        }
+        try {
+            Path file = fileFor(key);
+            if (!Files.isRegularFile(file)) return new State(false, false, null);
+            try (FileChannel ch = FileChannel.open(file, StandardOpenOption.READ, StandardOpenOption.WRITE)) {
+                FileLock fl = ch.tryLock(0, 1, false);
+                if (fl == null) return new State(true, false, holderOf(key).orElse(null));
+                fl.release();
+                return new State(false, false, null);
+            } catch (OverlappingFileLockException e) {
+                return new State(true, true, holderOf(key).orElse(null));
+            }
+        } finally {
+            local.release();
+        }
+    }
+
     private static String busyText(String key, String requester) {
         String holder = holderOf(key).orElse("(держатель неизвестен)");
         return "ресурс '" + key + "' занят: " + holder + "; запрошено: " + requester;

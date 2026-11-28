@@ -4,7 +4,6 @@ import java.io.ByteArrayInputStream;
 import org.eclipse.core.resources.IFile;
 import org.eclipse.core.resources.IFolder;
 import org.eclipse.core.resources.IProject;
-import org.eclipse.core.resources.IResource;
 import org.eclipse.core.runtime.CoreException;
 import org.eclipse.core.runtime.NullProgressMonitor;
 import jakarta.inject.Inject;
@@ -16,7 +15,7 @@ import ru.fedukhin.edt.mcp.core.api.ToolException;
  * <p>Поведение зависит от {@link MdObjectKind#requireEmptyModuleFile()}:
  * <ul>
  *   <li>{@code true} (CommonModule) — пустой {@code Module.bsl} создаётся физически,
- *       включая родительские папки. Без файла EDT не распознаёт CommonModule.</li>
+ *       включая родительские папки. Для CommonCommand создаётся CommandModule.bsl с обработчиком.</li>
  *   <li>{@code false} (Document/Catalog/DataProcessor/Report/Register-kinds) — путь
  *       вычисляется, но файл не создаётся. Модель агента создаёт его позже при первом
  *       write'е (например, через {@code add_extension_method_override}).</li>
@@ -90,12 +89,14 @@ public final class ModuleFileBootstrap {
             // Task #10 fix: BmPersistentExecutor пишет .mdo напрямую в FS через
             // глобальный контекст, минуя Eclipse-workspace. IFolder.exists() ещё
             // не видит этих новых файлов до refreshLocal.
-            src.refreshLocal(IResource.DEPTH_INFINITE, new NullProgressMonitor());
+            BmSyncWaiter.refresh(src);
             ensureFolder(src);
             ensureFolder(kindFolder);
             ensureFolder(moduleFolder);
             if (!moduleFile.exists()) {
-                moduleFile.create(new ByteArrayInputStream(new byte[0]), /*force*/ false,
+                String body = "CommonCommand".equals(kind.name())
+                        ? "#Область ОбработчикиСобытий\n\n&НаКлиенте\nПроцедура ОбработкаКоманды(ПараметрКоманды, ПараметрыВыполненияКоманды)\nКонецПроцедуры\n\n#КонецОбласти\n" : "";
+                moduleFile.create(new ByteArrayInputStream(body.getBytes(java.nio.charset.StandardCharsets.UTF_8)), false,
                                   new NullProgressMonitor());
             }
         } catch (CoreException e) {
@@ -110,6 +111,8 @@ public final class ModuleFileBootstrap {
         if (folder.getParent() instanceof IFolder parent) {
             ensureFolder(parent);
         }
-        folder.create(/*force*/ false, /*local*/ true, new NullProgressMonitor());
+        // force=true: каталог мог появиться на диске между refreshLocal и create (BM пишет .mdo
+        // асинхронно, минуя workspace) — без флага create падает «Ресурс уже существует» (chk.F2).
+        folder.create(/*force*/ true, /*local*/ true, new NullProgressMonitor());
     }
 }

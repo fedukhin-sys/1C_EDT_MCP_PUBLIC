@@ -1,11 +1,13 @@
 package ru.fedukhin.edt.mcp.tests.tools.debug;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import java.util.Map;
 import java.util.UUID;
 import org.eclipse.core.resources.IProject;
 import org.eclipse.emf.common.util.URI;
@@ -16,6 +18,7 @@ import com._1c.g5.v8.dt.debug.core.model.IBslVariable;
 import com._1c.g5.v8.dt.debug.core.model.IRuntimeDebugClientTarget;
 import com._1c.g5.v8.dt.debug.core.model.IRuntimeDebugTargetThread;
 import com._1c.g5.v8.dt.debug.core.model.values.IBslValue;
+import ru.fedukhin.edt.mcp.tools.debug.internal.DebugJson;
 import ru.fedukhin.edt.mcp.tools.debug.internal.DebugStateDto;
 import ru.fedukhin.edt.mcp.tools.debug.internal.DebugStateReader;
 import ru.fedukhin.edt.mcp.tools.debug.internal.SourceLocation;
@@ -140,6 +143,75 @@ public class DebugStateReaderTest {
         assertEquals("НеВычислено", dto.name());
         assertNull(dto.type());
         assertEquals("", dto.value());
+    }
+
+    @Test
+    public void frameName_argumentsRemoved() {
+        assertEquals("Метод",
+            DebugStateReader.safeMethodName("Метод(Арг = Заказ клиента ЕСТН-002049 от 01.02.2026) строка: 3"));
+    }
+
+    @Test
+    public void frameName_withoutArguments_unchanged() {
+        assertEquals("Метод", DebugStateReader.safeMethodName("Метод"));
+        assertEquals("ОбщийМодуль.Заказы.Провести", DebugStateReader.safeMethodName("ОбщийМодуль.Заказы.Провести"));
+    }
+
+    @Test
+    public void frameName_lineSuffixRemoved() {
+        assertEquals("Метод", DebugStateReader.safeMethodName("Метод строка: 3"));
+        assertEquals("Метод", DebugStateReader.safeMethodName("Метод Арг = Иванов"));
+        assertEquals("вне белого списка имени нет", "", DebugStateReader.safeMethodName("<Иванов Иван>"));
+        assertEquals("", DebugStateReader.safeMethodName(null));
+    }
+
+    @Test
+    public void parenthesisInStringValue_stillCut() {
+        assertEquals("Метод", DebugStateReader.safeMethodName("Метод(Арг = \"а)б(в\") строка: 3"));
+    }
+
+    /** {@code RuntimeDebugTargetThread.getName}: «вид клиента [пользователь] (nameSuffix)». */
+    @Test
+    public void threadName_exceptionTextRemoved() {
+        assertEquals("Тонкий клиент",
+            DebugStateReader.safeThreadName("Тонкий клиент (Не найден сотрудник Иванов Иван)"));
+        assertEquals("Тонкий клиент",
+            DebugStateReader.safeThreadName("Тонкий клиент [Петров] (Ошибка: [Иванов])"));
+    }
+
+    @Test
+    public void threadName_userRemoved() {
+        assertEquals("Тонкий клиент", DebugStateReader.safeThreadName("Тонкий клиент [Иванов И.И.]"));
+        assertEquals("Тонкий клиент", DebugStateReader.safeThreadName("Тонкий клиент"));
+        assertEquals("Сервер", DebugStateReader.safeThreadName("Сервер [Имя]с]кобкой]"));
+        assertEquals("Сервер", DebugStateReader.safeThreadName("Сервер [Обрезанное"));
+    }
+
+    @Test
+    public void getStack_methodFieldClean() throws Exception {
+        IBslStackFrame f = mock(IBslStackFrame.class);
+        when(f.getLevel()).thenReturn(0);
+        when(f.getName()).thenReturn("Провести(Заказ = Иванов Иван) строка: 12");
+
+        Map<String, Object> m = DebugJson.frameToMap(reader.toFrameDto(f));
+
+        assertEquals("Провести", m.get("method"));
+    }
+
+    @Test
+    public void debugState_locationAndThreadClean() throws Exception {
+        IRuntimeDebugClientTarget target = mock(IRuntimeDebugClientTarget.class);
+        IBslStackFrame top = mock(IBslStackFrame.class);
+        when(top.getName()).thenReturn("Провести(Заказ = Иванов Иван)");
+        IRuntimeDebugTargetThread t = mock(IRuntimeDebugTargetThread.class);
+        when(t.isSuspended()).thenReturn(true);
+        when(t.getName()).thenReturn("Тонкий клиент [Иванов Иван] (1)");
+        when(t.getTopStackFrame()).thenReturn(top);
+        when(target.getThreads()).thenReturn(new IRuntimeDebugTargetThread[] { t });
+
+        String json = DebugJson.stateToMap(reader.toDebugState(sid, target)).toString();
+
+        assertFalse("ПДн в состоянии отладки: " + json, json.contains("Иванов"));
     }
 
     @Test

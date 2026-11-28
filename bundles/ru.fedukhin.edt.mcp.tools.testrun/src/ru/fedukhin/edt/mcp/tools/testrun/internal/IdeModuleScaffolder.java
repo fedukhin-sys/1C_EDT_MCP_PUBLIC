@@ -10,15 +10,21 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.List;
 import java.util.stream.Stream;
 import org.eclipse.core.resources.IFile;
+import org.eclipse.core.resources.IFolder;
 import org.eclipse.core.resources.IProject;
 import org.eclipse.core.resources.IResource;
 import org.eclipse.core.runtime.CoreException;
 import org.eclipse.emf.ecore.EObject;
 import ru.fedukhin.edt.mcp.core.api.ToolException;
 import ru.fedukhin.edt.mcp.tools.md.internal.BmPersistentExecutor;
+import ru.fedukhin.edt.mcp.tools.md.internal.BmSyncWaiter;
+import ru.fedukhin.edt.mcp.tools.md.internal.EditorBuffers;
+import ru.fedukhin.edt.mcp.tools.md.internal.FileEditLocks;
 import ru.fedukhin.edt.mcp.tools.md.internal.MdObjectFactory;
 import ru.fedukhin.edt.mcp.tools.md.internal.MdObjectLocator;
 import ru.fedukhin.edt.mcp.tools.md.internal.ModuleFileBootstrap;
@@ -39,11 +45,17 @@ public class IdeModuleScaffolder implements TestRunnerInstaller.ModuleScaffolder
 
     private static final String BOM = String.valueOf((char) 0xFEFF);
 
+    private final EditorBuffers buffers = new EditorBuffers();
+    private static final String CONFIGURATION_MDO = "src/Configuration/Configuration.mdo";
+
     private final BmPersistentExecutor executor;
     private final MdObjectFactory  factory;
     private final ModuleFileBootstrap bootstrap;
     private final PropertyAccessor properties;
     private final MdObjectLocator  locator;
+
+    /** Предел ожидания записи {@code Configuration.mdo} при проверке остатков. */
+    private final long configurationWaitMillis;
 
     @Inject
     public IdeModuleScaffolder(BmPersistentExecutor executor,
@@ -51,6 +63,17 @@ public class IdeModuleScaffolder implements TestRunnerInstaller.ModuleScaffolder
                                 ModuleFileBootstrap bootstrap,
                                 PropertyAccessor properties,
                                 MdObjectLocator locator) {
+        this(executor, factory, bootstrap, properties, locator, BmSyncWaiter.DEFAULT_MAX_MILLIS);
+    }
+
+    /** Test seam: свой предел ожидания {@code Configuration.mdo}. */
+    public IdeModuleScaffolder(BmPersistentExecutor executor,
+                                MdObjectFactory factory,
+                                ModuleFileBootstrap bootstrap,
+                                PropertyAccessor properties,
+                                MdObjectLocator locator,
+                                long configurationWaitMillis) {
+        this.configurationWaitMillis = configurationWaitMillis;
         this.executor       = executor;
         this.factory        = factory;
         this.bootstrap      = bootstrap;
@@ -87,6 +110,17 @@ public class IdeModuleScaffolder implements TestRunnerInstaller.ModuleScaffolder
         return found[0];
     }
 
+    /** Гейт по корню конфигурации: раннер пишет модули и врезку в модуль приложения. */
+    @Override
+    public void requireInstallable(IProject project) throws ToolException {
+        try {
+            executor.requireEditable(project, "Configuration");
+        } catch (ToolException e) {
+            throw new ToolException("раннер тестов не установлен: " + e.getMessage()
+                + ". Установите раннер в расширение: install_test_runner с проектом расширения этой конфигурации", e);
+        }
+    }
+
     @Override
     public void createClientModule(IProject project, String name) throws ToolException {
         createModuleWithRollback(project, name, /*server*/ false, /*client*/ true,
@@ -118,6 +152,11 @@ public class IdeModuleScaffolder implements TestRunnerInstaller.ModuleScaffolder
                                           String body) throws ToolException {
         String fqn = factory.create(project, "CommonModule", name, null, null);
         try {
+            // BM пишет .mdo асинхронно: пока файла нет, каталог модуля появляется «из ниоткуда» посреди
+            // создания Module.bsl, а откат ниже сносит то, что ещё пишется (chk.F2). Ждём с пределом;
+            // не дождались — идём дальше, ensureFolder терпит уже существующий каталог.
+            BmSyncWaiter.awaitStableFile(project, "src/CommonModules/" + name + "/" + name + ".mdo",
+                    BmSyncWaiter.DEFAULT_MAX_MILLIS);
             String modulePath = bootstrap.ensureModuleBsl(project, fqn);
             writeBody(project, modulePath, body);
             setFlags(project, fqn, server, client);
@@ -165,6 +204,8 @@ public class IdeModuleScaffolder implements TestRunnerInstaller.ModuleScaffolder
                     cfg.getCommonModules().remove(cm);
                 }
                 txn.detachTopObject(obj);
+            } catch (com._1c.g5.v8.bm.core.BmDeadlockDetectedException deadlock) {
+                throw deadlock;     // откат и повтор задачи делает контекст редактирования
             } catch (Throwable t) {
                 err[0] = t;
             }
@@ -176,15 +217,122 @@ public class IdeModuleScaffolder implements TestRunnerInstaller.ModuleScaffolder
                     err[0] instanceof Exception ex ? ex : new RuntimeException(err[0]));
         }
 
+        List<String> failedToDelete = new ArrayList<>();
         Path folder = commonModuleFolder(project, name);
-        if (!Files.exists(folder)) return;
-        try (Stream<Path> stream = Files.walk(folder)) {
-            stream.sorted(Comparator.reverseOrder())
-                  .forEach(p -> {
-                      try { Files.delete(p); } catch (IOException ignored) { /* best-effort */ }
-                  });
-        } catch (IOException e) {
-            throw new ToolException("delete CommonModule '" + name + "' failed: " + e.getMessage(), e);
+        if (Files.exists(folder)) {
+            try (Stream<Path> stream = Files.walk(folder)) {
+                stream.sorted(Comparator.reverseOrder())
+                      .forEach(p -> {
+                          try {
+                              Files.delete(p);
+                          } catch (IOException notDeleted) {
+                              // не молчим: остаток увидит leftovers(), а ниже падает ToolException
+                              failedToDelete.add(p + ": " + notDeleted.getMessage());
+                          }
+                      });
+            } catch (IOException e) {
+                throw new ToolException("delete CommonModule '" + name + "' failed: " + e.getMessage(), e);
+            }
+        }
+        // Файлы убраны мимо workspace: без refreshLocal EDT держит в кэше старое дерево, и повторный
+        // install упирается в «Ресурс уже существует» (chk.F2).
+        refreshModuleFolder(project, name);
+        if (!failedToDelete.isEmpty()) {
+            throw new ToolException("CommonModule '" + name + "': не удалены файлы " + failedToDelete);
+        }
+    }
+
+    /**
+     * Остатки модулей после снятия: каталог на диске, объект в BM, ссылка в {@code Configuration.mdo}.
+     * Workspace обновляется один раз на вызов. Строку в {@code Configuration.mdo} BM убирает асинхронно, поэтому
+     * сперва ждём стабильного файла и ещё ограниченное время, пока строка уйдёт; если стоит и после предела,
+     * это «запись может ещё идти», а не утверждение «не снят».
+     */
+    @Override
+    public List<String> leftovers(IProject project, List<String> fqns) {
+        IFolder modules = project.getFolder("src/CommonModules");
+        if (modules != null) {
+            try {
+                modules.refreshLocal(IResource.DEPTH_ONE, null);
+            } catch (CoreException e) {
+                // Диск уже в нужном состоянии; кэш workspace EDT подтянет при следующем обновлении.
+            }
+        }
+        BmSyncWaiter.awaitStableFile(project, CONFIGURATION_MDO, configurationWaitMillis);
+        List<String> names = new ArrayList<>();
+        for (String fqn : fqns) {
+            String name = moduleNameFromFqn(fqn);
+            if (name != null) names.add(name);
+        }
+        List<String> stillListed = mentionedInConfiguration(project, names, configurationWaitMillis);
+        List<String> left = new ArrayList<>();
+        for (String fqn : fqns) {
+            String name = moduleNameFromFqn(fqn);
+            if (name == null) continue;
+            if (Files.exists(commonModuleFolder(project, name))) {
+                left.add(fqn + ": каталог src/CommonModules/" + name + " остался на диске");
+            }
+            if (stillListed.contains(name)) {
+                left.add(fqn + ": строка в src/Configuration/Configuration.mdo ещё стоит - запись может ещё идти, "
+                    + "перепроверьте через несколько секунд (чтение файла или list_md_objects)");
+            }
+            if (inBm(project, fqn)) {
+                left.add(fqn + ": объект остался в модели BM");
+            }
+        }
+        return left;
+    }
+
+    private boolean inBm(IProject project, String fqn) {
+        boolean[] found = new boolean[1];
+        executor.execute(project, "MCP check leftovers " + fqn, (IBmSingleNamespaceTask<Void>) txn -> {
+            found[0] = txn.getTopObjectByFqn(fqn) != null;
+            return null;
+        });
+        return found[0];
+    }
+
+    /**
+     * Имена модулей, на которые {@code Configuration.mdo} ещё ссылается; файл перечитывается до предела, пока
+     * список не опустеет (блокирующее ожидание с пределом и нарастающей паузой, не холостой цикл).
+     */
+    private static List<String> mentionedInConfiguration(IProject project, List<String> names, long maxMillis) {
+        Path mdo = Path.of(project.getLocation().toOSString(), "src", "Configuration", "Configuration.mdo");
+        long deadline = System.currentTimeMillis() + maxMillis;
+        long pause = 50L;
+        while (true) {
+            List<String> listed = new ArrayList<>();
+            if (Files.isRegularFile(mdo)) {
+                String text;
+                try {
+                    text = Files.readString(mdo, StandardCharsets.UTF_8);
+                } catch (IOException e) {
+                    text = null; // прочитать не смогли: остаток не опровергнут, считаем стоящим
+                }
+                for (String name : names) {
+                    if (text == null || text.contains(">CommonModule." + name + "<")) listed.add(name);
+                }
+            }
+            long remaining = deadline - System.currentTimeMillis();
+            if (listed.isEmpty() || remaining <= 0) return listed;
+            try {
+                Thread.sleep(Math.min(pause, remaining));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return listed;
+            }
+            pause = Math.min(pause * 2, 800L);
+        }
+    }
+
+    /** Файлы убраны мимо workspace: родитель обновляется на один уровень, чтобы EDT не держал старое дерево. */
+    private static void refreshModuleFolder(IProject project, String name) {
+        IFolder folder = project.getFolder("src/CommonModules/" + name);
+        if (folder == null || !(folder.getParent() instanceof IFolder parent)) return;
+        try {
+            parent.refreshLocal(IResource.DEPTH_ONE, null);
+        } catch (CoreException e) {
+            // Файлы на диске уже в нужном состоянии; кэш workspace EDT подтянет при следующем обновлении.
         }
     }
 
@@ -208,6 +356,22 @@ public class IdeModuleScaffolder implements TestRunnerInstaller.ModuleScaffolder
      */
     @Override
     public void writeModuleBody(IProject project, String name, String body) throws ToolException {
+        // Проверка BOM и запись: один цикл под замком файла, общим с write_module и остальными правками .bsl.
+        IFile locked = project.getFile("src/CommonModules/" + name + "/Module.bsl");
+        if (locked == null) {
+            writeModuleBodyUnlocked(project, name, body);
+            return;
+        }
+        FileEditLocks.withLock(locked, () -> {
+            if (locked.exists()) {
+                buffers.requireSaved(locked);   // несохранённые правки в редакторе не затираются
+            }
+            writeModuleBodyUnlocked(project, name, body);
+            return null;
+        });
+    }
+
+    private void writeModuleBodyUnlocked(IProject project, String name, String body) throws ToolException {
         Path file = moduleFile(project, name);
         try {
             boolean hadBom = Files.isRegularFile(file)
@@ -230,12 +394,47 @@ public class IdeModuleScaffolder implements TestRunnerInstaller.ModuleScaffolder
 
     private void writeBody(IProject project, String modulePath, String body) throws ToolException {
         Path absolute = Path.of(project.getLocation().toOSString()).resolve(modulePath);
+        // Файл уже есть (повторная установка): запись под замком и не поверх несохранённого редактора.
+        IFile resource = project.getFile(modulePath);
+        if (resource != null && Files.exists(absolute)) {
+            FileEditLocks.withLock(resource, () -> {
+                buffers.requireSaved(resource);
+                writeBodyFile(absolute, modulePath, body);
+                return null;
+            });
+            return;
+        }
+        writeBodyFile(absolute, modulePath, body);
+    }
+
+    private static void writeBodyFile(Path absolute, String modulePath, String body) throws ToolException {
         try {
             Files.createDirectories(absolute.getParent());
             Files.writeString(absolute, body, StandardCharsets.UTF_8);
         } catch (IOException e) {
             throw new ToolException("write module body '" + modulePath + "' failed: " + e.getMessage(), e);
         }
+    }
+
+    @Override
+    public boolean ensureClientOrdinaryApplication(IProject project, String name) throws ToolException {
+        String fqn = "CommonModule." + name;
+        boolean[] changed = {false};
+        ToolException[] failure = {null};
+        executor.execute(project, "MCP update flags " + fqn, (IBmSingleNamespaceTask<Void>) txn -> {
+            try {
+                var module = (com._1c.g5.v8.dt.metadata.mdclass.CommonModule) locator.findTop(txn, fqn, project.getName());
+                if (!module.isClientOrdinaryApplication()) {
+                    module.setClientOrdinaryApplication(true);
+                    changed[0] = true;
+                }
+            } catch (ToolException e) {
+                failure[0] = e;
+            }
+            return null;
+        });
+        if (failure[0] != null) throw failure[0];
+        return changed[0];
     }
 
     private void setFlags(IProject project, String fqn,
@@ -247,6 +446,7 @@ public class IdeModuleScaffolder implements TestRunnerInstaller.ModuleScaffolder
                 EObject eobj = (EObject) bmObj;
                 properties.set(eobj, "CommonModule", project, "server", server);
                 properties.set(eobj, "CommonModule", project, "client", client);
+                properties.set(eobj, "CommonModule", project, "clientOrdinaryApplication", client);
             } catch (ToolException te) {
                 err[0] = te;
             }

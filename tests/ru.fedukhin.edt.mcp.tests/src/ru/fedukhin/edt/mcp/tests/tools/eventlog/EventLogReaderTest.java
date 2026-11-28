@@ -49,6 +49,80 @@ public class EventLogReaderTest {
         Files.writeString(dir.resolve(partitionName), sb.toString(), StandardCharsets.UTF_8);
     }
 
+    @Test public void applyProbeReturnsOnlyMatchingTimesAfterDeploy() throws Exception {
+        Path base = tmp.newFolder("apply").toPath();
+        Path dir = base.resolve("1Cv8Log");
+        String event = "_$Session$_.ConfigExtensionApplyError";
+        writeLog(dir, "20260406000000.lgp", List.of(
+            evt(20260406100359L, "E", 4, 9, "Ранее", 7),
+            evt(20260406100400L, "I", 4, 1, "Другое событие", 7),
+            evt(20260406100402L, "E", 4, 9, "Закрытое значение", 7)));
+        var since = java.time.LocalDateTime.parse("2026-04-06T10:04:00").atZone(java.time.ZoneId.systemDefault()).toInstant();
+        var ref = org.mockito.Mockito.mock(com._1c.g5.v8.dt.platform.services.model.InfobaseReference.class);
+        var file = org.mockito.Mockito.mock(com._1c.g5.v8.dt.platform.services.model.FileConnectionString.class);
+        org.mockito.Mockito.when(file.getFile()).thenReturn(base.toString());
+        org.mockito.Mockito.when(ref.getConnectionString()).thenReturn(file);
+        var check = new ru.fedukhin.edt.mcp.tools.infobase.internal.ExtensionApplyCheck(null, null);
+        var ctx = org.mockito.Mockito.mock(ru.fedukhin.edt.mcp.core.jobs.JobContext.class);
+        var output = check.checkLog(ctx, ref, since);
+        assertTrue(output.toString(), output.get("eventLog") instanceof java.util.Map<?, ?>);
+        var result = (java.util.Map<?, ?>) output.get("eventLog");
+        assertEquals(event, result.get("event"));
+        assertEquals(1L, ((Number) result.get("matched")).longValue());
+        assertEquals(List.of("2026-04-06T10:04:02"), result.get("times"));
+        org.junit.Assert.assertFalse(result.toString().contains("Закрытое значение"));
+    }
+
+    @Test public void lastRecordAtIncludesUnmatchedRecords() throws Exception {
+        Path dir = tmp.newFolder("last").toPath();
+        writeLog(dir, "20260406000000.lgp", List.of(evt(20260406100401L, "I", 1, 1, "", 1)));
+        var query = new EventLogQuery();
+        query.eventContains = "несуществующее событие";
+        var page = new EventLogReader().read(dir, query);
+        assertTrue(page.records.isEmpty());
+        assertEquals("2026-04-06T10:04:01", page.lastRecordAt);
+    }
+
+    @Test public void lgdLogRefusedWithFormatName() throws Exception {
+        Path dir = tmp.newFolder("sqlite").toPath();
+        Files.createFile(dir.resolve("1Cv8.lgd"));
+        try {
+            new EventLogReader().read(dir, new EventLogQuery());
+            org.junit.Assert.fail("ожидался отказ для SQLite");
+        } catch (ru.fedukhin.edt.mcp.core.api.ToolException e) {
+            assertTrue(e.getMessage().contains(".lgd"));
+        }
+    }
+
+    @Test public void matchingRecordWakesWaiter() throws Exception {
+        Path dir = tmp.newFolder("wait").toPath();
+        writeLog(dir, "20260406000000.lgp", List.of(evt(20260406100400L, "I", 1, 1, "", 1)));
+        var query = new EventLogQuery();
+        query.eventContains = "Update";
+        var executor = java.util.concurrent.Executors.newSingleThreadExecutor();
+        try {
+            var result = executor.submit(() -> new EventLogReader().readUntilMatch(dir, query, 5));
+            assertTrue(!result.isDone());
+            Files.writeString(dir.resolve("20260406000000.lgp"), evt(20260406100401L, "I", 1, 13, "", 1) + "\n",
+                java.nio.file.StandardOpenOption.APPEND);
+            assertEquals(1L, result.get(6, java.util.concurrent.TimeUnit.SECONDS).matchedTotal);
+        } finally { executor.shutdownNow(); }
+    }
+
+    @Test public void exactAndPrefixExclusionsApplyBeforePageLimit() throws Exception {
+        Path dir = tmp.newFolder("exclude").toPath();
+        writeLog(dir,"20260406000000.lgp",List.of(
+                evt(20260406120000L,"I",1,1,"excluded",1),
+                evt(20260406120100L,"E",1,9,"retained",1),
+                evt(20260406120200L,"I",1,13,"excluded by prefix",1)));
+        var q = new EventLogQuery();
+        q.excludeEvents(List.of("_$Session$_.Start","_$Data$_.*"));
+        q.limit = 1;
+        var page = new EventLogReader().read(dir,q);
+        assertEquals(1,page.matchedTotal);
+        assertEquals("retained",page.records.get(0).comment);
+    }
+
     @Test
     public void filtersByUserAndSeverity() throws Exception {
         Path dir = tmp.newFolder("log").toPath();

@@ -31,8 +31,25 @@ import com._1c.g5.v8.dt.platform.version.Version;
 import org.junit.Test;
 import ru.fedukhin.edt.mcp.core.api.ToolException;
 import ru.fedukhin.edt.mcp.tools.client.internal.ClientLauncher;
+import ru.fedukhin.edt.mcp.tools.client.internal.InfobaseVersions;
 
 public class ClientLauncherTest {
+
+    @Test
+    public void fullVersionUsesExactBuildIncludingInfobaseDefault() throws Exception {
+        var manager = mock(IResolvableRuntimeInstallationManager.class);
+        var ref = mock(InfobaseReference.class);
+        var components = java.util.List.of("thin");
+        var installed = mock(IResolvableRuntimeInstallation.class);
+        when(manager.resolveByFullVersion(ClientLauncher.RUNTIME_TYPE_ID, "8.5.1.1423", components, AppArch.AUTO))
+                .thenReturn(installed);
+        when(ref.getVersion()).thenReturn("8.5.1.1423", " ");
+        when(ref.getDefaultVersion()).thenReturn("8.5.1.1423");
+        assertSame(installed, InfobaseVersions.resolve(ref, manager, components));
+        assertSame(installed, InfobaseVersions.resolve(ref, manager, components));
+        org.mockito.Mockito.verify(manager, org.mockito.Mockito.times(2)).resolveByFullVersion(
+                ClientLauncher.RUNTIME_TYPE_ID, "8.5.1.1423", components, AppArch.AUTO);
+    }
 
     @SuppressWarnings({"unchecked", "rawtypes"})
     @Test
@@ -62,7 +79,12 @@ public class ClientLauncherTest {
                 eq(IRuntimeComponentTypes.THIN_CLIENT))).thenReturn(info);
 
         ClientLauncher launcher = new ClientLauncher(im, cm);
-        Process p = launcher.launch(ref, "thin", "user1", "pwd1");
+        var path = java.nio.file.Path.of("внешняя обработка.epf").toAbsolutePath();
+        Process p = launcher.launch(ref, "thin", "user1", "pwd1", path, "проверка");
+        var arguments = ArgumentCaptor.forClass(RuntimeExecutionArguments.class);
+        org.mockito.Mockito.verify(thinLauncher).startClientByInfobaseReference(eq(component), eq(ref), arguments.capture());
+        assertEquals(path, arguments.getValue().getExternalObjectDumpPath());
+        assertEquals("проверка", arguments.getValue().getStartupOption());
         assertSame(expected, p);
     }
 

@@ -14,6 +14,8 @@ import ru.fedukhin.edt.mcp.tools.debug.internal.DebugJson;
 /** {@code list_breakpoints} — list all BSL line breakpoints registered in the workspace. */
 public class ListBreakpointsTool implements IMcpTool {
 
+    @Override public boolean readOnly() { return true; }
+
     private final BreakpointService service;
 
     @Inject

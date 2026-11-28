@@ -10,6 +10,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import ru.fedukhin.edt.mcp.core.api.ToolProperty;
 import ru.fedukhin.edt.mcp.core.api.IMcpTool;
 import ru.fedukhin.edt.mcp.core.api.ToolException;
 import ru.fedukhin.edt.mcp.tools.eventlog.internal.EventLogLocator;
@@ -26,6 +27,8 @@ import ru.fedukhin.edt.mcp.tools.infobase.internal.InfobaseRegistry;
  */
 public class QueryEventLogTool implements IMcpTool {
 
+    @Override public boolean readOnly() { return true; }
+
     private static final int MAX_LIMIT = 10_000;
 
     private final InfobaseRegistry registry;
@@ -37,10 +40,8 @@ public class QueryEventLogTool implements IMcpTool {
 
     @Override public String name() { return "query_event_log"; }
     @Override public String description() {
-        // Требование «один из name/uuid/logDir» объявлено в схеме через anyOf (публикуется
-        // через JsonSchemaExtras); словами дублируем для клиентов, не читающих anyOf.
         return "Query the 1C event log (.lgf/.lgp) with filters: date range, user, event, severity, "
-             + "comment, metadata. Requires exactly one of: name, uuid, or logDir.";
+             + "comment, metadata. Specify logDir or a registered infobase (uuid or name).";
     }
 
     @Override public Map<String, Object> inputSchema() {
@@ -49,7 +50,7 @@ public class QueryEventLogTool implements IMcpTool {
         properties.put("uuid",        strProp("Infobase UUID registered in EDT"));
         properties.put("logDir",      strProp("Direct path to the 1Cv8Log directory (skips infobase lookup)"));
         properties.put("srvinfoDir",  strProp("Override srvinfo path for SERVER infobases"));
-        properties.put("clusterPort", intProp("Cluster manager port (default: from Srvr=host:port of the infobase, otherwise 1541)"));
+        properties.put("clusterPort", intProp("Server cluster manager port. Defaults to the Srvr port or 1541."));
 
         properties.put("from", strProp("Inclusive start date/time, ISO-8601 (e.g. 2026-04-01 or 2026-04-01T08:00:00)"));
         properties.put("to",   strProp("Inclusive end date/time, ISO-8601 (e.g. 2026-05-31T23:59:59)"));
@@ -59,6 +60,7 @@ public class QueryEventLogTool implements IMcpTool {
         properties.put("userUuid",        arrOfStr("User UUID(s) — alternative to user name"));
         properties.put("application",     arrOfStr("Application name(s) (e.g. 1CV8C, Designer, BackgroundJob)"));
         properties.put("event",           arrOfStr("Exact event name(s) (e.g. \"_$Data$_.Update\")"));
+        properties.put("excludeEvents", arrOfStr("Exclude event names or prefixes ending in * before paging"));
         properties.put("eventContains",   strProp("Substring filter on the event name (case-insensitive)"));
         properties.put("commentContains", strProp("Substring filter on the comment field (case-insensitive)"));
         properties.put("metadataContains",strProp("Substring filter on the metadata name (case-insensitive)"));
@@ -72,25 +74,23 @@ public class QueryEventLogTool implements IMcpTool {
         Map<String, Object> limit = new LinkedHashMap<>();
         limit.put("type", "integer"); limit.put("minimum", 1); limit.put("maximum", MAX_LIMIT);
         limit.put("default", 100);
-        properties.put("limit", limit);
+        properties.put("limit", ToolProperty.described(limit, "Maximum number of entries to return"));
 
         Map<String, Object> offset = new LinkedHashMap<>();
         offset.put("type", "integer"); offset.put("minimum", 0); offset.put("default", 0);
-        properties.put("offset", offset);
+        properties.put("offset", ToolProperty.described(offset, "Number of filtered entries to skip"));
 
         Map<String, Object> order = new LinkedHashMap<>();
         order.put("type", "string"); order.put("enum", List.of("date_asc", "date_desc"));
         order.put("default", "date_asc");
-        properties.put("order", order);
+        properties.put("order", ToolProperty.described(order, "Order events by timestamp"));
+        properties.put("waitForEvent", Map.of("type", "boolean", "description", "Wait for a matching page (default 30s)."));
+        properties.put("waitSeconds", ToolProperty.described(Map.of("type", "integer", "minimum", 0, "maximum", 180),
+            "Seconds to wait for the operation"));
 
         Map<String, Object> schema = new LinkedHashMap<>();
         schema.put("type", "object");
         schema.put("properties", properties);
-        schema.put("anyOf", List.of(
-            Map.of("required", List.of("name")),
-            Map.of("required", List.of("uuid")),
-            Map.of("required", List.of("logDir"))
-        ));
         schema.put("additionalProperties", false);
         return schema;
     }
@@ -99,13 +99,19 @@ public class QueryEventLogTool implements IMcpTool {
         Path logDir = resolveLogDir(args);
         EventLogQuery q = buildQuery(args);
         EventLogReader reader = new EventLogReader();
-        EventLogReader.Page page = reader.read(logDir, q);
+        boolean waiting = !Boolean.FALSE.equals(args.get("waitForEvent"));
+        int seconds = args.get("waitSeconds") instanceof Number number ? number.intValue()
+                : Boolean.TRUE.equals(args.get("waitForEvent")) ? 30 : 0;
+        if (seconds < 0 || seconds > 180) throw new ToolException("waitSeconds должен быть от 0 до 180");
+        EventLogReader.Page page = reader.readUntilMatch(logDir, q, waiting ? seconds : 0);
 
         List<Map<String, Object>> records = new ArrayList<>(page.records.size());
         for (EventRecord ev : page.records) records.add(serialise(ev));
 
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("logDir", logDir.toString());
+        out.put("lastRecordAt", page.lastRecordAt);
+        out.put("maskedCount", 0);
         out.put("matched", page.matchedTotal);
         out.put("scanned", page.scanned);
         out.put("returned", records.size());
@@ -171,6 +177,7 @@ public class QueryEventLogTool implements IMcpTool {
         q.userUuid(asStringList(args.get("userUuid")));
         q.application(asStringList(args.get("application")));
         q.event(asStringList(args.get("event")));
+        q.excludeEvents(asStringList(args.get("excludeEvents")));
         q.eventContains    = (String) args.get("eventContains");
         q.commentContains  = (String) args.get("commentContains");
         q.metadataContains = (String) args.get("metadataContains");
@@ -269,11 +276,33 @@ public class QueryEventLogTool implements IMcpTool {
 
     @Override public boolean returnsInfobaseData() { return true; }
 
-    /** name/uuid — объявленные аргументы этого инструмента, поэтому им можно верить. */
+    /**
+     * Ключ называет ту базу, чей журнал реально читается: {@code resolveLogDir} берёт {@code logDir}, затем
+     * {@code uuid}, затем {@code name}. Иначе {@code name} базы с флагом {@code false} рядом с {@code uuid},
+     * {@code logDir} или {@code srvinfoDir} другой базы отдал бы её журнал без маски. Путь от клиента базу не
+     * называет, поэтому ключа нет: обезличиваем всегда.
+     */
     @Override public String privacyInfobaseKey(Map<String, Object> args) {
-        if (args == null) return null;
-        if (args.get("name") instanceof String s && !s.isBlank()) return s;
-        if (args.get("uuid") instanceof String s && !s.isBlank()) return s;
-        return null;
+        if (args == null || nonBlank(args.get("logDir")) != null || nonBlank(args.get("srvinfoDir")) != null) {
+            return null;
+        }
+        String name = nonBlank(args.get("name"));
+        String uuid = nonBlank(args.get("uuid"));
+        if (uuid == null) return name;
+        return name == null || sameInfobase(name, uuid) ? uuid : null;
+    }
+
+    private static String nonBlank(Object value) {
+        return value instanceof String s && !s.isBlank() ? s : null;
+    }
+
+    private boolean sameInfobase(String name, String uuid) {
+        try {
+            return registry.findByName(name)
+                .map(ref -> uuid.equalsIgnoreCase(String.valueOf(ref.getUuid())))
+                .orElse(false);
+        } catch (RuntimeException e) {
+            return false;   // сверить не удалось: база неизвестна, обезличиваем
+        }
     }
 }

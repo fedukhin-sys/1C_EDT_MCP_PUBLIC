@@ -45,6 +45,7 @@ import ru.fedukhin.edt.mcp.tools.md.ListAttributesTool;
 import ru.fedukhin.edt.mcp.tools.md.ListMdObjectsTool;
 import ru.fedukhin.edt.mcp.tools.md.RenameAttributeTool;
 import ru.fedukhin.edt.mcp.tools.md.RenameMdObjectTool;
+import ru.fedukhin.edt.mcp.tools.md.DeleteMdObjectTool;
 import ru.fedukhin.edt.mcp.tools.md.SetMdPropertyTool;
 import ru.fedukhin.edt.mcp.tools.md.internal.AttributeFactory;
 import ru.fedukhin.edt.mcp.tools.md.internal.BmPersistentExecutor;
@@ -77,7 +78,10 @@ public final class ToolsMdModule extends AbstractServiceAwareModule {
     @Override protected void doConfigure() {
         // Public EDT services
         bind(IBmModelManager.class).toService();
+        bind(com._1c.g5.v8.dt.core.platform.IDerivedDataManagerProvider.class).toService();
         bind(IV8ProjectManager.class).toService();
+        bind(com._1c.g5.v8.dt.md.extension.IMdAdoptedPropertyAccess.class).toService();
+        bind(com._1c.g5.v8.dt.md.extension.IMdPropertyTypeProvider.class).toService();
         bind(IConfigurationProvider.class).toService();
         bind(IResourceLookup.class).toService();
 
@@ -122,6 +126,7 @@ public final class ToolsMdModule extends AbstractServiceAwareModule {
         bind(GetMdObjectTool.class);
         bind(CreateMdObjectTool.class);
         bind(RenameMdObjectTool.class);
+        bind(DeleteMdObjectTool.class);
         bind(SetMdPropertyTool.class);
         bind(ListAttributesTool.class);
         bind(AddAttributeTool.class);

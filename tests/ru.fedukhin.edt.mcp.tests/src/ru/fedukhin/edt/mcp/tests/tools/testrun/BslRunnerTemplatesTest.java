@@ -9,6 +9,15 @@ import ru.fedukhin.edt.mcp.tools.testrun.internal.BslRunnerTemplates;
 
 public class BslRunnerTemplatesTest {
 
+    @org.junit.Test
+    public void clientInvocationExcludedFromWebCompilation() {
+        String body = BslRunnerTemplates.clientModuleBody("TestServer");
+        int unsupported = body.indexOf("Выполнить(Тест.module");
+        int web = body.lastIndexOf("#Если ВебКлиент Тогда", unsupported);
+        org.junit.Assert.assertTrue(web >= 0 && body.indexOf("#Иначе", web) < unsupported);
+        org.junit.Assert.assertTrue(body.indexOf("#КонецЕсли", web) > unsupported);
+    }
+
     @Test public void clientModuleBody_entryProcedure_callsServerAndExits() {
         String body = BslRunnerTemplates.clientModuleBody("EDT_MCP_TestRunner_Сервер_Demo");
         assertEquals("ВыполнитьЕсли7bПараметр should appear exactly once",

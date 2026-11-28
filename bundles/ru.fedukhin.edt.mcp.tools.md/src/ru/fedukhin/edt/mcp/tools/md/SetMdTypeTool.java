@@ -9,18 +9,19 @@ import java.util.Map;
 import java.util.function.Supplier;
 import org.eclipse.core.resources.IFile;
 import org.eclipse.core.resources.IProject;
-import org.eclipse.core.resources.IResource;
 import org.eclipse.core.resources.IWorkspaceRoot;
 import org.eclipse.core.resources.ResourcesPlugin;
-import org.eclipse.core.runtime.CoreException;
-import org.eclipse.core.runtime.NullProgressMonitor;
+import ru.fedukhin.edt.mcp.core.api.ToolProperty;
 import ru.fedukhin.edt.mcp.core.api.IMcpTool;
+import ru.fedukhin.edt.mcp.core.api.PostWriteMarkers;
 import ru.fedukhin.edt.mcp.core.api.ToolException;
+import ru.fedukhin.edt.mcp.tools.md.internal.MdNames;
 import ru.fedukhin.edt.mcp.tools.md.internal.MdObjectKind;
 import ru.fedukhin.edt.mcp.tools.md.internal.MdObjectRegistry;
 import ru.fedukhin.edt.mcp.tools.md.internal.MdoFileEditor;
 import ru.fedukhin.edt.mcp.tools.md.internal.MdoFileEditor.AttrLocator;
 import ru.fedukhin.edt.mcp.tools.md.internal.TypeStringParser;
+import ru.fedukhin.edt.mcp.tools.md.internal.BmSyncWaiter;
 
 /**
  * {@code set_md_type} — устанавливает тип произвольного Attribute/Dimension/Resource
@@ -45,6 +46,8 @@ import ru.fedukhin.edt.mcp.tools.md.internal.TypeStringParser;
  * (используй {@code add_attribute} / {@code add_tabular_section_attribute} для создания).
  */
 public final class SetMdTypeTool implements IMcpTool {
+
+    @Override public boolean destructive() { return true; }
 
     private final Supplier<IWorkspaceRoot> rootSupplier;
     private final MdoFileEditor           mdoEditor;
@@ -90,9 +93,10 @@ public final class SetMdTypeTool implements IMcpTool {
     public Map<String, Object> inputSchema() {
         Map<String, Object> str = Map.of("type", "string");
         Map<String, Object> props = new LinkedHashMap<>();
-        props.put("project", str);
-        props.put("fqn",     str);
-        props.put("type",    Map.of());
+        props.put("waitMarkers", PostWriteMarkers.option());
+        props.put("project", ToolProperty.described(str, "EDT workspace project name"));
+        props.put("fqn",     ToolProperty.described(str, "Fully qualified metadata name"));
+        props.put("type",    ToolProperty.described(Map.of(), "1C type expression"));
         Map<String, Object> schema = new LinkedHashMap<>();
         schema.put("type", "object");
         schema.put("properties", props);
@@ -160,13 +164,14 @@ public final class SetMdTypeTool implements IMcpTool {
             throw new ToolException("'type' must be a non-empty string or array of strings");
         }
         for (String t : typeExprs) parser.parseOne(t);
+        TypeStringParser.requireBoundedStringInComposite(typeExprs);
 
         IProject project = rootSupplier.get().getProject(projectName);
         if (project == null || !project.exists() || !project.isOpen()) {
             throw new ToolException("project '" + projectName + "' not found or not open");
         }
-        try { project.refreshLocal(IResource.DEPTH_INFINITE, new NullProgressMonitor()); }
-        catch (CoreException ignored) { /* best-effort */ }
+        BmSyncWaiter.refresh(project);
+        MdNames.warnUnresolvedRefs(project, registry, typeExprs);
 
         MdObjectKind kindMeta = registry.get(p.kind);
         if (kindMeta == null || kindMeta.folderName() == null) {
@@ -185,16 +190,14 @@ public final class SetMdTypeTool implements IMcpTool {
             replaced = mdoEditor.setAttributeType(mdoFile, p.locator, typeExprs);
         }
 
-        if (bmModelManager != null) {
-            try { bmModelManager.waitModelSynchronization(project); }
-            catch (Throwable ignored) { /* best-effort */ }
-        }
+        BmSyncWaiter.awaitModelOrWarnNoRefresh(bmModelManager, project);
 
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("fqn",      fqn);
         result.put("type",     typeArg);
         result.put("mdoPath",  mdoPath);
         result.put("replaced", replaced);
+        if (Boolean.TRUE.equals(args.get("waitMarkers"))) PostWriteMarkers.collect(mdoFile, result);
         return result;
     }
 

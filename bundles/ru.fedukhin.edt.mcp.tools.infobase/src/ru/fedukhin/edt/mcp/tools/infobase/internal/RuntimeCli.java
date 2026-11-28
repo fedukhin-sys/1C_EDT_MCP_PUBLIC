@@ -241,6 +241,15 @@ public class RuntimeCli {
      * <p>{@code IRuntimeRegistry.getRuntime(String)} принимает id среды, а не версию, поэтому
      * поиск идёт перебором {@code getRuntimes()} — так отказ получается понятным.
      */
+    /** Пакетный конфигуратор для отдельной файловой базы, без регистрации и открытия проекта EDT. */
+    public DesignerBatch.Result fileDesigner(Path location, String version, List<String> operation,
+            org.eclipse.core.runtime.IProgressMonitor monitor, Duration timeout) throws ToolException {
+        requireRegisteredVersion(version);
+        var arguments = new ArrayList<>(List.of("/F",location.toString()));
+        arguments.addAll(operation);
+        return batch.run(executableResolver.resolve(version),arguments,monitor,timeout);
+    }
+
     private void requireRegisteredVersion(String version) throws ToolException {
         for (IRuntime r : registry.getRuntimes()) {
             String known = String.valueOf(r.getVersion());

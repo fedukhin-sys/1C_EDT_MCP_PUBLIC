@@ -1,13 +1,12 @@
 package ru.fedukhin.edt.mcp.tools.client.internal;
 
+import com._1c.g5.v8.dt.platform.services.core.infobases.IInfobaseAccessManager;
+import com._1c.g5.v8.dt.platform.services.core.infobases.IInfobaseAccessSettings;
+import com._1c.g5.v8.dt.platform.services.model.InfobaseAccess;
+import com._1c.g5.v8.dt.platform.services.model.InfobaseReference;
 import jakarta.inject.Inject;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Optional;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ExecutionException;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
 import org.eclipse.core.runtime.CoreException;
 import org.eclipse.core.runtime.NullProgressMonitor;
 import org.eclipse.debug.core.ILaunch;
@@ -38,6 +37,8 @@ public class LaunchConfigService {
         "com._1c.g5.v8.dt.debug.core.ATTR_APPLICATION_ID";
     public static final String ATTR_RUNTIME_INSTALLATION =
         "com._1c.g5.v8.dt.debug.core.ATTR_RUNTIME_INSTALLATION";
+    public static final String ATTR_STARTUP_OPTION =
+        "com._1c.g5.v8.dt.launching.core.ATTR_STARTUP_OPTION";
     public static final String ATTR_CLIENT_TYPE =
         "com._1c.g5.v8.dt.launching.core.ATTR_CLIENT_TYPE";
     public static final String ATTR_CLIENT_AUTO_SELECT =
@@ -46,14 +47,40 @@ public class LaunchConfigService {
         "com._1c.g5.v8.dt.launching.core.ATTR_LAUNCH_USER_NAME";
     public static final String ATTR_LAUNCH_USER_PASSWORD =
         "com._1c.g5.v8.dt.launching.core.ATTR_LAUNCH_USER_PASSWORD";
+    public static final String ATTR_USE_INFOBASE_ACCESS =
+        "com._1c.g5.v8.dt.launching.core.ATTR_LAUNCH_USER_USE_INFOBASE_ACCESS";
     public static final String ATTR_OS_INFOBASE_ACCESS =
         "com._1c.g5.v8.dt.launching.core.ATTR_LAUNCH_OS_INFOBASE_ACCESS";
 
     private final ILaunchManager launchManager;
 
-    @Inject
+    private final IInfobaseAccessManager accessManager;
+
     public LaunchConfigService(ILaunchManager launchManager) {
+        this(launchManager, null);
+    }
+
+    @Inject
+    public LaunchConfigService(ILaunchManager launchManager, IInfobaseAccessManager accessManager) {
         this.launchManager = launchManager;
+        this.accessManager = accessManager;
+    }
+
+    /** Имя для сопоставления с журналом выбранной базы. Запуск выполняет сам профиль EDT. */
+    public String diagnosticUser(ILaunchConfiguration profile, InfobaseReference ref) throws CoreException {
+        if (!profile.getAttribute(ATTR_USE_INFOBASE_ACCESS, true)) {
+            return profile.getAttribute(ATTR_OS_INFOBASE_ACCESS, false) ? null
+                : profile.getAttribute(ATTR_LAUNCH_USER_NAME, "");
+        }
+        if (accessManager == null) return null;
+        try {
+            var settings = accessManager.resolveSettings(ref);
+            if (settings != null && settings != IInfobaseAccessSettings.NOT_DEFINED
+                    && settings.access() == InfobaseAccess.INFOBASE) return settings.userName();
+        } catch (CoreException e) {
+            // Без сохранённых настроек оставляем сопоставление сеанса неопределённым.
+        }
+        return null;
     }
 
     /** Все конфигурации типа {@link #RUNTIME_CLIENT_TYPE_ID} из workspace. */
@@ -85,34 +112,26 @@ public class LaunchConfigService {
         throw new ToolException("launch configuration '" + name + "' not found; available: " + names);
     }
 
-    /**
-     * Запуск конфигурации с ожиданием завершения {@code launch()} не дольше
-     * {@code timeoutSeconds}. Пустой результат — таймаут: запуск НЕ прерывается
-     * (EDT может долго обновлять ИБ перед стартом клиента), он продолжается в фоне.
-     */
-    public Optional<ILaunch> launchWithTimeout(ILaunchConfiguration configuration, String mode,
-                                               int timeoutSeconds) throws ToolException {
-        CompletableFuture<ILaunch> future = new CompletableFuture<>();
-        Thread worker = new Thread(() -> {
-            try {
-                future.complete(configuration.launch(mode, new NullProgressMonitor()));
-            } catch (Throwable e) {
-                future.completeExceptionally(e);
+    /** Старт через профиль EDT. Отмену самой EDT различаем от запроса отмены задания MCP. */
+    public record Attempt(ILaunch launch, boolean monitorCanceled) {}
+
+    public Attempt launch(ILaunchConfiguration configuration, String mode,
+                          org.eclipse.core.runtime.IProgressMonitor jobMonitor) throws ToolException {
+        class LaunchMonitor extends NullProgressMonitor {
+            boolean cancelledByEdt() { return super.isCanceled(); }
+
+            @Override public boolean isCanceled() {
+                return super.isCanceled() || jobMonitor.isCanceled();
             }
-        }, "mcp-run-launch-configuration");
-        worker.setDaemon(true);
-        worker.start();
+        }
+        var monitor = new LaunchMonitor();
         try {
-            return Optional.of(future.get(timeoutSeconds, TimeUnit.SECONDS));
-        } catch (TimeoutException e) {
-            return Optional.empty();
-        } catch (ExecutionException e) {
-            Throwable cause = e.getCause() == null ? e : e.getCause();
-            throw new ToolException("launch of '" + configuration.getName() + "' failed: "
-                + cause.getMessage(), cause);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new ToolException("launch of '" + configuration.getName() + "' interrupted");
+            if (monitor.isCanceled()) throw new org.eclipse.core.runtime.OperationCanceledException();
+            return new Attempt(configuration.launch(mode, monitor), monitor.cancelledByEdt());
+        } catch (org.eclipse.core.runtime.OperationCanceledException e) {
+            throw e;
+        } catch (CoreException | RuntimeException e) {
+            throw new ToolException("Не удалось запустить профиль '" + configuration.getName() + "': " + e.getMessage(), e);
         }
     }
 }

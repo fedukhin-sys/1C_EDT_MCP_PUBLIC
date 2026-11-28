@@ -13,6 +13,8 @@ import ru.fedukhin.edt.mcp.core.api.ToolException;
 
 public class ListRuntimeVersionsTool implements IMcpTool {
 
+    @Override public boolean readOnly() { return true; }
+
     private final IRuntimeRegistry runtimeRegistry;
 
     @Inject

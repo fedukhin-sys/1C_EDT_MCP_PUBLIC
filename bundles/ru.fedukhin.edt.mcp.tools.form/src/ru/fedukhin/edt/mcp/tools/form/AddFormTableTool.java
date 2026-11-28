@@ -9,7 +9,9 @@ import org.eclipse.core.resources.IFile;
 import org.eclipse.core.resources.IProject;
 import org.eclipse.core.resources.IWorkspaceRoot;
 import org.eclipse.core.resources.ResourcesPlugin;
+import ru.fedukhin.edt.mcp.core.api.ToolProperty;
 import ru.fedukhin.edt.mcp.core.api.IMcpTool;
+import ru.fedukhin.edt.mcp.core.api.PostWriteMarkers;
 import ru.fedukhin.edt.mcp.core.api.ToolException;
 import ru.fedukhin.edt.mcp.tools.form.internal.FormFileEditor;
 
@@ -26,6 +28,8 @@ import ru.fedukhin.edt.mcp.tools.form.internal.FormFileEditor;
  */
 public final class AddFormTableTool implements IMcpTool {
 
+    @Override public boolean readOnly() { return false; }
+
     private final Supplier<IWorkspaceRoot> rootSupplier;
     private final FormFileEditor           editor;
 
@@ -41,20 +45,20 @@ public final class AddFormTableTool implements IMcpTool {
 
     @Override public String name()        { return "add_form_table"; }
     @Override public String description() {
-        return "Add a Table bound to a TabularSection or DynamicList. Columns are added "
-             + "via add_form_field with parentPath=<table name>.";
+        return "Create a bound table. Add columns with add_form_field(parentPath=table name).";
     }
 
     @Override
     public Map<String, Object> inputSchema() {
         Map<String, Object> str = Map.of("type", "string");
         Map<String, Object> props = new LinkedHashMap<>();
-        props.put("project",    str);
-        props.put("formFqn",    str);
-        props.put("name",       str);
-        props.put("dataPath",   str);
-        props.put("parentPath", str);
-        props.put("title",      str);
+        props.put("waitMarkers", PostWriteMarkers.option());
+        props.put("project",    ToolProperty.described(str, "EDT workspace project name"));
+        props.put("formFqn",    ToolProperty.described(str, "Fully qualified form name"));
+        props.put("name",       ToolProperty.described(str, "Name of the metadata item"));
+        props.put("dataPath",   ToolProperty.described(str, "Form data path bound to the item"));
+        props.put("parentPath", ToolProperty.described(str, "Parent item path in the form"));
+        props.put("title",      ToolProperty.described(str, "Display title"));
         Map<String, Object> schema = new LinkedHashMap<>();
         schema.put("type", "object");
         schema.put("properties", props);
@@ -92,6 +96,8 @@ public final class AddFormTableTool implements IMcpTool {
         result.put("dataPath",   dataPath);
         result.put("parentPath", parentPath);
         result.put("formPath",   formPath);
+        editor.reportModelState(project, formFqn, "Table", tableName, result);
+        if (Boolean.TRUE.equals(args.get("waitMarkers"))) PostWriteMarkers.collect(formFile, result);
         return result;
     }
 

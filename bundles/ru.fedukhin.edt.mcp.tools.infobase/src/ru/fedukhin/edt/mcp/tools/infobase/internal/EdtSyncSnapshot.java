@@ -5,6 +5,8 @@ import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -35,8 +37,52 @@ public final class EdtSyncSnapshot {
 
     private EdtSyncSnapshot() {}
 
-    /** Записанное состояние одного проекта: путь → подпись ({@code null} — подписи нет), отметка времени (мс; 0 — нет). */
-    public record Recorded(Map<String, byte[]> files, long timestamp) {}
+    /**
+     * Записанное состояние одного проекта: путь → подпись ({@code null} — подписи нет), отметка времени (мс; 0 — нет),
+     * UUID {@code Configuration} проекта на момент записи ({@code null} — не записан или геттера нет в этой версии EDT).
+     */
+    public record Recorded(Map<String, byte[]> files, long timestamp, String configurationUuid) {
+        public Recorded(Map<String, byte[]> files, long timestamp) {
+            this(files, timestamp, null);
+        }
+    }
+
+    /** Что известно о прошлой синхронизации проекта с базой. */
+    public enum PreviousStatus {
+        /** UUID записан. */
+        RECORDED,
+        /** Снимка нет или он без UUID: EDT сравнит UUID проекта с пустым значением и пойдёт в полную загрузку. */
+        NONE,
+        /** Внутреннего API нет в этой версии EDT: узнать нельзя, и деплой на такой ветке не запрещается. */
+        UNAVAILABLE,
+        /** API есть, но вызов сбоит (EDT загружается, снимок не читается): режим загрузки неизвестен только сейчас. */
+        FAILED
+    }
+
+    /**
+     * Итог {@link #previous}.
+     *
+     * @param uuid записанный UUID; не {@code null} только у {@link PreviousStatus#RECORDED}
+     * @param snapshotAbsent EDT подтвердила отсутствие записи проекта, включая чтение с диска без держателя
+     * @param reason почему {@link PreviousStatus#UNAVAILABLE} или {@link PreviousStatus#FAILED}
+     */
+    public record Previous(PreviousStatus status, String uuid, String reason, boolean snapshotAbsent) {
+        public static Previous recorded(String uuid) {
+            return new Previous(PreviousStatus.RECORDED, uuid, null, false);
+        }
+
+        public static Previous none() {
+            return new Previous(PreviousStatus.NONE, null, null, true);
+        }
+
+        public static Previous unavailable(String reason) {
+            return new Previous(PreviousStatus.UNAVAILABLE, null, reason, false);
+        }
+
+        public static Previous failed(String reason) {
+            return new Previous(PreviousStatus.FAILED, null, reason, false);
+        }
+    }
 
     /**
      * Снимок пары: {@code memory} и {@code disk} — по имени проекта (конфигурации и расширений); проекта в карте нет —
@@ -105,6 +151,158 @@ public final class EdtSyncSnapshot {
     }
 
     /**
+     * UUID, с которым {@code UpdateInfobaseFlow.start} сравнит UUID {@code Configuration} проекта, только чтение. Источник
+     * тот же, что у начала потока синхронизации: состояние держателя в памяти, а без держателя (после перезапуска EDT,
+     * новая база) — {@code readState} хранилища снимка, как при его создании. Сам держатель не создаётся: он изменил бы
+     * ответ {@code isProjectDirty}. Хранилище создаёт каталог только при записи, поэтому нет каталога — нет снимка.
+     *
+     * @param project проект конфигурации или расширения
+     */
+    public static Previous previous(Object delegate, IProject project, InfobaseReference infobase) {
+        try {
+            Method calculateStoreProject = declaredMethod(delegate.getClass(), "calculateStoreProject", IProject.class);
+            Method findHolder = declaredMethod(delegate.getClass(), "findProjectInfobaseSynchronizationStateHolder",
+                IProject.class, InfobaseReference.class);
+            Object storeProject = calculateStoreProject.invoke(delegate, project);
+            Object found = findHolder.invoke(delegate, storeProject, infobase);
+            Object holder = found instanceof Optional<?> optional ? optional.orElse(null) : found;
+            Object state;
+            if (holder != null) {
+                Object lock = declaredField(delegate.getClass(), "lock").get(delegate);
+                if (lock == null) return Previous.failed("EDT не отдала замок состояния синхронизации");
+                Field stateField = declaredField(holder.getClass(), "state");
+                synchronized (lock) {
+                    state = stateField.get(holder);
+                }
+            } else {
+                state = readStateFromDisk(delegate, storeProject, infobase);
+            }
+            if (state == null || isUndefined(state)) return Previous.none();
+            Object own = state;
+            if (!project.getName().equals(((IProject) storeProject).getName())) {
+                Object extensions = state.getClass().getMethod("getExtensionSyncStates").invoke(state);
+                own = extensions instanceof Map<?, ?> byProject ? byProject.get(project.getName()) : null;
+                if (own == null || isUndefined(own)) return Previous.none();
+            }
+            Object uuid = own.getClass().getMethod("getConfigurationUUID").invoke(own);
+            return uuid instanceof String text && !text.isBlank() ? Previous.recorded(text)
+                : new Previous(PreviousStatus.NONE, null, null, false);
+        } catch (NoSuchMethodException | NoSuchFieldException | ClassNotFoundException e) {
+            return Previous.unavailable(failure(e));
+        } catch (InvocationTargetException e) {
+            return missingApi(cause(e)) ? Previous.unavailable(failure(e)) : Previous.failed(failure(e));
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            return Previous.failed(failure(e));
+        } catch (LinkageError e) {
+            return missingApi(e) ? Previous.unavailable(failure(e)) : Previous.failed(failure(e));
+        }
+    }
+
+    /** Закрыт ли делегат: тогда {@code isProjectDirty} отвечает {@code false}, не сравнивая. Поля нет — не закрыт. */
+    public static boolean isClosed(Object delegate) {
+        try {
+            return Boolean.TRUE.equals(declaredField(delegate.getClass(), "closed").get(delegate));
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
+            return false;
+        }
+    }
+
+    /**
+     * То же сравнение, что {@code checkAndUpdateSynchronizationState} у EDT 2026.1, только чтение: подписи ресурсов
+     * проекта ({@code getEffectiveResourceMetadata}) против записанных в снимке пары.
+     *
+     * @return {@code true} — расходятся или записанного нет; {@code false} — совпадают; {@code null} — не прочитать
+     */
+    public static Boolean compareRecorded(Object delegate, IProject project, InfobaseReference infobase) {
+        try {
+            Method calculateStoreProject = declaredMethod(delegate.getClass(), "calculateStoreProject", IProject.class);
+            Method findHolder = declaredMethod(delegate.getClass(), "findProjectInfobaseSynchronizationStateHolder",
+                IProject.class, InfobaseReference.class);
+            Object storeProject = calculateStoreProject.invoke(delegate, project);
+            Object found = findHolder.invoke(delegate, storeProject, infobase);
+            Object holder = found instanceof Optional<?> optional ? optional.orElse(null) : found;
+            if (holder == null) return Boolean.TRUE;
+            Object lock = declaredField(delegate.getClass(), "lock").get(delegate);
+            Field stateField = declaredField(holder.getClass(), "state");
+            Object state;
+            synchronized (lock) {
+                state = stateField.get(holder);
+            }
+            if (state == null || isUndefined(state)) return Boolean.TRUE;
+            Object own = state;
+            if (!project.getName().equals(((IProject) storeProject).getName())) {
+                Object extensions = state.getClass().getMethod("getExtensionSyncStates").invoke(state);
+                own = extensions instanceof Map<?, ?> byProject ? byProject.get(project.getName()) : null;
+                if (own == null || isUndefined(own)) return Boolean.TRUE;
+            }
+            Object recorded = own.getClass().getMethod("getEdtResourceMetadata").invoke(own);
+            Object dtProject = call(declaredField(delegate.getClass(), "dtProjectManager").get(delegate), "getDtProject",
+                IProject.class, project);
+            Object effective = effectiveMetadata(declaredField(delegate.getClass(), "resourceStoreManager").get(delegate),
+                dtProject);
+            if (!(recorded instanceof Map<?, ?> was) || !(effective instanceof Map<?, ?> now)) return null;
+            return !sameSignatures(signatures(now), signatures(new HashMap<>(was)));
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
+            return null;
+        }
+    }
+
+    private static Object call(Object target, String name, Class<?> parameter, Object argument)
+            throws ReflectiveOperationException {
+        for (Method m : target.getClass().getMethods()) {
+            if (name.equals(m.getName()) && m.getParameterCount() == 1 && m.getParameterTypes()[0].isAssignableFrom(parameter)) {
+                m.setAccessible(true);
+                return m.invoke(target, argument);
+            }
+        }
+        throw new NoSuchMethodException(target.getClass().getName() + "." + name);
+    }
+
+    private static Object effectiveMetadata(Object store, Object dtProject) throws ReflectiveOperationException {
+        for (Method m : store.getClass().getMethods()) {
+            if ("getEffectiveResourceMetadata".equals(m.getName()) && m.getParameterCount() == 1
+                && m.getParameterTypes()[0].isInstance(dtProject)) {
+                m.setAccessible(true);
+                return m.invoke(store, dtProject);
+            }
+        }
+        throw new NoSuchMethodException(store.getClass().getName() + ".getEffectiveResourceMetadata");
+    }
+
+    /** Как у EDT: пустой набор текущих подписей совпадением не считается. */
+    private static boolean sameSignatures(Map<String, byte[]> current, Map<String, byte[]> recorded) {
+        if (current.isEmpty() || current.size() != recorded.size()) return false;
+        for (Map.Entry<String, byte[]> e : current.entrySet()) {
+            byte[] was = recorded.get(e.getKey());
+            if (was == null || !java.util.Arrays.equals(e.getValue(), was)) return false;
+        }
+        return true;
+    }
+
+    private static boolean missingApi(Throwable e) {
+        return e instanceof NoSuchMethodError || e instanceof NoSuchFieldError || e instanceof NoClassDefFoundError;
+    }
+
+    /** {@code readState} нового хранилища снимка пары, как в {@code createProjectInfobaseSynchronizationStateHolder}. */
+    private static Object readStateFromDisk(Object delegate, Object storeProject, InfobaseReference infobase)
+            throws ReflectiveOperationException {
+        Path location = (Path) declaredMethod(delegate.getClass(), "resolveInfobaseSsStoreLocation", IProject.class,
+            InfobaseReference.class).invoke(delegate, storeProject, infobase);
+        if (location != null && Files.notExists(location)) return null;
+        if (location == null || !Files.isDirectory(location)) throw new IllegalStateException("Каталог снимка EDT недоступен");
+        Object parser = declaredField(delegate.getClass(), "configDumpInfoParser").get(delegate);
+        Class<?> storeClass = delegate.getClass().getClassLoader()
+            .loadClass(delegate.getClass().getPackageName() + ".InfobaseSynchronizationStateStore");
+        for (java.lang.reflect.Constructor<?> constructor : storeClass.getConstructors()) {
+            if (constructor.getParameterCount() == 2 && constructor.getParameterTypes()[0] == Path.class) {
+                Object store = constructor.newInstance(location, parser);
+                return storeClass.getMethod("readState").invoke(store);
+            }
+        }
+        throw new NoSuchMethodException(storeClass.getName() + ".<init>(Path, IConfigDumpInfoParser)");
+    }
+
+    /**
      * Путь → подпись из карты путь → {@code EdtResourceMetadata}: подпись — {@code getSignature()} рефлексией (класс
      * значения бандл не называет). Ключи-не-строки пропускаются. Значение {@code null} (объекта метаданных нет)
      * сводится к пустой подписи — EDT такую запись снимка считает расхождением всегда, но сама пишет вместо неё
@@ -131,8 +329,8 @@ public final class EdtSyncSnapshot {
         return out;
     }
 
-    /** Копия записанного состояния одного проекта: карта путь → {@code EdtResourceMetadata} и отметка времени. */
-    private record Raw(Map<?, ?> metadata, long timestamp) {}
+    /** Копия записанного состояния одного проекта: карта путь → {@code EdtResourceMetadata}, отметка времени, UUID. */
+    private record Raw(Map<?, ?> metadata, long timestamp, String configurationUuid) {}
 
     /**
      * Копии карт {@code InfobaseSyncState} конфигурации и расширений ({@code getEdtResourceMetadata},
@@ -159,14 +357,25 @@ public final class EdtSyncSnapshot {
         Object metadata = state.getClass().getMethod("getEdtResourceMetadata").invoke(state);
         Object timestamp = state.getClass().getMethod("getTimestamp").invoke(state);
         return new Raw(metadata instanceof Map<?, ?> map ? new HashMap<>(map) : Map.of(),
-            timestamp instanceof Number number ? number.longValue() : 0L);
+            timestamp instanceof Number number ? number.longValue() : 0L, configurationUuid(state));
+    }
+
+    /** Геттера нет в этой версии EDT — {@code null}: подписи снимка от него не зависят, режим загрузки узнаёт {@link #previous}. */
+    private static String configurationUuid(Object state) throws ReflectiveOperationException {
+        for (Method method : state.getClass().getMethods()) {
+            if ("getConfigurationUUID".equals(method.getName()) && method.getParameterCount() == 0) {
+                return method.invoke(state) instanceof String text ? text : null;
+            }
+        }
+        return null;
     }
 
     private static Map<String, Recorded> recorded(Map<String, Raw> copied) throws ReflectiveOperationException {
         if (copied == null) return null;
         Map<String, Recorded> out = new LinkedHashMap<>();
         for (Map.Entry<String, Raw> entry : copied.entrySet()) {
-            out.put(entry.getKey(), new Recorded(signatures(entry.getValue().metadata()), entry.getValue().timestamp()));
+            Raw raw = entry.getValue();
+            out.put(entry.getKey(), new Recorded(signatures(raw.metadata()), raw.timestamp(), raw.configurationUuid()));
         }
         return out;
     }

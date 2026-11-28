@@ -23,11 +23,49 @@ import com._1c.g5.v8.dt.metadata.mdclass.Catalog;
 import com._1c.g5.v8.dt.metadata.mdclass.CatalogAttribute;
 import ru.fedukhin.edt.mcp.core.api.ToolException;
 import ru.fedukhin.edt.mcp.tools.md.GetMdObjectTool;
+import com._1c.g5.v8.dt.metadata.mdclass.MdClassFactory;
+import ru.fedukhin.edt.mcp.tools.md.internal.AttributeReader;
 import ru.fedukhin.edt.mcp.tools.md.internal.MdObjectLocator;
 import ru.fedukhin.edt.mcp.tools.md.internal.MdObjectRegistry;
 import ru.fedukhin.edt.mcp.tools.md.internal.TypeStringFormatter;
 
 public class GetMdObjectToolTest {
+
+    @Test public void configurationRootReturnsVersionVendorAndTranslations() throws Exception {
+        IProject project = mock(IProject.class);
+        when(project.exists()).thenReturn(true);
+        when(project.isOpen()).thenReturn(true);
+        IWorkspaceRoot root = mock(IWorkspaceRoot.class);
+        when(root.getProject("Demo")).thenReturn(project);
+        var cfg = MdClassFactory.eINSTANCE.createConfiguration();
+        cfg.setName("Demo");
+        cfg.setVersion("1.2");
+        cfg.setVendor("Поставщик");
+        cfg.getSynonym().put("ru", "Демо");
+        IBmTransaction txn = mock(IBmTransaction.class);
+        when(txn.getTopObjectByFqn("Configuration")).thenReturn((IBmObject) cfg);
+        var tool = makeToolWithBm(mock(IBmModelManager.class), txn, project, root);
+        var result = (Map<?, ?>) tool.call(Map.of("project", "Demo", "fqn", "Configuration"));
+        var properties = (Map<?, ?>) result.get("properties");
+        assertEquals("1.2", properties.get("version"));
+        assertEquals("Поставщик", properties.get("vendor"));
+        assertEquals(Map.of("ru", "Демо"), properties.get("synonym"));
+        assertEquals("Демо", result.get("synonym"));
+    }
+
+    @Test public void externalOwnersExposeNamedAttributes() {
+        var factory = MdClassFactory.eINSTANCE;
+        var report = factory.createExternalReport();
+        var reportField = factory.createReportAttribute();
+        reportField.setName("Период");
+        report.getAttributes().add(reportField);
+        var processor = factory.createExternalDataProcessor();
+        var processorField = factory.createDataProcessorAttribute();
+        processorField.setName("Источник");
+        processor.getAttributes().add(processorField);
+        assertEquals("Период", AttributeReader.readAll(report, "ExternalReport", null).get(0).get("name"));
+        assertEquals("Источник", AttributeReader.readAll(processor, "ExternalDataProcessor", null).get(0).get("name"));
+    }
 
     private GetMdObjectTool makeToolWithBm(IBmModelManager bm, IBmTransaction txn,
                                            IProject project, IWorkspaceRoot root) {
@@ -74,6 +112,32 @@ public class GetMdObjectToolTest {
             assertTrue("сообщение должно называть fqn, было: " + e.getMessage(),
                     e.getMessage().contains("Catalog.Goods"));
         }
+    }
+
+    @Test
+    public void commonModuleShowsFlagsAndReuseLiteral() throws Exception {
+        IProject project = mock(IProject.class);
+        when(project.exists()).thenReturn(true);
+        when(project.isOpen()).thenReturn(true);
+        IWorkspaceRoot root = mock(IWorkspaceRoot.class);
+        when(root.getProject("Demo")).thenReturn(project);
+        var module = mock(com._1c.g5.v8.dt.metadata.mdclass.CommonModule.class,
+                withSettings().extraInterfaces(IBmObject.class));
+        when(module.getName()).thenReturn("Tests");
+        when(module.isClientOrdinaryApplication()).thenReturn(true);
+        when(module.isClientManagedApplication()).thenReturn(true);
+        when(module.isServerCall()).thenReturn(true);
+        var reuse = com._1c.g5.v8.dt.metadata.mdclass.ReturnValuesReuse.DURING_REQUEST;
+        when(module.getReturnValuesReuse()).thenReturn(reuse);
+        IBmTransaction txn = mock(IBmTransaction.class);
+        when(txn.getTopObjectByFqn("CommonModule.Tests")).thenReturn((IBmObject) module);
+        var tool = makeToolWithBm(mock(IBmModelManager.class), txn, project, root);
+        var result = (Map<?, ?>) tool.call(Map.of("project", "Demo", "fqn", "CommonModule.Tests"));
+        var properties = (Map<?, ?>) result.get("properties");
+        assertEquals(true, properties.get("clientOrdinaryApplication"));
+        assertEquals(properties.get("client"), properties.get("clientManagedApplication"));
+        assertEquals(properties.get("serverCallsAllowed"), properties.get("serverCall"));
+        assertEquals(reuse.getLiteral(), properties.get("returnValuesReuse"));
     }
 
     @Test

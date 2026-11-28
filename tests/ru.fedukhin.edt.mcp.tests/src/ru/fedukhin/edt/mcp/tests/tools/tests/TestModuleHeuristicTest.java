@@ -47,4 +47,10 @@ public class TestModuleHeuristicTest {
         assertFalse(heuristic.hasExecutableScenarios("// just a comment"));
         assertFalse(heuristic.hasExecutableScenarios(null));
     }
+
+    @Test
+    public void hasExecutableScenarios_anyCaseCyrillic() {
+        assertTrue(heuristic.hasExecutableScenarios("ПРОЦЕДУРА ИСПОЛНЯЕМЫЕСЦЕНАРИИ(ЮнитТесты) Экспорт\nКонецПроцедуры"));
+        assertTrue(heuristic.hasExecutableScenarios("процедура исполняемыесценарии(ЮнитТесты) Экспорт\nКонецПроцедуры"));
+    }
 }

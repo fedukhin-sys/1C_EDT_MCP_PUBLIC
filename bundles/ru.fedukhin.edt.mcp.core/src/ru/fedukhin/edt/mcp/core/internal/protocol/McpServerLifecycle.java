@@ -131,13 +131,14 @@ public class McpServerLifecycle {
      */
     public static String buildInstructions(WorkspaceIdentity id) {
         if (id == null) return POLICY;
-        String projects = (id.projects() == null || id.projects().isEmpty())
-            ? "(открытых проектов нет)"
-            : String.join(", ", id.projects());
+        // Список проектов сюда не пишем: он снимается при сборке транспорта и устаревает,
+        // когда проекты открываются позже. Актуальный список даёт get_workspace_info.
         return "Этот сервер обслуживает workspace " + id.path() + ".\n"
-             + "Открытые проекты: " + projects + ".\n"
-             + "Если пользователь работает с другим проектом — вы подключились не к тому серверу:\n"
-             + "вызовите get_workspace_info, сообщите об ошибке и НЕ выполняйте изменяющих операций.\n\n"
+             + "Проект сверяйте через get_workspace_info.\n"
+             + "Если проект пользователя не найден в ответе get_workspace_info — вероятно, вы\n"
+             + "подключились не к тому серверу. get_workspace_info показывает только открытые проекты:\n"
+             + "сначала проверьте, не закрыт ли проект в EDT, иначе сообщите об ошибке и\n"
+             + "НЕ выполняйте изменяющих операций.\n\n"
              + POLICY;
     }
 
@@ -157,6 +158,12 @@ public class McpServerLifecycle {
         (no stderr) when a BSL compile error is present, so any blocker
         MUST be fixed before deploy.
 
+        Do NOT triage by severity alone. Syntax errors and undefined symbols («Синтаксическая ошибка…», «Переменная/Функция 'X' не определена […]») are compile errors at any severity. Every marker carries `category`, `blocksCompile` (= `blocksDeploy` or `blocksBuild`), `blocksDeploy` and `blocksBuild`; `summary.compileBlockers` counts the markers with `blocksCompile=true` (these are the BLOCKERS below), `summary.blocker/critical` count real BLOCKER/CRITICAL markers. Categories `runtime-risk`, `form-handler` and `query-syntax` deserve a look before deploy. Never skip a marker because of its severity.
+
+        BLOCKER: `summary.compileBlockers > 0` — see markers with `blocksCompile=true`; fix them before deploy. `deploy_project` itself refuses only `blocksDeploy=true` markers on extension projects, unless `skipPrecheck=true`; on a configuration project they are only warnings, and `form-handler` (build-only blocker) never refuses a deploy. `precheck.compileBlockers` counts deploy blockers only. Everything else is a warning by `category`; `runtime-risk`, `form-handler`, `query-syntax` deserve a look before deploy. Never skip a marker because of its severity.
+
+        `deployed` only says EDT finished. Whether the edit reached the infobase is `applied`: true, false (`reason`: `noChanges` or `notApplied`) or unknown (`reason`: `unverified` if the sync snapshot was not read); on unknown check by running the new code.
+
         Triage rules (what to fix vs skip):
 
         BLOCKER — fix before deploy:
@@ -166,8 +173,8 @@ public class McpServerLifecycle {
           слева от ключевого слова препроцессора», «Данный модуль может
           содержать только процедуры и функции» — last two are cascade
           from real compile errors above);
-        - any marker with `summary.blocker` or `summary.critical`,
-          regardless of `checkId`.
+        - any marker with `blocksCompile=true`, regardless of `checkId`
+          and severity.
 
         WARN — skip for current deploy, address separately:
         - SSL style: missing «Возвращаемое значение» block on export funcs;
@@ -177,8 +184,8 @@ public class McpServerLifecycle {
           («Тип X не определён [Web-клиент]»);
         - `checkId = MdValidationChecker` on CommonModule flags
           («Клиент (обычное приложение)», «Внешнее соединение»);
-        - `MdValidationChecker` orphan UUID markers on deleted objects;
-        - any `summary.minor` or `summary.trivial`.
+        - `MdValidationChecker` orphan UUID markers on deleted objects.
+        Triage by `category` and `blocksCompile`, never by severity alone.
 
         Severity mapping (observed):
         - marker `severity=error`   → `summary.major` or higher;
@@ -191,8 +198,14 @@ public class McpServerLifecycle {
         Long-running tools (create_infobase_from_dt, restore_infobase_from_dt,
         update_extensions_from_cfe, update_project_from_infobase) start a
         background job and return `jobId` immediately. Poll `get_job_status`
-        with `waitSeconds` up to 240 until status is not RUNNING; `list_jobs`
-        shows the jobs of this EDT instance. `restore_infobase_from_dt`
+        with `waitSeconds` up to 240 until the status is final (not RUNNING and not
+        HUNG). HUNG is not a result: the job is still working and holds the
+        infobase lock; keep polling or call `cancel_job`. `list_jobs`
+        shows the jobs of this EDT instance. `deploy_project`, `open_project`
+        and `close_project` are jobs too: they wait `waitSeconds` (default 45)
+        for the result. An answer with `jobId` and without `deployed` or `open`
+        means the job is still running: poll it. `cancel_job` asks a job to
+        stop. `restore_infobase_from_dt`
         REPLACES ALL infobase data: run it only on an explicit user request
         and prefer `backupTo` for infobases whose data matters.
         """;

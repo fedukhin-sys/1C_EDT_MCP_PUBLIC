@@ -25,6 +25,30 @@ public class MxlxTemplateBuilderTest {
     }
 
     @Test
+    public void multipleAreasAndCellBordersUseMxlxIndices() throws Exception {
+        var header = new Cell("Шапка", null, 1, 1, false, 11, "Left", "Top", true,
+                java.util.Set.of(MxlxTemplateBuilder.Border.LEFT, MxlxTemplateBuilder.Border.BOTTOM));
+        List<Row> rows = List.of(new Row(List.of(header)), new Row(List.of(text("x", 1, false, "Left"))));
+        var builder = new MxlxTemplateBuilder();
+        var xml = builder.build("Все", List.of(600), rows, List.of(
+                new MxlxTemplateBuilder.Area("Шапка", 1, 1), new MxlxTemplateBuilder.Area("Данные", 2, 2)));
+        var root = parse(xml).getDocumentElement();
+        var items = root.getElementsByTagNameNS("*", "namedItem");
+        assertEquals(2, items.getLength());
+        var second = (Element) items.item(1);
+        assertEquals("Данные", first(second, "name").getTextContent());
+        assertEquals("1", first(first(second, "area"), "beginRow").getTextContent());
+        assertEquals("1", first(first(second, "area"), "endRow").getTextContent());
+        for (String tag : new String[]{"leftBorder", "bottomBorder"}) {
+            var borders = root.getElementsByTagNameNS("*", tag);
+            assertEquals(1, borders.getLength());
+            assertEquals("0", borders.item(0).getTextContent());
+        }
+        assertEquals(0, root.getElementsByTagNameNS("*", "rightBorder").getLength());
+        assertEquals(builder.build("Все", List.of(600), rows), builder.build("Все", List.of(600), rows, List.of()));
+    }
+
+    @Test
     public void twoColumnLetterStructure() throws Exception {
         List<Row> rows = List.of(
                 new Row(List.of(param("ИсхНомер", 1), param("Получатель", 1))),

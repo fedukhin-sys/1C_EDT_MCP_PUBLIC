@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<?eclipse version="3.4"?>
+<plugin>
+   <extension point="ru.fedukhin.edt.mcp.core.tool">
+      <tool name="search_code" class="ru.fedukhin.edt.mcp.tools.bslsem.di.ToolsBslsemExecutableExtensionFactory:ru.fedukhin.edt.mcp.tools.bslsem.SearchCodeTool"
+            description="Search source modules, forms and data composition schemas"/>
+      <tool name="get_module_structure" class="ru.fedukhin.edt.mcp.tools.bslsem.di.ToolsBslsemExecutableExtensionFactory:ru.fedukhin.edt.mcp.tools.bslsem.GetModuleStructureTool"
+            description="Read BSL declarations and their positions"/>
+      <tool name="validate_query" class="ru.fedukhin.edt.mcp.tools.bslsem.di.ToolsBslsemExecutableExtensionFactory:ru.fedukhin.edt.mcp.tools.bslsem.ValidateQueryTool"
+            description="Validate a query against the project metadata"/>
+      <tool name="go_to_definition" class="ru.fedukhin.edt.mcp.tools.bslsem.di.ToolsBslsemExecutableExtensionFactory:ru.fedukhin.edt.mcp.tools.bslsem.GoToDefinitionTool"
+            description="Find the declaration of a BSL reference at the editor position."/>
+      <tool name="get_symbol_info" class="ru.fedukhin.edt.mcp.tools.bslsem.di.ToolsBslsemExecutableExtensionFactory:ru.fedukhin.edt.mcp.tools.bslsem.GetSymbolInfoTool"
+            description="Read the BSL symbol and its EDT-inferred types at the editor position."/>
+      <tool name="find_references" class="ru.fedukhin.edt.mcp.tools.bslsem.di.ToolsBslsemExecutableExtensionFactory:ru.fedukhin.edt.mcp.tools.bslsem.FindReferencesTool"
+            description="Find references to a declared BSL method."/>
+      <tool name="get_call_hierarchy" class="ru.fedukhin.edt.mcp.tools.bslsem.di.ToolsBslsemExecutableExtensionFactory:ru.fedukhin.edt.mcp.tools.bslsem.GetCallHierarchyTool"
+            description="Trace callers and callees in BSL modules."/>
+   </extension>
+</plugin>

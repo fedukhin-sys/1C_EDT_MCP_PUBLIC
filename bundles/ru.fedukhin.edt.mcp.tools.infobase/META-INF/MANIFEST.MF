@@ -5,23 +5,37 @@ Bundle-SymbolicName: ru.fedukhin.edt.mcp.tools.infobase;singleton:=true
 Bundle-Version: 1.1.0.qualifier
 Bundle-Vendor: Fedukhin
 Bundle-RequiredExecutionEnvironment: JavaSE-17
-Bundle-Activator: ru.fedukhin.edt.mcp.tools.infobase.internal.ToolsInfobaseActivator
 Bundle-ActivationPolicy: lazy
 Require-Bundle: ru.fedukhin.edt.mcp.core,
+ ru.fedukhin.edt.mcp.tools.quality,
  org.eclipse.core.runtime,
+ com._1c.g5.v8.derived,
  org.eclipse.core.resources,
  org.eclipse.emf.common,
  org.eclipse.emf.ecore,
  com._1c.g5.wiring,
  com._1c.g5.v8.dt.core,
+ com._1c.g5.v8.dt.validation,
+ com.e1c.g5.v8.dt.check,
  com._1c.g5.v8.dt.metadata,
+ com._1c.g5.v8.dt.rights,
+ com._1c.g5.v8.dt.rights.model,
+ com._1c.g5.v8.dt.mcore,
+ com._1c.g5.v8.bm.core,
+ com._1c.g5.v8.bm.integration,
  com._1c.g5.v8.dt.platform.services.core,
  com._1c.g5.v8.dt.platform.services.model,
  com._1c.g5.v8.dt.platform,
  com._1c.g5.designer.ssh.client,
  com.google.inject;bundle-version="[5.0,8)"
-Import-Package: jakarta.inject;version="[1.0,3)",
+Import-Package: ru.fedukhin.edt.mcp.tools.edt.workspace;resolution:=optional,
+ javax.xml.parsers,
+ org.w3c.dom,
+ org.xml.sax,
+ com.sun.jna.platform.win32;resolution:=optional,
+ jakarta.inject;version="[1.0,3)",
  org.osgi.framework;version="[1.10,2)"
 Export-Package: ru.fedukhin.edt.mcp.tools.infobase,
+ ru.fedukhin.edt.mcp.tools.infobase.di,
  ru.fedukhin.edt.mcp.tools.infobase.internal
 Automatic-Module-Name: ru.fedukhin.edt.mcp.tools.infobase

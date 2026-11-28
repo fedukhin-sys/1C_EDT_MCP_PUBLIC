@@ -8,6 +8,7 @@ import java.util.function.Supplier;
 import org.eclipse.core.resources.IProject;
 import org.eclipse.core.resources.IWorkspaceRoot;
 import org.eclipse.core.resources.ResourcesPlugin;
+import ru.fedukhin.edt.mcp.core.api.ToolProperty;
 import ru.fedukhin.edt.mcp.core.api.IMcpTool;
 import ru.fedukhin.edt.mcp.core.api.ToolException;
 import ru.fedukhin.edt.mcp.tools.md.internal.MdObjectBorrower;
@@ -45,6 +46,8 @@ import ru.fedukhin.edt.mcp.tools.md.internal.MdObjectBorrower;
  */
 public final class BorrowMdObjectTool implements IMcpTool {
 
+    @Override public boolean readOnly() { return false; }
+
     private final Supplier<IWorkspaceRoot> rootSupplier;
     private final MdObjectBorrower         borrower;
 
@@ -61,16 +64,15 @@ public final class BorrowMdObjectTool implements IMcpTool {
 
     @Override public String name()        { return "borrow_md_object"; }
     @Override public String description() {
-        return "Adopt (borrow) an MdObject from base configuration into an extension. "
-             + "project = extension name; fqn = '<Kind>.<Name>' of the base object.";
+        return "Borrow metadata, an attribute, a table column or an enum value by FQN into an extension.";
     }
 
     @Override
     public Map<String, Object> inputSchema() {
         Map<String, Object> str = Map.of("type", "string");
         Map<String, Object> props = new LinkedHashMap<>();
-        props.put("project", str);
-        props.put("fqn",     str);
+        props.put("project", ToolProperty.described(str, "EDT workspace project name"));
+        props.put("fqn",     ToolProperty.described(str, "Fully qualified metadata name"));
         Map<String, Object> schema = new LinkedHashMap<>();
         schema.put("type", "object");
         schema.put("properties", props);

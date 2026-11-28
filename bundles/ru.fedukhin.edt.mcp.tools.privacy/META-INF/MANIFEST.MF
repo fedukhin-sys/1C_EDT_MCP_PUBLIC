@@ -19,5 +19,6 @@ Import-Package: jakarta.inject;version="[1.0,3)",
  org.osgi.framework;version="[1.10,2)",
  ru.fedukhin.edt.mcp.core.privacy
 Export-Package: ru.fedukhin.edt.mcp.tools.privacy,
+ ru.fedukhin.edt.mcp.tools.privacy.di,
  ru.fedukhin.edt.mcp.tools.privacy.internal
 Automatic-Module-Name: ru.fedukhin.edt.mcp.tools.privacy

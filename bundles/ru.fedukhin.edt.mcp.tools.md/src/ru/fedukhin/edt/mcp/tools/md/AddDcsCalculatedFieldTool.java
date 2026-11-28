@@ -1,20 +1,21 @@
 package ru.fedukhin.edt.mcp.tools.md;
 
 import jakarta.inject.Inject;
+import ru.fedukhin.edt.mcp.core.api.ToolProperty;
+import ru.fedukhin.edt.mcp.tools.md.internal.MdFqnResolver;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Supplier;
 import org.eclipse.core.resources.IFile;
 import org.eclipse.core.resources.IProject;
-import org.eclipse.core.resources.IResource;
 import org.eclipse.core.resources.IWorkspaceRoot;
 import org.eclipse.core.resources.ResourcesPlugin;
-import org.eclipse.core.runtime.CoreException;
-import org.eclipse.core.runtime.NullProgressMonitor;
 import ru.fedukhin.edt.mcp.core.api.IMcpTool;
+import ru.fedukhin.edt.mcp.core.api.PostWriteMarkers;
 import ru.fedukhin.edt.mcp.core.api.ToolException;
 import ru.fedukhin.edt.mcp.tools.md.internal.DcsFileEditor;
+import ru.fedukhin.edt.mcp.tools.md.internal.BmSyncWaiter;
 
 /**
  * {@code add_dcs_calculated_field} — добавить {@code <calculatedField>} в .dcs root.
@@ -25,6 +26,8 @@ import ru.fedukhin.edt.mcp.tools.md.internal.DcsFileEditor;
  * <p>Идемпотентно по {@code dataPath}.
  */
 public final class AddDcsCalculatedFieldTool implements IMcpTool {
+
+    @Override public boolean readOnly() { return false; }
 
     private final Supplier<IWorkspaceRoot> rootSupplier;
     private final DcsFileEditor           editor;
@@ -41,7 +44,7 @@ public final class AddDcsCalculatedFieldTool implements IMcpTool {
 
     @Override public String name()        { return "add_dcs_calculated_field"; }
     @Override public String description() {
-        return "Stage 8f: append a <calculatedField> to Template.dcs root. Args: reportFqn='Report.X', "
+        return "Append a <calculatedField> to Template.dcs root. Args: reportFqn (Report/ExternalReport), "
              + "templateName (default 'ОсновнаяСхема'), dataPath, expression (1C calc formula), "
              + "title (optional ru-localized). Idempotent on dataPath.";
     }
@@ -50,12 +53,13 @@ public final class AddDcsCalculatedFieldTool implements IMcpTool {
     public Map<String, Object> inputSchema() {
         Map<String, Object> str = Map.of("type", "string");
         Map<String, Object> props = new LinkedHashMap<>();
-        props.put("project",      str);
-        props.put("reportFqn",    str);
-        props.put("templateName", str);
-        props.put("dataPath",     str);
-        props.put("expression",   str);
-        props.put("title",        str);
+        props.put("waitMarkers", PostWriteMarkers.option());
+        props.put("project",      ToolProperty.described(str, "EDT workspace project name"));
+        props.put("reportFqn",    ToolProperty.described(str, "Fully qualified report or external report name"));
+        props.put("templateName", ToolProperty.described(str, "Metadata template name"));
+        props.put("dataPath",     ToolProperty.described(str, "Form data path bound to the item"));
+        props.put("expression",   ToolProperty.described(str, "BSL expression"));
+        props.put("title",        ToolProperty.described(str, "Display title"));
         Map<String, Object> schema = new LinkedHashMap<>();
         schema.put("type", "object");
         schema.put("properties", props);
@@ -83,25 +87,33 @@ public final class AddDcsCalculatedFieldTool implements IMcpTool {
         result.put("dcsPath",      dcsFile.getProjectRelativePath().toString());
         result.put("dataPath",     dataPath);
         result.put("added",        added);
+        if (Boolean.TRUE.equals(args.get("waitMarkers"))) PostWriteMarkers.collect(dcsFile, result);
         return result;
+    }
+
+    /**
+     * Отказ «схемы нет» (dcs.7). Макет в вызове не запоминается, умолчание {@code ОсновнаяСхема} у каждого
+     * инструмента своё: сообщение называет переданный макет и подсказывает параметр.
+     */
+    public static ToolException templateNotFound(String dcsRel, String templateName) {
+        return new ToolException("Template.dcs not found at " + dcsRel + ": макет схемы '" + templateName
+            + "' (аргумент templateName, умолчание 'ОсновнаяСхема', между вызовами не запоминается) не найден. "
+            + "Передай в templateName имя макета, с которым создана схема (create_data_composition_schema), "
+            + "или создай схему сначала");
     }
 
     static IFile resolveDcs(IWorkspaceRoot root, String projectName, String reportFqn,
                             String templateName) throws ToolException {
-        if (!reportFqn.startsWith("Report.")) {
-            throw new ToolException("reportFqn must be 'Report.<Name>', got: " + reportFqn);
-        }
-        String reportName = reportFqn.substring("Report.".length());
+        var report = MdFqnResolver.report(reportFqn, templateName);
         IProject project = root.getProject(projectName);
         if (project == null || !project.exists() || !project.isOpen()) {
             throw new ToolException("project '" + projectName + "' not found or not open");
         }
-        try { project.refreshLocal(IResource.DEPTH_INFINITE, new NullProgressMonitor()); }
-        catch (CoreException ignored) { /* best-effort */ }
-        String dcsRel = "src/Reports/" + reportName + "/Templates/" + templateName + "/Template.dcs";
+        BmSyncWaiter.refresh(project);
+        String dcsRel = MdFqnResolver.portable(report.dcsPath());
         IFile dcsFile = project.getFile(dcsRel);
         if (!dcsFile.exists()) {
-            throw new ToolException("Template.dcs not found at " + dcsRel);
+            throw AddDcsCalculatedFieldTool.templateNotFound(dcsRel, templateName);
         }
         return dcsFile;
     }

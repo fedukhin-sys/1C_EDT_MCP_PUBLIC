@@ -811,4 +811,81 @@ public class ThickClientOpsTest {
             assertTrue(e.getMessage(), e.getMessage().contains("нет 8.3.27"));
         }
     }
+
+    // ---- T15: удаление расширения; T14: учётка для rac --------------------------------------------------------
+
+    @Test
+    public void deleteExtension_callsPublicEdtMethod_underLock_withExtensionName() throws Exception {
+        AtomicBoolean heldDuringCall = new AtomicBoolean();
+        doAnswer(inv -> { heldDuringCall.set(lock.isHeldByCurrentThread()); return null; })
+            .when(launcher).deleteConfigurationExtension(eq(component), eq(ref), any(RuntimeExecutionArguments.class),
+                eq("Новое"));
+
+        ops().deleteExtension(project, ref, "Новое", new NullProgressMonitor());
+
+        verify(launcher).deleteConfigurationExtension(eq(component), eq(ref), any(RuntimeExecutionArguments.class),
+            eq("Новое"));
+        assertTrue(heldDuringCall.get());
+        assertFalse(lock.isLocked());
+    }
+
+    @Test
+    public void deleteExtension_edtFailure_isMaskedToolException() throws Exception {
+        when(access.resolveSettings(ref))
+            .thenReturn(new InfobaseAccessSettings(InfobaseAccess.INFOBASE, "Админ", "секрет-пароль", null));
+        doThrow(new RuntimeExecutionException("сбой /N Админ /P секрет-пароль"))
+            .when(launcher).deleteConfigurationExtension(any(), any(), any(), any());
+
+        try {
+            ops().deleteExtension(project, ref, "Новое", new NullProgressMonitor());
+            fail();
+        } catch (ToolException e) {
+            assertFalse(e.getMessage(), e.getMessage().contains("секрет-пароль"));
+            assertTrue(e.getMessage(), e.getMessage().contains("удаление расширения Новое"));
+        }
+    }
+
+    /** Старая ветка EDT без метода: понятный отказ, а не NoSuchMethodError. */
+    @Test
+    public void deleteExtension_methodMissingOnOldEdt_isUnderstandableRefusal() throws Exception {
+        doThrow(new NoSuchMethodError("deleteConfigurationExtension"))
+            .when(launcher).deleteConfigurationExtension(any(), any(), any(), any());
+
+        try {
+            ops().deleteExtension(project, ref, "Новое", new NullProgressMonitor());
+            fail();
+        } catch (ToolException e) {
+            assertTrue(e.getMessage(), e.getMessage().contains("не умеет удалять расширения"));
+        }
+        assertFalse(lock.isLocked());
+    }
+
+    @Test
+    public void credentials_fromEdtAccessSettings_onlyForInfobaseUser() throws Exception {
+        when(access.resolveSettings(ref))
+            .thenReturn(new InfobaseAccessSettings(InfobaseAccess.INFOBASE, "Админ", "secret", null));
+        ThickClientOps.Credentials credentials = ops().credentials(ref);
+        assertEquals("Админ", credentials.user());
+        assertEquals("secret", credentials.password());
+        assertFalse(credentials.toString(), credentials.toString().contains("secret"));
+
+        when(access.resolveSettings(ref)).thenReturn(new InfobaseAccessSettings(InfobaseAccess.OS, null, null, null));
+        assertEquals(null, ops().credentials(ref));
+        when(access.resolveSettings(ref)).thenReturn(null);
+        assertEquals(null, ops().credentials(ref));
+        when(access.resolveSettings(ref)).thenThrow(new RuntimeException("нет настроек"));
+        assertEquals(null, ops().credentials(ref));
+    }
+
+    /** null от EDT не превращается в пустой список: по списку решают, что можно удалять. */
+    @Test
+    public void listExtensions_nullFromEdt_isFailureNotEmptyList() throws Exception {
+        when(launcher.listConfigurationExtensions(eq(component), eq(ref), any())).thenReturn(null);
+        try {
+            ops().listExtensions(project, ref, new NullProgressMonitor());
+            fail();
+        } catch (ToolException e) {
+            assertTrue(e.getMessage(), e.getMessage().contains("не вернула список"));
+        }
+    }
 }

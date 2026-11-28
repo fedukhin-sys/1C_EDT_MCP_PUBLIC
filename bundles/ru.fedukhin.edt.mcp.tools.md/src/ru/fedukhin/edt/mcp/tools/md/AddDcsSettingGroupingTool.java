@@ -1,20 +1,21 @@
 package ru.fedukhin.edt.mcp.tools.md;
 
 import jakarta.inject.Inject;
+import ru.fedukhin.edt.mcp.core.api.ToolProperty;
+import ru.fedukhin.edt.mcp.tools.md.internal.MdFqnResolver;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Supplier;
 import org.eclipse.core.resources.IFile;
 import org.eclipse.core.resources.IProject;
-import org.eclipse.core.resources.IResource;
 import org.eclipse.core.resources.IWorkspaceRoot;
 import org.eclipse.core.resources.ResourcesPlugin;
-import org.eclipse.core.runtime.CoreException;
-import org.eclipse.core.runtime.NullProgressMonitor;
 import ru.fedukhin.edt.mcp.core.api.IMcpTool;
+import ru.fedukhin.edt.mcp.core.api.PostWriteMarkers;
 import ru.fedukhin.edt.mcp.core.api.ToolException;
 import ru.fedukhin.edt.mcp.tools.md.internal.DcsFileEditor;
+import ru.fedukhin.edt.mcp.tools.md.internal.BmSyncWaiter;
 
 /**
  * {@code add_dcs_setting_grouping} — добавить группировку по полю в settingsVariant'е .dcs.
@@ -29,6 +30,8 @@ import ru.fedukhin.edt.mcp.tools.md.internal.DcsFileEditor;
  * Идемпотентно по {@code (variantName, field)}.
  */
 public final class AddDcsSettingGroupingTool implements IMcpTool {
+
+    @Override public boolean readOnly() { return false; }
 
     private final Supplier<IWorkspaceRoot> rootSupplier;
     private final DcsFileEditor           editor;
@@ -46,21 +49,25 @@ public final class AddDcsSettingGroupingTool implements IMcpTool {
     @Override public String name()        { return "add_dcs_setting_grouping"; }
     @Override public String description() {
         return "Append a GroupItemField to root StructureItemGroup of a settingsVariant in Template.dcs. "
-             + "Args: reportFqn='Report.X', templateName (default 'ОсновнаяСхема'), "
+             + "Args: reportFqn (Report/ExternalReport), templateName (default 'ОсновнаяСхема'), "
              + "variantName (default 'Основной'), field, groupType (Items|Hierarchy|HierarchyOnly, "
-             + "default Items). Idempotent on (variantName, field).";
+             + "default Items). Idempotent on (variantName, field). Repeated calls with different fields build ONE "
+             + "composite grouping (several fields in the same groupItems), not a nested hierarchy: "
+             + "nested groupings, tables and charts are not supported (edit the .dcs by hand). "
+             + "The whole file is re-saved on every call (2-space indent, noisy diff).";
     }
 
     @Override
     public Map<String, Object> inputSchema() {
         Map<String, Object> str = Map.of("type", "string");
         Map<String, Object> props = new LinkedHashMap<>();
-        props.put("project",      str);
-        props.put("reportFqn",    str);
-        props.put("templateName", str);
-        props.put("variantName",  str);
-        props.put("field",        str);
-        props.put("groupType",    str);
+        props.put("waitMarkers", PostWriteMarkers.option());
+        props.put("project",      ToolProperty.described(str, "EDT workspace project name"));
+        props.put("reportFqn",    ToolProperty.described(str, "Fully qualified report or external report name"));
+        props.put("templateName", ToolProperty.described(str, "Metadata template name"));
+        props.put("variantName",  ToolProperty.described(str, "Name of the DCS settings variant"));
+        props.put("field",        ToolProperty.described(str, "DCS field used for grouping"));
+        props.put("groupType",    ToolProperty.described(str, "Kind of form group"));
         Map<String, Object> schema = new LinkedHashMap<>();
         schema.put("type", "object");
         schema.put("properties", props);
@@ -78,22 +85,17 @@ public final class AddDcsSettingGroupingTool implements IMcpTool {
         String variantName  = optString(args, "variantName",  "Основной");
         String groupType    = optString(args, "groupType",    "Items");
 
-        if (!reportFqn.startsWith("Report.")) {
-            throw new ToolException("reportFqn must be 'Report.<Name>', got: " + reportFqn);
-        }
-        String reportName = reportFqn.substring("Report.".length());
-
+        var report = MdFqnResolver.report(reportFqn, templateName);
         IProject project = rootSupplier.get().getProject(projectName);
         if (project == null || !project.exists() || !project.isOpen()) {
             throw new ToolException("project '" + projectName + "' not found or not open");
         }
-        try { project.refreshLocal(IResource.DEPTH_INFINITE, new NullProgressMonitor()); }
-        catch (CoreException ignored) { /* best-effort */ }
+        BmSyncWaiter.refresh(project);
 
-        String dcsRel = "src/Reports/" + reportName + "/Templates/" + templateName + "/Template.dcs";
+        String dcsRel = MdFqnResolver.portable(report.dcsPath());
         IFile dcsFile = project.getFile(dcsRel);
         if (!dcsFile.exists()) {
-            throw new ToolException("Template.dcs not found at " + dcsRel);
+            throw AddDcsCalculatedFieldTool.templateNotFound(dcsRel, templateName);
         }
 
         boolean added = editor.addSettingsGrouping(dcsFile, variantName, field, groupType);
@@ -106,6 +108,7 @@ public final class AddDcsSettingGroupingTool implements IMcpTool {
         result.put("field",        field);
         result.put("groupType",    groupType);
         result.put("added",        added);
+        if (Boolean.TRUE.equals(args.get("waitMarkers"))) PostWriteMarkers.collect(dcsFile, result);
         return result;
     }
 

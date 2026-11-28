@@ -66,7 +66,7 @@ public class CreateInfobaseFromDtToolTest {
     private Path dt;
 
     private CreateInfobaseFromDtTool tool() throws Exception {
-        dt = tmp.newFile("base.dt").toPath();
+        dt = DtFixtures.validDt(tmp.newFile("base.dt").toPath());
         when(project.getName()).thenReturn("Demo");
         when(created.getName()).thenReturn(ibName);
         when(targets.openProject("Demo")).thenReturn(project);
@@ -177,7 +177,7 @@ public class CreateInfobaseFromDtToolTest {
 
         assertEquals(JobStatus.FAILED, job.status());
         assertEquals("флаг по имени сброшен ещё до создания базы", Boolean.TRUE, byNameAtCreate.get());
-        assertEquals(List.of(InfobaseJobs.EDT_CHECKS_STEP, "pii-flag", "create-infobase"),
+        assertEquals(List.of(InfobaseJobs.EDT_CHECKS_STEP, "check-dt", "pii-flag", "create-infobase"),
             job.steps().stream().map(s -> s.name()).toList());
         assertEquals(true, job.result().get("piiFlagReset"));
         assertTrue(PrivacyState.flags().containsRealPersonalData(ibName));
@@ -192,8 +192,8 @@ public class CreateInfobaseFromDtToolTest {
         assertEquals(job.error(), JobStatus.SUCCEEDED, job.status());
         List<String> steps = job.steps().stream().map(s -> s.name()).toList();
         // Fix round 8 (L9): первый шаг — ожидание фоновых проверок EDT, до всего остального.
-        assertEquals(steps.toString(), List.of(InfobaseJobs.EDT_CHECKS_STEP, "pii-flag", "create-infobase", "pii-flag",
-            "restore-dt"), steps.subList(0, 5));
+        assertEquals(steps.toString(), List.of(InfobaseJobs.EDT_CHECKS_STEP, "check-dt", "pii-flag", "create-infobase",
+            "pii-flag", "restore-dt"), steps.subList(0, 6));
     }
 
     /** L4: защита вместо предупреждения — описание и схема говорят, что инструмент откажет. */
@@ -206,8 +206,8 @@ public class CreateInfobaseFromDtToolTest {
         assertTrue(tool.description(), tool.description().contains("refuses before loading the .dt"));
         Map<String, Object> properties = (Map<String, Object>) tool.inputSchema().get("properties");
         String dbName = String.valueOf(((Map<String, Object>) properties.get("dbName")).get("description"));
-        assertTrue(dbName, dbName.contains("must be a NEW database — protected"));
-        assertTrue(dbName, dbName.contains("refuses right after creation, before loading the .dt"));
+        assertTrue(dbName, dbName.contains("New SERVER database only"));
+        assertTrue(dbName, dbName.contains("Refuses before loading .dt if it exists"));
     }
 
     @Test

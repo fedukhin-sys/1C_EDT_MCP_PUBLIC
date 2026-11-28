@@ -8,6 +8,7 @@ import java.util.List;
 import java.util.Map;
 import org.eclipse.core.resources.IProject;
 import org.eclipse.core.resources.ResourcesPlugin;
+import ru.fedukhin.edt.mcp.core.api.ToolProperty;
 import ru.fedukhin.edt.mcp.core.api.IMcpTool;
 import ru.fedukhin.edt.mcp.core.api.ToolException;
 import ru.fedukhin.edt.mcp.core.privacy.CatalogStore;
@@ -19,6 +20,8 @@ import ru.fedukhin.edt.mcp.tools.privacy.internal.MetadataScanner;
  * (.mcp/pii-catalog.json) по модели метаданных проекта (fail-closed).
  */
 public final class BuildPiiCatalogTool implements IMcpTool {
+
+    @Override public boolean destructive() { return true; }
 
     private final IBmModelManager bm;
     private final IConfigurationProvider cfg;
@@ -38,7 +41,7 @@ public final class BuildPiiCatalogTool implements IMcpTool {
     @Override public Map<String, Object> inputSchema() {
         Map<String, Object> str = Map.of("type", "string");
         Map<String, Object> props = new LinkedHashMap<>();
-        props.put("project", str);
+        props.put("project", ToolProperty.described(str, "EDT workspace project name"));
         Map<String, Object> schema = new LinkedHashMap<>();
         schema.put("type", "object");
         schema.put("properties", props);

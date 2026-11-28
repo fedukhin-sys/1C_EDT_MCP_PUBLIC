@@ -13,6 +13,7 @@ import static org.mockito.Mockito.when;
 
 import com._1c.g5.v8.dt.core.platform.IV8Project;
 import com._1c.g5.v8.dt.core.platform.IV8ProjectManager;
+import java.time.Clock;
 import java.util.HashMap;
 import java.util.Map;
 import org.eclipse.core.resources.IProject;
@@ -20,11 +21,15 @@ import org.eclipse.core.resources.IWorkspaceRoot;
 import org.eclipse.core.runtime.IProgressMonitor;
 import org.junit.Test;
 import ru.fedukhin.edt.mcp.core.api.ToolException;
+import ru.fedukhin.edt.mcp.core.jobs.JobLauncher;
+import ru.fedukhin.edt.mcp.core.jobs.McpJobs;
 import ru.fedukhin.edt.mcp.tools.edt.workspace.CloseProjectTool;
 import ru.fedukhin.edt.mcp.tools.edt.workspace.DtProjectLifecycle;
 import ru.fedukhin.edt.mcp.tools.edt.workspace.OpenProjectTool;
 
 public class OpenCloseProjectToolTest {
+
+    private final McpJobs jobs = new McpJobs(JobLauncher.synchronous(), Clock.systemUTC());
 
     /** Fast lifecycle timings so unit tests do not really sleep for seconds. */
     private static DtProjectLifecycle fastLifecycle(IV8ProjectManager pm) {
@@ -43,7 +48,7 @@ public class OpenCloseProjectToolTest {
         when(pm.getProject(p)).thenReturn(mock(IV8Project.class));
 
         Map<String, Object> args = new HashMap<>(); args.put("name", "P");
-        Map<String, Object> result = new OpenProjectTool(() -> root, fastLifecycle(pm)).call(args);
+        Map<String, Object> result = new OpenProjectTool(() -> root, fastLifecycle(pm), () -> jobs).call(args);
         verify(p, times(1)).open(any(IProgressMonitor.class));
         assertEquals(Boolean.TRUE, result.get("open"));
         assertEquals("P", result.get("name"));
@@ -61,7 +66,7 @@ public class OpenCloseProjectToolTest {
         when(pm.getProject(p)).thenReturn(mock(IV8Project.class));
 
         Map<String, Object> args = new HashMap<>(); args.put("name", "P");
-        Map<String, Object> result = new OpenProjectTool(() -> root, fastLifecycle(pm)).call(args);
+        Map<String, Object> result = new OpenProjectTool(() -> root, fastLifecycle(pm), () -> jobs).call(args);
         verify(p, never()).open(any(IProgressMonitor.class));
         assertEquals(Boolean.TRUE, result.get("open"));
     }
@@ -79,7 +84,7 @@ public class OpenCloseProjectToolTest {
         when(pm.getProject(p)).thenReturn(null);
 
         Map<String, Object> args = new HashMap<>(); args.put("name", "Stuck");
-        Map<String, Object> result = new OpenProjectTool(() -> root, fastLifecycle(pm)).call(args);
+        Map<String, Object> result = new OpenProjectTool(() -> root, fastLifecycle(pm), () -> jobs).call(args);
         Object warning = result.get("warning");
         assertTrue("a warning must be reported", warning instanceof String);
         assertTrue("warning mentions the migration cause",
@@ -93,7 +98,7 @@ public class OpenCloseProjectToolTest {
         IWorkspaceRoot root = mock(IWorkspaceRoot.class);
         when(root.getProject("X")).thenReturn(p);
         Map<String, Object> args = new HashMap<>(); args.put("name", "X");
-        new OpenProjectTool(() -> root, fastLifecycle(mock(IV8ProjectManager.class))).call(args);
+        new OpenProjectTool(() -> root, fastLifecycle(mock(IV8ProjectManager.class)), () -> jobs).call(args);
     }
 
     @Test
@@ -107,7 +112,7 @@ public class OpenCloseProjectToolTest {
         IV8ProjectManager pm = mock(IV8ProjectManager.class);
 
         Map<String, Object> args = new HashMap<>(); args.put("name", "P");
-        Map<String, Object> result = new CloseProjectTool(() -> root, fastLifecycle(pm)).call(args);
+        Map<String, Object> result = new CloseProjectTool(() -> root, fastLifecycle(pm), () -> jobs).call(args);
         verify(p, times(1)).close(any(IProgressMonitor.class));
         assertEquals(Boolean.FALSE, result.get("open"));
     }
@@ -122,8 +127,26 @@ public class OpenCloseProjectToolTest {
         IV8ProjectManager pm = mock(IV8ProjectManager.class);
 
         Map<String, Object> args = new HashMap<>(); args.put("name", "P");
-        Map<String, Object> result = new CloseProjectTool(() -> root, fastLifecycle(pm)).call(args);
+        Map<String, Object> result = new CloseProjectTool(() -> root, fastLifecycle(pm), () -> jobs).call(args);
         verify(p, never()).close(any(IProgressMonitor.class));
         assertEquals(Boolean.FALSE, result.get("open"));
+    }
+
+    @Test
+    public void close_projectStillRegistered_reportsReleasing() throws Exception {
+        IProject p = mock(IProject.class);
+        when(p.exists()).thenReturn(true);
+        when(p.getName()).thenReturn("P");
+        when(p.isOpen()).thenReturn(true).thenReturn(false);
+        IWorkspaceRoot root = mock(IWorkspaceRoot.class);
+        when(root.getProject("P")).thenReturn(p);
+        IV8ProjectManager pm = mock(IV8ProjectManager.class);
+        when(pm.getProject(p)).thenReturn(mock(IV8Project.class)); // EDT так и не сняла модель
+
+        Map<String, Object> args = new HashMap<>(); args.put("name", "P");
+        Map<String, Object> result = new CloseProjectTool(() -> root, fastLifecycle(pm), () -> jobs).call(args);
+
+        assertEquals(Boolean.TRUE, result.get("releasing"));
+        assertTrue(String.valueOf(result.get("warning")), String.valueOf(result.get("warning")).contains("освобождает"));
     }
 }

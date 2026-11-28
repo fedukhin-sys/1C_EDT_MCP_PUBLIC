@@ -8,14 +8,14 @@ import java.util.Map;
 import java.util.function.Supplier;
 import org.eclipse.core.resources.IFile;
 import org.eclipse.core.resources.IProject;
-import org.eclipse.core.resources.IResource;
 import org.eclipse.core.resources.IWorkspaceRoot;
 import org.eclipse.core.resources.ResourcesPlugin;
-import org.eclipse.core.runtime.CoreException;
-import org.eclipse.core.runtime.NullProgressMonitor;
+import ru.fedukhin.edt.mcp.core.api.ToolProperty;
 import ru.fedukhin.edt.mcp.core.api.IMcpTool;
+import ru.fedukhin.edt.mcp.core.api.PostWriteMarkers;
 import ru.fedukhin.edt.mcp.core.api.ToolException;
 import ru.fedukhin.edt.mcp.tools.md.internal.MdoFileEditor;
+import ru.fedukhin.edt.mcp.tools.md.internal.BmSyncWaiter;
 
 /**
  * {@code add_subsystem_content} — добавляет ссылку на объект (Catalog/Document/Register/...)
@@ -37,6 +37,8 @@ import ru.fedukhin.edt.mcp.tools.md.internal.MdoFileEditor;
  * <p>Идемпотентно. Если такая запись уже есть — {@code added=false}.
  */
 public final class AddSubsystemContentTool implements IMcpTool {
+
+    @Override public boolean readOnly() { return false; }
 
     private final Supplier<IWorkspaceRoot> rootSupplier;
     private final MdoFileEditor           mdoEditor;
@@ -68,9 +70,10 @@ public final class AddSubsystemContentTool implements IMcpTool {
     public Map<String, Object> inputSchema() {
         Map<String, Object> str = Map.of("type", "string");
         Map<String, Object> props = new LinkedHashMap<>();
-        props.put("project",      str);
-        props.put("subsystemFqn", str);
-        props.put("contentFqn",   str);
+        props.put("waitMarkers", PostWriteMarkers.option());
+        props.put("project",      ToolProperty.described(str, "EDT workspace project name"));
+        props.put("subsystemFqn", ToolProperty.described(str, "Fully qualified subsystem name"));
+        props.put("contentFqn",   ToolProperty.described(str, "Fully qualified metadata object to include in the subsystem"));
         Map<String, Object> schema = new LinkedHashMap<>();
         schema.put("type", "object");
         schema.put("properties", props);
@@ -98,8 +101,7 @@ public final class AddSubsystemContentTool implements IMcpTool {
         if (project == null || !project.exists() || !project.isOpen()) {
             throw new ToolException("project '" + projectName + "' not found or not open");
         }
-        try { project.refreshLocal(IResource.DEPTH_INFINITE, new NullProgressMonitor()); }
-        catch (CoreException ignored) { /* best-effort */ }
+        BmSyncWaiter.refresh(project);
 
         String mdoPath = subsystemMdoPath(subsystemPath);
         IFile mdoFile = project.getFile(mdoPath);
@@ -109,16 +111,14 @@ public final class AddSubsystemContentTool implements IMcpTool {
 
         boolean added = mdoEditor.addSubsystemContent(mdoFile, contentFqn);
 
-        if (bmModelManager != null) {
-            try { bmModelManager.waitModelSynchronization(project); }
-            catch (Throwable ignored) { /* best-effort */ }
-        }
+        BmSyncWaiter.awaitModelOrWarnNoRefresh(bmModelManager, project);
 
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("subsystem", subsystemFqn);
         result.put("content",   contentFqn);
         result.put("mdoPath",   mdoPath);
         result.put("added",     added);
+        if (Boolean.TRUE.equals(args.get("waitMarkers"))) PostWriteMarkers.collect(mdoFile, result);
         return result;
     }
 

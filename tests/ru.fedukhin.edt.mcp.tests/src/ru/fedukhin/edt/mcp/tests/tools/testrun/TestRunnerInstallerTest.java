@@ -270,4 +270,69 @@ public class TestRunnerInstallerTest {
         verify(scaffolder, never()).deleteModule(any(), anyString());
         verify(editor, never()).removeMarkerBlock(any());
     }
+
+    // T17 (chk.F3): после снятия установка перепроверяется, остатки отдаются, а не замалчиваются
+    @Test public void uninstallReport_collectsLeftovers() throws Exception {
+        IConfigurationProject project = mock(IConfigurationProject.class);
+        IProject iproject = mock(IProject.class);
+        when(project.getProject()).thenReturn(iproject);
+        when(iproject.getName()).thenReturn("Demo");
+
+        ModuleScaffolder scaffolder = mock(ModuleScaffolder.class);
+        when(scaffolder.exists(any(), anyString())).thenReturn(true);
+        when(scaffolder.leftovers(any(), org.mockito.ArgumentMatchers.anyList()))
+            .thenReturn(List.of("CommonModule.EDT_MCP_TestRunner_Клиент_Demo: строка в Configuration.mdo"));
+        ManagedAppModuleEditor editor = mock(ManagedAppModuleEditor.class);
+        when(editor.hasMarker(any())).thenReturn(true); // блок так и не снялся
+
+        TestRunnerInstaller.UninstallResult res = new TestRunnerInstaller(scaffolder, editor).uninstallReport(project);
+
+        assertTrue(res.found());
+        assertEquals(2, res.leftovers().size());
+        assertTrue(res.leftovers().get(0), res.leftovers().get(0).contains("Configuration.mdo"));
+        assertTrue(res.leftovers().get(1), res.leftovers().get(1).contains("ManagedApplicationModule.bsl"));
+        assertFalse("removed не безусловный", res.removedCleanly());
+    }
+
+    @Test public void uninstallReport_clean_hasNoLeftovers() throws Exception {
+        IConfigurationProject project = mock(IConfigurationProject.class);
+        IProject iproject = mock(IProject.class);
+        when(project.getProject()).thenReturn(iproject);
+        when(iproject.getName()).thenReturn("Demo");
+
+        ModuleScaffolder scaffolder = mock(ModuleScaffolder.class);
+        when(scaffolder.exists(any(), anyString())).thenReturn(true);
+        ManagedAppModuleEditor editor = mock(ManagedAppModuleEditor.class);
+        when(editor.hasMarker(any())).thenReturn(true, false);
+
+        TestRunnerInstaller.UninstallResult res = new TestRunnerInstaller(scaffolder, editor).uninstallReport(project);
+
+        assertTrue(res.found());
+        assertTrue(res.leftovers().toString(), res.leftovers().isEmpty());
+        assertTrue(res.removedCleanly());
+    }
+
+    // T17: сбой удаления на первом модуле - отказ с подсказкой повторить, а не голое сообщение файловой системы
+    @Test public void uninstall_deleteFails_refusalAdvisesRetry() throws Exception {
+        IConfigurationProject project = mock(IConfigurationProject.class);
+        IProject iproject = mock(IProject.class);
+        when(project.getProject()).thenReturn(iproject);
+        when(iproject.getName()).thenReturn("Demo");
+        ModuleScaffolder scaffolder = mock(ModuleScaffolder.class);
+        when(scaffolder.exists(any(), anyString())).thenReturn(true);
+        org.mockito.Mockito.doThrow(new ToolException("не удалены файлы [Module.bsl: занят]"))
+            .when(scaffolder).deleteModule(any(), anyString());
+        ManagedAppModuleEditor editor = mock(ManagedAppModuleEditor.class);
+        when(editor.hasMarker(any())).thenReturn(true);
+
+        try {
+            new TestRunnerInstaller(scaffolder, editor).uninstallReport(project);
+            fail("ожидался отказ");
+        } catch (ToolException e) {
+            assertTrue(e.getMessage(), e.getMessage().contains("CommonModule.EDT_MCP_TestRunner_Клиент_Demo"));
+            assertTrue(e.getMessage(), e.getMessage().contains("не удалены файлы"));
+            assertTrue(e.getMessage(), e.getMessage().contains("повторите uninstall_test_runner"));
+        }
+        verify(editor, never()).removeMarkerBlock(any());
+    }
 }

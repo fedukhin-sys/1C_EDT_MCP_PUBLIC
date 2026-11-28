@@ -13,6 +13,8 @@ import ru.fedukhin.edt.mcp.core.jobs.McpJobs;
 /** Фоновые задания этой инстанции EDT — на случай, если jobId потерялся. */
 public class ListJobsTool implements IMcpTool {
 
+    @Override public boolean readOnly() { return true; }
+
     private final Supplier<McpJobs> jobs;
 
     @Inject

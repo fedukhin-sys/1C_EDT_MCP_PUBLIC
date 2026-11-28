@@ -30,6 +30,10 @@ public final class AttributeReader {
                                                     TypeStringFormatter formatter) {
         List<Map<String, Object>> result = new ArrayList<>();
         switch (kind) {
+            case "DataProcessor":
+            case "Report":
+            case "ExternalDataProcessor":
+            case "ExternalReport":
             case "Catalog":
             case "Document":
             case "BusinessProcess":

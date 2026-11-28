@@ -2,6 +2,12 @@ package ru.fedukhin.edt.mcp.tests.tools.form;
 
 import static org.junit.Assert.*;
 import static org.mockito.Mockito.*;
+import com._1c.g5.v8.bm.core.IBmObject;
+import com._1c.g5.v8.bm.core.IBmTransaction;
+import com._1c.g5.v8.bm.integration.IBmSingleNamespaceTask;
+import com._1c.g5.v8.dt.core.platform.IBmModelManager;
+import com._1c.g5.v8.dt.form.model.FormFactory;
+import com._1c.g5.v8.dt.metadata.mdclass.MdClassFactory;
 import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
@@ -74,6 +80,44 @@ public class GetFormToolTest {
         return project;
     }
 
+    static IBmModelManager modelWithField(IProject project) {
+        var factory = FormFactory.eINSTANCE;
+        var form = factory.createForm();
+        var field = factory.createFormField();
+        field.setName("ModelField");
+        var path = factory.createDataPath();
+        path.getSegments().addAll(List.of("Object", "Code"));
+        field.setDataPath(path);
+        form.getItems().add(field);
+        var button = factory.createButton();
+        button.setName("Action");
+        form.getItems().add(button);
+        var table = factory.createTable();
+        table.setName("Rows");
+        form.getItems().add(table);
+        var metadata = MdClassFactory.eINSTANCE.createCommonForm();
+        metadata.setForm(form);
+        var txn = mock(IBmTransaction.class);
+        when(txn.getTopObjectByFqn("CommonForm.Selector")).thenReturn((IBmObject) metadata);
+        var bm = mock(IBmModelManager.class);
+        doAnswer(inv -> inv.<IBmSingleNamespaceTask<?>>getArgument(1).execute(txn))
+                .when(bm).executeReadOnlyTask(eq(project), any());
+        return bm;
+    }
+
+    @Test
+    public void sourceModel_readsBm() throws Exception {
+        IProject project = mockProjectWithForm("src/CommonForms/Selector/Form.form", EMPTY_FORM_XML);
+        var root = mock(IWorkspaceRoot.class);
+        when(root.getProject("Demo")).thenReturn(project);
+        var tool = new GetFormTool(() -> root, new FormFileReader(), modelWithField(project));
+        var result = (Map<?, ?>) tool.call(Map.of("project", "Demo", "fqn", "CommonForm.Selector", "source", "model"));
+        var items = (List<?>) result.get("items");
+        assertEquals("ModelField", ((Map<?, ?>) items.get(0)).get("name"));
+        assertEquals("Object.Code", ((Map<?, ?>) items.get(0)).get("dataPath"));
+        verify(project.getFile("src/CommonForms/Selector/Form.form"), never()).getContents();
+    }
+
     @Test
     public void commonForm_happyPath() throws Exception {
         IProject project = mockProjectWithForm("src/CommonForms/Selector/Form.form", COMMON_FORM_XML);
@@ -143,6 +187,15 @@ public class GetFormToolTest {
      * Наивная плюрализация {@code kind + "s"} давала «BusinessProcesss» и «ChartOfAccountss» —
      * get_form на этих kind'ах не находил Form.form. Папка должна браться из единого реестра.
      */
+    @Test public void externalProcessor_pathDerived() throws Exception {
+        IProject project = mockProjectWithForm("src/ExternalDataProcessors/Проверка/Forms/Главная/Form.form", EMPTY_FORM_XML);
+        IWorkspaceRoot root = mock(IWorkspaceRoot.class);
+        when(root.getProject("Demo")).thenReturn(project);
+        var result = (Map<?, ?>) new GetFormTool(() -> root, new FormFileReader()).call(
+            Map.of("project", "Demo", "fqn", "ExternalDataProcessor.Проверка.Form.Главная"));
+        assertEquals("Главная", result.get("name"));
+    }
+
     @Test
     public void businessProcessForm_pathDerivation() throws Exception {
         IProject project = mockProjectWithForm(

@@ -65,6 +65,8 @@ public class MdObjectRegistryTest {
     public void kindsWithAttributes() {
         MdObjectRegistry r = new MdObjectRegistry();
         assertTrue(r.get("Catalog").supportsAttributes());
+        assertTrue(r.get("DataProcessor").supportsAttributes());
+        assertTrue(r.get("Report").supportsAttributes());
         assertTrue(r.get("Document").supportsAttributes());
         assertTrue(r.get("InformationRegister").supportsAttributes());
         assertTrue(r.get("AccumulationRegister").supportsAttributes());
@@ -74,8 +76,7 @@ public class MdObjectRegistryTest {
     public void kindsWithoutAttributes() {
         MdObjectRegistry r = new MdObjectRegistry();
         for (String name : new String[]{
-                "Constant", "Enum", "CommonModule", "Role", "Subsystem",
-                "DataProcessor", "Report"}) {
+                "Constant", "Enum", "CommonModule", "Role", "Subsystem", "StyleItem"}) {
             assertFalse("expected no attribute support: " + name, r.get(name).supportsAttributes());
         }
     }

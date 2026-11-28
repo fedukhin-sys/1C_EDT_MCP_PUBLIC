@@ -1,0 +1,8 @@
+EDT_MCP
+Copyright 2026 Fedukhin
+
+QueryLiterals и TempTableFlow основаны на edt-bridge.
+Copyright 2026 edt-bridge contributors.
+Лицензия Apache License 2.0, приложена в LICENSE.
+Исходник: https://github.com/keyfire/edt-bridge/tree/b851c894e791b2bf3e8ee7c754ded1e57b8fb2d4
+Изменены пакет и определение динамически собираемых запросов.

@@ -14,6 +14,7 @@ import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.stream.Stream;
 import org.eclipse.core.resources.IProject;
@@ -22,6 +23,7 @@ import ru.fedukhin.edt.mcp.core.api.ToolException;
 import ru.fedukhin.edt.mcp.core.ipc.InterProcessLock;
 import ru.fedukhin.edt.mcp.core.ipc.LockTimeoutException;
 import ru.fedukhin.edt.mcp.core.jobs.JobContext;
+import ru.fedukhin.edt.mcp.tools.infobase.internal.DtFileCheck;
 import ru.fedukhin.edt.mcp.tools.infobase.internal.InfobaseJobs;
 import ru.fedukhin.edt.mcp.tools.infobase.internal.InfobaseLockKey;
 import ru.fedukhin.edt.mcp.tools.infobase.internal.InfobaseRegistry;
@@ -39,6 +41,8 @@ import ru.fedukhin.edt.mcp.tools.infobase.internal.ToolArgs;
  * Автоотката нет: при сбое созданная база остаётся, результат задания говорит, на каком шаге.
  */
 public class CreateInfobaseFromDtTool implements IMcpTool {
+
+    @Override public boolean destructive() { return true; }
 
     static final int DEFAULT_TIMEOUT_MINUTES = 240;
     static final Duration CREATE_TIMEOUT = Duration.ofMinutes(10);
@@ -66,13 +70,13 @@ public class CreateInfobaseFromDtTool implements IMcpTool {
 
     @Override public String description() {
         return "For a freshly created configuration project: create a new FILE or SERVER infobase (SERVER: "
-            + "1C cluster + DBMS database; scheduled jobs locked by default), load a .dt into it, associate the "
-            + "project with it and pull the configuration into the project (project content is replaced). "
+            + "cluster + DBMS database; jobs locked by default), load a .dt into it, associate the "
+            + "project with it and pull the configuration into the project (content replaced). "
             + "SERVER: dbName (default = ref) must name a NEW database — protected: if the DBMS already has a "
             + "database with this name, 1C attaches the new infobase to it; the tool checks the new infobase right "
-            + "after creation and refuses before loading the .dt (nothing is registered in EDT; remove the cluster "
-            + "registration without dropping the database and retry with a new dbName). Background job: returns "
-            + "jobId, poll get_job_status. Requires 1C:EDT 2026.1+.";
+            + "after creation and refuses before loading the .dt (not registered in EDT; drop the cluster "
+            + "registration, not the database, retry with a new dbName). Background job: returns "
+            + "jobId, poll get_job_status. The .dt is checked first. Requires 1C:EDT 2026.1+.";
     }
 
     @Override public Map<String, Object> inputSchema() {
@@ -86,16 +90,14 @@ public class CreateInfobaseFromDtTool implements IMcpTool {
             .string("ref", "SERVER: infobase name in the cluster (default = infobase)", false)
             .stringEnum("dbms", "SERVER: DBMS (default PostgreSQL)", ServerInfobaseParams.DBMS_TYPES, false)
             .string("dbServer", "SERVER: DBMS host (default = server)", false)
-            .string("dbName", "SERVER: database name (default = ref); must be a NEW database — protected: if the "
-                + "DBMS already has a database with this name, 1C attaches the new infobase to it, and the job "
-                + "refuses right after creation, before loading the .dt", false)
+            .string("dbName", "New SERVER database only (default ref). Refuses before loading .dt if it exists.", false)
             .string("dbUser", "SERVER: DBMS user", false)
             .string("dbPassword", "SERVER: DBMS password", false)
             .bool("createDatabase", "SERVER: create the database if absent (default true)")
             .bool("lockScheduledJobs", "SERVER: lock scheduled jobs in the new infobase (default true)")
             .string("clusterUser", "SERVER: 1C cluster administrator, if the cluster has one", false)
             .string("clusterPassword", "SERVER: 1C cluster administrator password", false)
-            .string("version", "Platform version (8.3.27 or full build 8.3.27.2214); default is the project version", false)
+            .string("version", "Platform version or full build. Defaults to the project version.", false)
             .string("user", "Infobase user from the .dt; saved to EDT access settings of the new infobase", false)
             .string("password", "Password of the infobase user", false)
             .bool("discardProjectChanges", "Proceed even if the project is already associated with other infobases")
@@ -174,6 +176,14 @@ public class CreateInfobaseFromDtTool implements IMcpTool {
         ctx.put("infobase", infobaseName);
         ctx.put("type", type);
         ctx.put("version", version);
+        // T16: быстрая проверка файла: первым шагом, до создания базы (оборванное копирование иначе
+        // обнаружилось бы через минуты загрузки в уже созданную пустую базу).
+        ctx.step("check-dt", () -> {
+            Optional<String> problem = DtFileCheck.verify(dtFile);
+            if (problem.isEmpty()) problem = DtFileCheck.verifyStream(dtFile, DtFileCheck.STREAM_LIMIT);
+            if (problem.isPresent()) throw new ToolException(problem.get() + ". База не создавалась");
+            return null;
+        });
         // .dt мог прийти из рабочей базы: флаг ПДн — в fail-closed по имени и по заранее выбранному UUID.
         // Флаги при удалении базы не чистятся, и false прежней базы с тем же именем не должен пережить
         // прерванное задание. Первый сброс — ещё ДО создания: CREATEINFOBASE монитор не отменяет, и

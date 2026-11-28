@@ -2,7 +2,10 @@ package ru.fedukhin.edt.mcp.tools.md.internal;
 
 import com._1c.g5.v8.bm.core.IBmObject;
 import com._1c.g5.v8.bm.core.IBmTransaction;
+import com._1c.g5.v8.dt.core.platform.IConfigurationProvider;
+import com._1c.g5.v8.dt.metadata.mdclass.Configuration;
 import jakarta.inject.Inject;
+import org.eclipse.core.resources.IProject;
 import org.eclipse.emf.ecore.EObject;
 import ru.fedukhin.edt.mcp.core.api.ToolException;
 
@@ -18,6 +21,24 @@ import ru.fedukhin.edt.mcp.core.api.ToolException;
 public final class MdObjectLocator {
 
     @Inject public MdObjectLocator() {}
+
+    /** Возвращает корень конфигурации в текущей BM-транзакции. */
+    public static Configuration configuration(IBmTransaction txn, IProject project, IConfigurationProvider cfgProvider)
+            throws ToolException {
+        IBmObject byLiteral = txn.getTopObjectByFqn("Configuration");
+        if (byLiteral instanceof Configuration) {
+            return (Configuration) byLiteral;
+        }
+        Configuration global = cfgProvider.getConfiguration(project);
+        if (global != null) {
+            EObject viaProvider = txn.toTransactionObject(global);
+            if (viaProvider instanceof Configuration) {
+                return (Configuration) viaProvider;
+            }
+        }
+        throw new ToolException("cannot resolve Configuration root in project '"
+                + project.getName() + "'");
+    }
 
     /**
      * Найти top-object по FQN в текущей транзакции. Бросает {@link ToolException},

@@ -38,6 +38,7 @@ public final class ToolsFormModule extends AbstractServiceAwareModule {
         bind(IBmModelManager.class).toService();
         bind(IConfigurationProvider.class).toService();
         bind(IV8ProjectManager.class).toService();
+        bind(com._1c.g5.v8.dt.core.platform.IDerivedDataManagerProvider.class).toService();
 
         // Internal singletons
         bind(FormRegistry.class).in(Singleton.class);

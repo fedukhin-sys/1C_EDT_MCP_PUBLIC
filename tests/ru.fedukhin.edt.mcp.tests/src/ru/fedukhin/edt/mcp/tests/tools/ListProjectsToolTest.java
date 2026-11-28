@@ -37,13 +37,14 @@ public class ListProjectsToolTest {
 
         when(pm.getProjects()).thenReturn(Arrays.<IV8Project>asList(cp1, ep2));
 
-        ListProjectsTool tool = new ListProjectsTool(pm, vs);
+        ListProjectsTool tool = new ListProjectsTool(pm, vs, () -> new IProject[0]);
         List<Map<String, Object>> result = tool.call(Collections.emptyMap());
 
         String expectedVersion = String.valueOf(Version.V8_3_20);
         assertEquals(2, result.size());
         assertEquals("Conf1", result.get(0).get("name"));
         assertEquals("configuration", result.get(0).get("type"));
+        assertEquals(true, result.get(0).get("registered"));
         assertEquals(expectedVersion, result.get(0).get("version"));
         assertEquals("Ext1", result.get(1).get("name"));
         assertEquals("extension", result.get(1).get("type"));
@@ -55,9 +56,29 @@ public class ListProjectsToolTest {
         IV8ProjectManager pm = mock(IV8ProjectManager.class);
         IRuntimeVersionSupport vs = mock(IRuntimeVersionSupport.class);
         when(pm.getProjects()).thenReturn(Collections.emptyList());
-        ListProjectsTool tool = new ListProjectsTool(pm, vs);
+        ListProjectsTool tool = new ListProjectsTool(pm, vs, () -> new IProject[0]);
         List<Map<String, Object>> result = tool.call(Collections.emptyMap());
         assertEquals(0, result.size());
+    }
+
+    @Test
+    public void openNotRegistered_listed() throws Exception {
+        IV8ProjectManager pm = mock(IV8ProjectManager.class);
+        IRuntimeVersionSupport vs = mock(IRuntimeVersionSupport.class);
+        IProject external = mock(IProject.class);
+        when(external.getName()).thenReturn("ВнешниеОбработки");
+        when(external.isOpen()).thenReturn(true);
+        when(external.hasNature("com._1c.g5.v8.dt.core.V8ExternalObjectsNature")).thenReturn(true);
+        IProject ordinary = mock(IProject.class);
+        when(ordinary.isOpen()).thenReturn(true);
+        IProject closed = mock(IProject.class);
+        when(closed.hasNature("com._1c.g5.v8.dt.core.V8ConfigurationNature")).thenReturn(true);
+        var tool = new ListProjectsTool(pm, vs, () -> new IProject[]{external, ordinary, closed});
+        List<Map<String, Object>> result = tool.call(Map.of());
+        assertEquals(1, result.size());
+        assertEquals("ВнешниеОбработки", result.get(0).get("name"));
+        assertEquals("external-object", result.get(0).get("type"));
+        assertEquals(false, result.get(0).get("registered"));
     }
 
     @Test

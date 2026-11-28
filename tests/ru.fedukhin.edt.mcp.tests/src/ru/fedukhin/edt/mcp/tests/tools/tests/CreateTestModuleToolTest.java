@@ -30,6 +30,7 @@ import ru.fedukhin.edt.mcp.tools.tests.CreateTestModuleTool;
 public class CreateTestModuleToolTest {
 
     private final MdObjectRegistry registry = new MdObjectRegistry();
+    private CommonModule lastModule;
 
     private IProject makeProject(String name, IWorkspaceRoot root, IBmTransaction txn,
                                  BmPersistentExecutor executor) throws Exception {
@@ -44,6 +45,7 @@ public class CreateTestModuleToolTest {
         IFolder cml = mock(IFolder.class);
         IFolder mf  = mock(IFolder.class);
         IFile   bsl = mock(IFile.class);
+        when(bsl.getFullPath()).thenReturn(new org.eclipse.core.runtime.Path("/P/src/CommonModules/Module.bsl"));
         when(project.getFolder("src")).thenReturn(src);
         when(src.getFolder("CommonModules")).thenReturn(cml);
         when(cml.getFolder(any(String.class))).thenReturn(mf);
@@ -59,6 +61,7 @@ public class CreateTestModuleToolTest {
         // First call to getTopObjectByFqn("CommonModule.*") is the uniqueness check → null.
         // Subsequent calls (from the setServer task) return a mock CommonModule.
         CommonModule cm = mock(CommonModule.class, withSettings().extraInterfaces(IBmObject.class));
+        lastModule = cm;
         when(txn.getTopObjectByFqn(any())).thenAnswer(inv -> {
             String argFqn = inv.getArgument(0);
             if ("Configuration".equals(argFqn)) return (IBmObject) cfg;
@@ -138,5 +141,71 @@ public class CreateTestModuleToolTest {
         CreateTestModuleTool tool = new CreateTestModuleTool(() -> root, executor, factory,
                 new MdObjectLocator(), propAcc, new ModuleFileBootstrap());
         tool.call(Map.of("project", "Missing", "name", "MyTest"));
+    }
+
+    private Map<String, Object> run(String name, Map<String, Object> extra) throws Exception {
+        IWorkspaceRoot root = mock(IWorkspaceRoot.class);
+        BmPersistentExecutor executor = mock(BmPersistentExecutor.class);
+        IBmTransaction txn = mock(IBmTransaction.class);
+        makeProject("Demo", root, txn, executor);
+        MdObjectFactory factory = new MdObjectFactory(executor, mock(IConfigurationProvider.class), registry);
+        PropertyAccessor propAcc = new PropertyAccessor(mock(IV8ProjectManager.class));
+        CreateTestModuleTool tool = new CreateTestModuleTool(() -> root, executor, factory,
+                new MdObjectLocator(), propAcc, new ModuleFileBootstrap());
+        java.util.HashMap<String, Object> args = new java.util.HashMap<>(extra);
+        args.put("project", "Demo");
+        args.put("name", name);
+        @SuppressWarnings("unchecked")
+        Map<String, Object> result = (Map<String, Object>) tool.call(args);
+        return result;
+    }
+
+    // T17 (chk.F9): суффикс «Клиент» — клиентский модуль, а не серверный
+    @Test
+    public void clientSuffix_setsClientFlags() throws Exception {
+        Map<String, Object> result = run("ЗаказыКлиент", Map.of());
+
+        verify(lastModule).setClientManagedApplication(true);
+        verify(lastModule).setServer(false);
+        verify(lastModule).setClientOrdinaryApplication(true);
+        verify(lastModule).setExternalConnection(false);
+        verify(lastModule).setServerCall(false);
+        verify(lastModule, never()).setServerCall(true);
+        assertEquals("client", result.get("kind"));
+    }
+
+    @Test
+    public void noSuffix_isServer() throws Exception {
+        Map<String, Object> result = run("Заказы", Map.of());
+
+        verify(lastModule).setServer(true);
+        verify(lastModule).setClientManagedApplication(false);
+        verify(lastModule).setClientOrdinaryApplication(true);
+        verify(lastModule).setExternalConnection(true);
+        assertEquals("server", result.get("kind"));
+    }
+
+    @Test
+    public void serverCallKind_setsServerCallFlag() throws Exception {
+        Map<String, Object> result = run("ЗаказыВызовСервера", Map.of("kind", "serverCall"));
+
+        verify(lastModule).setServer(true);
+        verify(lastModule).setServerCall(true);
+        verify(lastModule).setClientOrdinaryApplication(false);
+        verify(lastModule).setExternalConnection(false);
+        assertEquals("serverCall", result.get("kind"));
+    }
+
+    @Test
+    public void explicitKind_overridesSuffix() throws Exception {
+        run("ЗаказыКлиент", Map.of("kind", "server"));
+
+        verify(lastModule).setServer(true);
+        verify(lastModule).setClientManagedApplication(false);
+    }
+
+    @Test(expected = ToolException.class)
+    public void unknownKind_refused() throws Exception {
+        run("Заказы", Map.of("kind", "thin"));
     }
 }

@@ -7,6 +7,8 @@ import com._1c.g5.v8.dt.core.platform.IBmModelManager;
 import com._1c.g5.v8.dt.core.platform.IConfigurationProvider;
 import com._1c.g5.v8.dt.core.platform.IV8ProjectManager;
 import jakarta.inject.Inject;
+import ru.fedukhin.edt.mcp.core.api.ToolProperty;
+import ru.fedukhin.edt.mcp.tools.md.internal.MdFqnResolver;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -32,6 +34,8 @@ import ru.fedukhin.edt.mcp.tools.md.internal.TypeStringFormatter;
  * в плоский {@code attributes} не подмешиваются.
  */
 public final class GetMdObjectTool implements IMcpTool {
+
+    @Override public boolean readOnly() { return true; }
 
     private final Supplier<IWorkspaceRoot> rootSupplier;
     private final IBmModelManager         bmModelManager;
@@ -67,16 +71,15 @@ public final class GetMdObjectTool implements IMcpTool {
 
     @Override public String name()        { return "get_md_object"; }
     @Override public String description() {
-        return "Get details of a single MdObject by FQN, including its tabularSections with their "
-             + "columns and — for an Enum — its values";
+        return "Read metadata by FQN, including table columns or enum values.";
     }
 
     @Override
     public Map<String, Object> inputSchema() {
         Map<String, Object> strType = Map.of("type", "string");
         Map<String, Object> props = new LinkedHashMap<>();
-        props.put("project", strType);
-        props.put("fqn",     strType);
+        props.put("project", ToolProperty.described(strType, "EDT workspace project name"));
+        props.put("fqn",     ToolProperty.described(strType, "Fully qualified metadata name"));
         Map<String, Object> schema = new LinkedHashMap<>();
         schema.put("type", "object");
         schema.put("properties", props);
@@ -92,11 +95,15 @@ public final class GetMdObjectTool implements IMcpTool {
 
         // Parse kind from fqn
         int dot = fqn.indexOf('.');
-        if (dot <= 0) {
+        boolean root = "Configuration".equals(fqn);
+        if (!root && dot <= 0) {
             throw new ToolException("fqn '" + fqn + "' must be in form Kind.Name");
         }
-        String kind = fqn.substring(0, dot);
-        if (registry.get(kind) == null && !"Configuration".equals(kind)) {
+        String kind = root ? "Configuration" : fqn.substring(0, dot);
+        if (MdFqnResolver.EXTERNAL_FOLDERS.containsKey(kind)) {
+            if (MdFqnResolver.parse(fqn).formName() != null) throw new ToolException("Ожидается FQN владельца");
+        } else if (registry.get(kind) == null && !(com._1c.g5.v8.dt.metadata.mdclass.MdClassPackage.eINSTANCE.getEClassifier(kind) instanceof org.eclipse.emf.ecore.EClass type
+                && com._1c.g5.v8.dt.metadata.mdclass.MdClassPackage.Literals.MD_OBJECT.isSuperTypeOf(type))) {
             throw new ToolException("unknown kind '" + kind + "' in fqn '" + fqn + "'");
         }
 
@@ -188,12 +195,17 @@ public final class GetMdObjectTool implements IMcpTool {
     }
 
     private static Map<String, Object> extractProperties(EObject obj, String kind) {
-        if (!"CommonModule".equals(kind)) {
-            return Map.of();
-        }
-        Map<String, Object> p = new LinkedHashMap<>();
+        Map<String, Object> p = ru.fedukhin.edt.mcp.tools.md.internal.MdScalarProperty.read(obj);
+        if (!"CommonModule".equals(kind)) return p;
         p.put("server",              invokeFlag(obj, "isServer"));
         p.put("client",              invokeFlag(obj, "isClientManagedApplication"));
+        if (obj instanceof com._1c.g5.v8.dt.metadata.mdclass.CommonModule module) {
+            p.put("clientManagedApplication", module.isClientManagedApplication());
+            p.put("clientOrdinaryApplication", module.isClientOrdinaryApplication());
+            p.put("serverCall", module.isServerCall());
+            var reuse = module.getReturnValuesReuse();
+            if (reuse != null) p.put("returnValuesReuse", reuse.getLiteral());
+        }
         p.put("externalConnection",  invokeFlag(obj, "isExternalConnection"));
         p.put("global",              invokeFlag(obj, "isGlobal"));
         p.put("privileged",          invokeFlag(obj, "isPrivileged"));

@@ -33,7 +33,7 @@ public class ModuleFileBootstrapTest {
         String path = b.ensureModuleBsl(project, "CommonModule.MCPTest_Mod");
 
         assertEquals("src/CommonModules/MCPTest_Mod/Module.bsl", path);
-        verify(moduleFolder).create(eq(false), eq(true), any());
+        verify(moduleFolder).create(eq(true), eq(true), any()); // force=true (chk.F2)
         verify(moduleFile).create(any(), eq(false), any());
     }
 

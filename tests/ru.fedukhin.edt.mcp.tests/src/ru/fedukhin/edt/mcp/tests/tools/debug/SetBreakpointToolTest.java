@@ -13,6 +13,7 @@ import org.junit.Test;
 import ru.fedukhin.edt.mcp.core.api.ToolException;
 import ru.fedukhin.edt.mcp.tools.debug.SetBreakpointTool;
 import ru.fedukhin.edt.mcp.tools.debug.internal.BreakpointInfo;
+import ru.fedukhin.edt.mcp.tools.debug.internal.BreakpointSetResult;
 import ru.fedukhin.edt.mcp.tools.debug.internal.BreakpointService;
 
 public class SetBreakpointToolTest {
@@ -28,8 +29,8 @@ public class SetBreakpointToolTest {
 
     @Test
     public void call_happy_returnsBreakpointInfoMap() throws Exception {
-        when(service.setBreakpoint("DemoIB", "src/M.bsl", 42, null))
-                .thenReturn(new BreakpointInfo("101", "DemoIB", "src/M.bsl", 42, null));
+        when(service.setOrUpdate("DemoIB", "src/M.bsl", 42, null))
+                .thenReturn(new BreakpointSetResult(new BreakpointInfo("101", "DemoIB", "src/M.bsl", 42, null), true));
         Map<String, Object> args = new LinkedHashMap<>();
         args.put("project", "DemoIB");
         args.put("path", "src/M.bsl");
@@ -48,8 +49,8 @@ public class SetBreakpointToolTest {
 
     @Test
     public void call_withCondition_forwardsCondition() throws Exception {
-        when(service.setBreakpoint("DemoIB", "src/M.bsl", 10, "X > 0"))
-                .thenReturn(new BreakpointInfo("102", "DemoIB", "src/M.bsl", 10, "X > 0"));
+        when(service.setOrUpdate("DemoIB", "src/M.bsl", 10, "X > 0"))
+                .thenReturn(new BreakpointSetResult(new BreakpointInfo("102", "DemoIB", "src/M.bsl", 10, "X > 0"), true));
         Map<String, Object> args = new LinkedHashMap<>();
         args.put("project", "DemoIB");
         args.put("path", "src/M.bsl");

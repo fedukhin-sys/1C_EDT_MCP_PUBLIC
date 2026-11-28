@@ -28,6 +28,8 @@ import ru.fedukhin.edt.mcp.tools.form.internal.MdObjectLocator;
  */
 public final class GetFormItemTool implements IMcpTool {
 
+    @Override public boolean readOnly() { return true; }
+
     private final Supplier<IWorkspaceRoot> rootSupplier;
     private final IBmModelManager bm;
     private final MdObjectLocator locator;
@@ -56,9 +58,9 @@ public final class GetFormItemTool implements IMcpTool {
 
     @Override public Map<String, Object> inputSchema() {
         Map<String, Object> properties = new LinkedHashMap<>();
-        properties.put("project",  Map.of("type", "string"));
-        properties.put("fqn",      Map.of("type", "string"));
-        properties.put("itemPath", Map.of("type", "string"));
+        properties.put("project",  Map.of("type", "string", "description", "EDT workspace project name"));
+        properties.put("fqn",      Map.of("type", "string", "description", "Fully qualified metadata name"));
+        properties.put("itemPath", Map.of("type", "string", "description", "Slash-separated form item path"));
         Map<String, Object> schema = new LinkedHashMap<>();
         schema.put("type", "object");
         schema.put("properties", properties);

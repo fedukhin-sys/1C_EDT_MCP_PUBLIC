@@ -43,6 +43,12 @@ public class GetWorkspaceInfoToolTest {
 
         assertEquals("C:/ws", result.get("root").toString().replace('\\', '/'));
         assertEquals(2, result.get("projectCount"));
+        assertTrue(result.get("serverVersion") instanceof String);
+        assertTrue(result.get("bundles") instanceof List<?>);
+        for (Object bundle : (List<?>) result.get("bundles")) {
+            assertTrue(bundle instanceof Map<?, ?> row && row.containsKey("name")
+                && row.containsKey("version") && row.containsKey("state"));
+        }
         assertEquals(1, result.get("openProjectCount"));
         @SuppressWarnings("unchecked")
         List<String> versions = (List<String>) result.get("runtimeVersions");

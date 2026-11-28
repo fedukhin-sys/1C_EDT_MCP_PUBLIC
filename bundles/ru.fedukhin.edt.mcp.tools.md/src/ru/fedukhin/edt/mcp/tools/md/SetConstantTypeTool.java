@@ -9,15 +9,14 @@ import java.util.Map;
 import java.util.function.Supplier;
 import org.eclipse.core.resources.IFile;
 import org.eclipse.core.resources.IProject;
-import org.eclipse.core.resources.IResource;
 import org.eclipse.core.resources.IWorkspaceRoot;
 import org.eclipse.core.resources.ResourcesPlugin;
-import org.eclipse.core.runtime.CoreException;
-import org.eclipse.core.runtime.NullProgressMonitor;
+import ru.fedukhin.edt.mcp.core.api.ToolProperty;
 import ru.fedukhin.edt.mcp.core.api.IMcpTool;
 import ru.fedukhin.edt.mcp.core.api.ToolException;
 import ru.fedukhin.edt.mcp.tools.md.internal.MdoFileEditor;
 import ru.fedukhin.edt.mcp.tools.md.internal.TypeStringParser;
+import ru.fedukhin.edt.mcp.tools.md.internal.BmSyncWaiter;
 
 /**
  * {@code set_constant_type} — устанавливает тип значения Constant через DOM.
@@ -37,6 +36,8 @@ import ru.fedukhin.edt.mcp.tools.md.internal.TypeStringParser;
  * — отдельные API ({@code add_attribute}, {@code rename_attribute}).
  */
 public final class SetConstantTypeTool implements IMcpTool {
+
+    @Override public boolean destructive() { return true; }
 
     private final Supplier<IWorkspaceRoot> rootSupplier;
     private final MdoFileEditor           mdoEditor;
@@ -75,9 +76,9 @@ public final class SetConstantTypeTool implements IMcpTool {
     public Map<String, Object> inputSchema() {
         Map<String, Object> str = Map.of("type", "string");
         Map<String, Object> props = new LinkedHashMap<>();
-        props.put("project", str);
-        props.put("fqn",     str);
-        props.put("type",    Map.of());
+        props.put("project", ToolProperty.described(str, "EDT workspace project name"));
+        props.put("fqn",     ToolProperty.described(str, "Fully qualified metadata name"));
+        props.put("type",    ToolProperty.described(Map.of(), "1C type expression"));
         Map<String, Object> schema = new LinkedHashMap<>();
         schema.put("type", "object");
         schema.put("properties", props);
@@ -111,8 +112,7 @@ public final class SetConstantTypeTool implements IMcpTool {
         if (project == null || !project.exists() || !project.isOpen()) {
             throw new ToolException("project '" + projectName + "' not found or not open");
         }
-        try { project.refreshLocal(IResource.DEPTH_INFINITE, new NullProgressMonitor()); }
-        catch (CoreException ignored) { /* best-effort */ }
+        BmSyncWaiter.refresh(project);
 
         String mdoPath = "src/Constants/" + name + "/" + name + ".mdo";
         IFile mdoFile = project.getFile(mdoPath);
@@ -122,10 +122,7 @@ public final class SetConstantTypeTool implements IMcpTool {
 
         boolean replaced = mdoEditor.setConstantType(mdoFile, typeExprs);
 
-        if (bmModelManager != null) {
-            try { bmModelManager.waitModelSynchronization(project); }
-            catch (Throwable ignored) { /* best-effort */ }
-        }
+        BmSyncWaiter.awaitModelOrWarnNoRefresh(bmModelManager, project);
 
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("fqn",      fqn);

@@ -20,9 +20,14 @@ import ru.fedukhin.edt.mcp.tools.infobase.GetInfobaseSyncStateTool;
 import ru.fedukhin.edt.mcp.tools.infobase.GetInfobaseTool;
 import ru.fedukhin.edt.mcp.tools.infobase.ListInfobasesTool;
 import ru.fedukhin.edt.mcp.tools.infobase.RestoreInfobaseFromDtTool;
+import ru.fedukhin.edt.mcp.tools.infobase.SetInfobaseClusterFlagsTool;
 import ru.fedukhin.edt.mcp.tools.infobase.UpdateExtensionsFromCfeTool;
 import ru.fedukhin.edt.mcp.tools.infobase.UpdateProjectFromInfobaseTool;
+import ru.fedukhin.edt.mcp.tools.infobase.internal.BranchContext;
+import ru.fedukhin.edt.mcp.tools.infobase.internal.ClusterFlags;
+import ru.fedukhin.edt.mcp.tools.infobase.internal.DeployPrecheck;
 import ru.fedukhin.edt.mcp.tools.infobase.internal.EdtSyncStateJobs;
+import ru.fedukhin.edt.mcp.tools.infobase.internal.FullLoadFallback;
 import ru.fedukhin.edt.mcp.tools.infobase.internal.InfobaseDeployer;
 import ru.fedukhin.edt.mcp.tools.infobase.internal.InfobaseJobs;
 import ru.fedukhin.edt.mcp.tools.infobase.internal.InfobaseRegistry;
@@ -30,6 +35,7 @@ import ru.fedukhin.edt.mcp.tools.infobase.internal.InfobaseTargets;
 import ru.fedukhin.edt.mcp.tools.infobase.internal.ProjectFromInfobaseUpdater;
 import ru.fedukhin.edt.mcp.tools.infobase.internal.RuntimeCli;
 import ru.fedukhin.edt.mcp.tools.infobase.internal.SyncStateProbe;
+import ru.fedukhin.edt.mcp.tools.infobase.internal.SyncStateVerifier;
 import ru.fedukhin.edt.mcp.tools.infobase.internal.SyncV2;
 import ru.fedukhin.edt.mcp.tools.infobase.internal.ThickClientOps;
 
@@ -51,13 +57,18 @@ public class ToolsInfobaseModule extends AbstractServiceAwareModule {
         // IInfobaseSynchronizationStateManager сюда НЕ биндится: на EDT без API синхронизации v2
         // это уронило бы инжектор всех инструментов бандла. SyncV2 достаёт сервис лениво.
         bind(RuntimeCli.class);
+        // Контекст связей (git-ветка) берётся лениво рефлексией: на EDT без провайдера контекстов инжектор не падает.
+        bind(BranchContext.class).in(Singleton.class);
         bind(InfobaseRegistry.class);
         bind(InfobaseDeployer.class).in(Singleton.class);
         bind(ListInfobasesTool.class);
         bind(GetInfobaseTool.class);
+        bind(ru.fedukhin.edt.mcp.tools.infobase.GetAgentLogTool.class);
+        bind(ru.fedukhin.edt.mcp.tools.infobase.ReleaseDesignerAgentTool.class);
         bind(CreateInfobaseTool.class);
         bind(AssociateInfobaseTool.class);
         bind(DeployProjectTool.class);
+        bind(ru.fedukhin.edt.mcp.tools.infobase.GetInfobaseLockTool.class);
         bind(ThickClientOps.class);
         bind(EdtSyncStateJobs.class);
         bind(SyncV2.class).in(Singleton.class);
@@ -65,11 +76,17 @@ public class ToolsInfobaseModule extends AbstractServiceAwareModule {
         bind(InfobaseTargets.class);
         // SyncStateProbe берёт IResourceStoreManager и сервис приложений EDT лениво, как ProjectFromInfobaseUpdater.
         bind(SyncStateProbe.class);
+        // Маркеры DeployPrecheck берёт лениво (DeployMarkers): службы проверок не должны ронять инжектор бандла.
+        bind(SyncStateVerifier.class);
+        bind(DeployPrecheck.class);
+        bind(FullLoadFallback.class).in(Singleton.class);
         bind(InfobaseJobs.class);
         bind(UpdateProjectFromInfobaseTool.class);
         bind(RestoreInfobaseFromDtTool.class);
         bind(UpdateExtensionsFromCfeTool.class);
         bind(CreateInfobaseFromDtTool.class);
         bind(GetInfobaseSyncStateTool.class);
+        bind(ClusterFlags.class);
+        bind(SetInfobaseClusterFlagsTool.class);
     }
 }

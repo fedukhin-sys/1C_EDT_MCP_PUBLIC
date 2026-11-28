@@ -1,6 +1,7 @@
 package ru.fedukhin.edt.mcp.tools.quality;
 
 import jakarta.inject.Inject;
+import ru.fedukhin.edt.mcp.core.api.ToolProperty;
 import ru.fedukhin.edt.mcp.core.api.IMcpTool;
 import ru.fedukhin.edt.mcp.core.api.ToolException;
 import ru.fedukhin.edt.mcp.tools.quality.internal.CheckCatalog;
@@ -16,6 +17,8 @@ import java.util.Map;
 /** {@code check_catalog} — list checks installed in EDT, filtered by substring/severity/source. */
 public class CheckCatalogTool implements IMcpTool {
 
+    @Override public boolean readOnly() { return true; }
+
     private final CheckCatalog catalog;
 
     @Inject public CheckCatalogTool(CheckCatalog catalog) { this.catalog = catalog; }
@@ -30,9 +33,9 @@ public class CheckCatalogTool implements IMcpTool {
     @Override public Map<String, Object> inputSchema() {
         Map<String, Object> str = new LinkedHashMap<>(); str.put("type", "string");
         Map<String, Object> properties = new LinkedHashMap<>();
-        properties.put("filter",   new LinkedHashMap<>(str));
-        properties.put("severity", new LinkedHashMap<>(str));
-        properties.put("source",   new LinkedHashMap<>(str));
+        properties.put("filter",   ToolProperty.described(new LinkedHashMap<>(str), "Substring of the check title or description"));
+        properties.put("severity", ToolProperty.described(new LinkedHashMap<>(str), "Filter by check severity"));
+        properties.put("source",   ToolProperty.described(new LinkedHashMap<>(str), "Filter by the EDT check provider"));
         Map<String, Object> schema = new LinkedHashMap<>();
         schema.put("type", "object");
         schema.put("properties", properties);

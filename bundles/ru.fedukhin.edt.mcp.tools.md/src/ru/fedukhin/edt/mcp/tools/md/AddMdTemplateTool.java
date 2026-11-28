@@ -2,6 +2,8 @@ package ru.fedukhin.edt.mcp.tools.md;
 
 import com._1c.g5.v8.dt.core.platform.IBmModelManager;
 import jakarta.inject.Inject;
+import ru.fedukhin.edt.mcp.core.api.ToolProperty;
+import ru.fedukhin.edt.mcp.tools.md.internal.MdFqnResolver;
 import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -13,18 +15,20 @@ import java.util.function.Supplier;
 import org.eclipse.core.resources.IFile;
 import org.eclipse.core.resources.IFolder;
 import org.eclipse.core.resources.IProject;
-import org.eclipse.core.resources.IResource;
 import org.eclipse.core.resources.IWorkspaceRoot;
 import org.eclipse.core.resources.ResourcesPlugin;
 import org.eclipse.core.runtime.CoreException;
 import org.eclipse.core.runtime.NullProgressMonitor;
 import ru.fedukhin.edt.mcp.core.api.IMcpTool;
+import ru.fedukhin.edt.mcp.core.api.PostWriteMarkers;
 import ru.fedukhin.edt.mcp.core.api.ToolException;
-import ru.fedukhin.edt.mcp.tools.md.internal.MdObjectRegistry;
 import ru.fedukhin.edt.mcp.tools.md.internal.MdoFileEditor;
 import ru.fedukhin.edt.mcp.tools.md.internal.MxlxTemplateBuilder;
 import ru.fedukhin.edt.mcp.tools.md.internal.MxlxTemplateBuilder.Cell;
+import ru.fedukhin.edt.mcp.tools.md.internal.MxlxTemplateBuilder.Area;
+import ru.fedukhin.edt.mcp.tools.md.internal.MxlxTemplateBuilder.Border;
 import ru.fedukhin.edt.mcp.tools.md.internal.MxlxTemplateBuilder.Row;
+import ru.fedukhin.edt.mcp.tools.md.internal.BmSyncWaiter;
 
 /**
  * {@code add_md_template} — создаёт spreadsheet-макет печатной формы ({@code .mxlx})
@@ -49,27 +53,14 @@ import ru.fedukhin.edt.mcp.tools.md.internal.MxlxTemplateBuilder.Row;
  */
 public final class AddMdTemplateTool implements IMcpTool {
 
-    /**
-     * Внешние объекты: их нет в {@link MdObjectRegistry} (реестр — про объекты конфигурации),
-     * поэтому папки для них задаются здесь.
-     */
-    private static final Map<String, String> EXTERNAL_KIND_FOLDER = Map.of(
-            "ExternalDataProcessor", "ExternalDataProcessors",
-            "ExternalReport",        "ExternalReports");
+    @Override public boolean destructive() { return true; }
 
-    /** Kind'ы конфигурации с макетами — папки берутся из {@link MdObjectRegistry#folderName}. */
     private static final Set<String> KINDS_WITH_TEMPLATES = Set.of(
             "DataProcessor", "Report", "Catalog", "Document",
             "InformationRegister", "AccumulationRegister", "BusinessProcess", "Task");
 
-    private static String folderFor(String kind) {
-        String external = EXTERNAL_KIND_FOLDER.get(kind);
-        if (external != null) return external;
-        return KINDS_WITH_TEMPLATES.contains(kind) ? MdObjectRegistry.folderName(kind) : null;
-    }
-
     private static Set<String> supportedKinds() {
-        Set<String> all = new java.util.TreeSet<>(EXTERNAL_KIND_FOLDER.keySet());
+        Set<String> all = new java.util.TreeSet<>(MdFqnResolver.EXTERNAL_FOLDERS.keySet());
         all.addAll(KINDS_WITH_TEMPLATES);
         return all;
     }
@@ -119,6 +110,7 @@ public final class AddMdTemplateTool implements IMcpTool {
         cellProps.put("align",     Map.of("type", "string", "enum", List.of("left", "center", "right", "justify")));
         cellProps.put("valign",    Map.of("type", "string", "enum", List.of("top", "center", "bottom")));
         cellProps.put("wrap",      bool);
+        for (Border border : Border.values()) cellProps.put(border.argument, bool);
         Map<String, Object> cellSchema = Map.of(
                 "type", "object", "properties", cellProps, "additionalProperties", false);
 
@@ -128,14 +120,20 @@ public final class AddMdTemplateTool implements IMcpTool {
                 "additionalProperties", false);
 
         Map<String, Object> props = new LinkedHashMap<>();
-        props.put("project",      str);
-        props.put("ownerFqn",     str);
-        props.put("templateName", str);
-        props.put("synonym",      str);
-        props.put("areaName",     str);
-        props.put("columns",      Map.of("type", "array", "items", Map.of("type", "integer")));
-        props.put("rows",         Map.of("type", "array", "items", rowSchema));
-        props.put("overwrite",    bool);
+        props.put("waitMarkers", PostWriteMarkers.option());
+        props.put("project",      ToolProperty.described(str, "EDT workspace project name"));
+        props.put("ownerFqn",     ToolProperty.described(str, "Fully qualified metadata owner name"));
+        props.put("templateName", ToolProperty.described(str, "Metadata template name"));
+        props.put("synonym",      ToolProperty.described(str, "Localized display name"));
+        props.put("areaName",     ToolProperty.described(str, "Spreadsheet template area name"));
+        Map<String, Object> rowNumber = Map.of("type", "integer", "minimum", 1);
+        props.put("areas", ToolProperty.described(Map.of("type", "array", "items", Map.of("type", "object",
+                "properties", Map.of("name", str, "fromRow", rowNumber, "toRow", rowNumber),
+                "required", List.of("name", "fromRow", "toRow"), "additionalProperties", false)), "Named areas and their bounds in the spreadsheet template"));
+        props.put("columns",      ToolProperty.described(Map.of("type", "array", "items", Map.of("type", "integer")),
+            "Column definitions for the spreadsheet template"));
+        props.put("rows",         ToolProperty.described(Map.of("type", "array", "items", rowSchema), "Template rows and their cells"));
+        props.put("overwrite",    ToolProperty.described(bool, "Permit replacing an existing template"));
 
         Map<String, Object> schema = new LinkedHashMap<>();
         schema.put("type", "object");
@@ -154,37 +152,32 @@ public final class AddMdTemplateTool implements IMcpTool {
         String areaName     = args.get("areaName") instanceof String s && !s.isEmpty() ? s : templateName;
         boolean overwrite   = Boolean.TRUE.equals(args.get("overwrite"));
 
-        int dot = ownerFqn.indexOf('.');
-        if (dot <= 0 || dot == ownerFqn.length() - 1) {
-            throw new ToolException("ownerFqn must be '<Kind>.<Name>', got: " + ownerFqn);
-        }
-        String kind = ownerFqn.substring(0, dot);
-        String owner = ownerFqn.substring(dot + 1);
-        String folder = folderFor(kind);
-        if (folder == null) {
-            throw new ToolException("kind '" + kind + "' does not support templates (supported: "
+        var resolved = MdFqnResolver.parse(ownerFqn);
+        if (resolved.formName() != null || (!resolved.external() && !KINDS_WITH_TEMPLATES.contains(resolved.kind()))) {
+            throw new ToolException("kind '" + resolved.kind() + "' does not support templates (supported: "
                     + supportedKinds() + ")");
         }
+        String mxlxRel = MdFqnResolver.portable(resolved.templateDirectory(templateName).resolve("Template.mxlx"));
 
         IProject project = rootSupplier.get().getProject(projectName);
         if (project == null || !project.exists() || !project.isOpen()) {
             throw new ToolException("project '" + projectName + "' not found or not open");
         }
-        try { project.refreshLocal(IResource.DEPTH_INFINITE, new NullProgressMonitor()); }
-        catch (CoreException ignored) { /* best-effort */ }
+        BmSyncWaiter.refresh(project);
 
-        String mdoRel = "src/" + folder + "/" + owner + "/" + owner + ".mdo";
+        String mdoRel = MdFqnResolver.portable(resolved.mdoPath());
         IFile mdoFile = project.getFile(mdoRel);
         if (!mdoFile.exists()) {
             throw new ToolException("owner .mdo not found at " + mdoRel
                     + " (create the owner first, e.g. create_external_object / create_md_object)");
         }
+        mdoEditor.requireEditable(mdoFile);
 
         List<Integer> columns = parseColumns(args.get("columns"));
         List<Row>     rows     = parseRows(args.get("rows"));
-        String mxlx = builder.build(areaName, columns, rows);
+        List<Area> areas = parseAreas(args.get("areas"), rows == null ? 1 : rows.size());
+        String mxlx = builder.build(areaName, columns, rows, areas);
 
-        String mxlxRel = "src/" + folder + "/" + owner + "/Templates/" + templateName + "/Template.mxlx";
         IFile mxlxFile = project.getFile(mxlxRel);
         boolean mxlxCreated = false;
         try {
@@ -203,10 +196,7 @@ public final class AddMdTemplateTool implements IMcpTool {
 
         boolean mdoChanged = mdoEditor.addSpreadsheetTemplate(mdoFile, templateName, synonym);
 
-        if (bmModelManager != null) {
-            try { bmModelManager.waitModelSynchronization(project); }
-            catch (Throwable ignored) { /* best-effort */ }
-        }
+        BmSyncWaiter.awaitModelOrWarnNoRefresh(bmModelManager, project);
 
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("ownerFqn",     ownerFqn);
@@ -215,6 +205,7 @@ public final class AddMdTemplateTool implements IMcpTool {
         result.put("mdoPath",      mdoRel);
         result.put("mxlxCreated",  mxlxCreated);
         result.put("mdoChanged",   mdoChanged);
+        if (Boolean.TRUE.equals(args.get("waitMarkers"))) PostWriteMarkers.collect(mdoFile, mxlxFile, result);
         return result;
     }
 
@@ -256,7 +247,29 @@ public final class AddMdTemplateTool implements IMcpTool {
         return rows;
     }
 
-    private static Cell parseCell(Map<String, Object> m) {
+    private static List<Area> parseAreas(Object raw, int rowCount) throws ToolException {
+        if (raw == null) return List.of();
+        if (!(raw instanceof List<?> items)) throw new ToolException("areas: ожидается массив");
+        List<Area> areas = new ArrayList<>();
+        var names = new java.util.TreeSet<String>(String.CASE_INSENSITIVE_ORDER);
+        for (Object item : items) {
+            if (!(item instanceof Map<?, ?> map) || !(map.get("name") instanceof String name)
+                    || name.isBlank() || !names.add(name)) throw new ToolException("areas: требуется уникальное имя области");
+            int from = rowNumber(map.get("fromRow"), rowCount);
+            int to = rowNumber(map.get("toRow"), rowCount);
+            if (from > to) throw new ToolException("areas: fromRow больше toRow у области " + name);
+            areas.add(new Area(name, from, to));
+        }
+        return areas;
+    }
+
+    private static int rowNumber(Object value, int rowCount) throws ToolException {
+        if (value instanceof Number n && n.doubleValue() == n.intValue()
+                && n.intValue() >= 1 && n.intValue() <= rowCount) return n.intValue();
+        throw new ToolException("areas: номер строки должен быть целым от 1 до " + rowCount);
+    }
+
+    private static Cell parseCell(Map<String, Object> m) throws ToolException {
         String text  = m.get("text")      instanceof String s ? s : null;
         String param = m.get("parameter") instanceof String s ? s : null;
         int span     = intOr(m.get("span"), 1);
@@ -267,7 +280,15 @@ public final class AddMdTemplateTool implements IMcpTool {
         String valign = valignOf(m.get("valign"));
         // wrap по умолчанию true; явный false отключает перенос
         boolean wrap = !Boolean.FALSE.equals(m.get("wrap"));
-        return new Cell(text, param, span, rowSpan, bold, size, align, valign, wrap);
+        var borders = java.util.EnumSet.noneOf(Border.class);
+        for (Border border : Border.values()) {
+            if (!m.containsKey(border.argument)) continue;
+            if (!(m.get(border.argument) instanceof Boolean enabled)) {
+                throw new ToolException(border.argument + ": ожидается boolean");
+            }
+            if (enabled) borders.add(border);
+        }
+        return new Cell(text, param, span, rowSpan, bold, size, align, valign, wrap, borders);
     }
 
     private static int intOr(Object o, int def) {

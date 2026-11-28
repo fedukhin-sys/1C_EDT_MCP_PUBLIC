@@ -10,7 +10,7 @@
 #>
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][string]$Version,    # напр. 1.15.5
+    [Parameter(Mandatory)][ValidatePattern('^(?:[0-9]+(?:[.][0-9A-Za-z-]+)*|dev-[0-9]+)$')][string]$Version,    # напр. 1.15.5
     [Parameter(Mandatory)][string]$RepoSlug,   # owner/repo
     [Parameter(Mandatory)][string]$Token       # GITHUB_TOKEN
 )
@@ -25,20 +25,39 @@ $repoName = ($RepoSlug -split '/')[1]
 $pagesUrl = "https://$owner.github.io/$repoName"
 
 $workBase = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { $env:TEMP }
-$work     = Join-Path $workBase 'gh-pages-pub'
-if (Test-Path $work) { Remove-Item -Recurse -Force $work }
+$work     = Join-Path $workBase ('gh-pages-pub-' + [guid]::NewGuid().ToString('N'))
 
 $pushUrl = "https://x-access-token:$Token@github.com/$RepoSlug.git"
 
+$repoUrl = "https://github.com/$RepoSlug.git"
+# Временный checkout хранит адрес origin без учётных данных.
+$cloneOptions = @('-c', "url.$pushUrl.insteadOf=$repoUrl")
+
 # Клонируем существующую gh-pages; если ветки нет — создаём orphan
-git clone --quiet --branch gh-pages --single-branch $pushUrl $work 2>$null
-if ($LASTEXITCODE -ne 0) {
-    Write-Host "ветка gh-pages отсутствует — создаю orphan"
-    git clone --quiet $pushUrl $work
+function Invoke-PublishGit {
+    param([string[]]$Arguments, [int[]]$AllowedExitCodes = @(0), [switch]$Quiet)
+    $ErrorActionPreference = 'Continue'
+    if ($Quiet) {
+        & git -c core.autocrlf=false -c core.safecrlf=false @Arguments 2>$null
+    } else {
+        & git -c core.autocrlf=false -c core.safecrlf=false @Arguments
+    }
+    if ($LASTEXITCODE -notin $AllowedExitCodes) {
+        throw "git $($Arguments[0]) завершился с кодом $LASTEXITCODE"
+    }
+}
+
+Invoke-PublishGit -Arguments @('ls-remote','--exit-code','--heads',$pushUrl,'gh-pages') -AllowedExitCodes @(0,2) -Quiet | Out-Null
+$exists = $LASTEXITCODE -eq 0
+if ($exists) {
+    Invoke-PublishGit -Arguments ($cloneOptions + @('clone','--quiet','--branch','gh-pages','--single-branch',$repoUrl,$work)) -Quiet
+} else {
+    Invoke-PublishGit -Arguments ($cloneOptions + @('clone','--quiet',$repoUrl,$work)) -Quiet
     Push-Location $work
-    git checkout --orphan gh-pages
-    git rm -rf . 2>$null | Out-Null
-    Pop-Location
+    try {
+        Invoke-PublishGit -Arguments @('checkout','--orphan','gh-pages')
+        Invoke-PublishGit -Arguments @('rm','-rf','--ignore-unmatch','.')
+    } finally { Pop-Location }
 }
 
 # releases/<Version>/
@@ -80,14 +99,11 @@ $index = @"
 
 Push-Location $work
 try {
-    git add -A
-    # пустой коммит не делаем
-    git -c user.email="github-actions[bot]@users.noreply.github.com" `
-        -c user.name="github-actions[bot]" `
-        commit -m "p2: publish $Version" 2>$null
-    if ($LASTEXITCODE -ne 0) { Write-Host "нет изменений для коммита"; return }
-    git push --quiet $pushUrl HEAD:gh-pages
-    if ($LASTEXITCODE -ne 0) { throw "git push в gh-pages не удался" }
+    Invoke-PublishGit -Arguments @('add','-A')
+    Invoke-PublishGit -Arguments @('diff','--cached','--quiet') -AllowedExitCodes @(0,1)
+    if ($LASTEXITCODE -eq 0) { Write-Host "Нет изменений для коммита"; return }
+    Invoke-PublishGit -Arguments @('-c','user.email=github-actions[bot]@users.noreply.github.com','-c','user.name=github-actions[bot]','commit','-m',"p2: publish $Version")
+    Invoke-PublishGit -Arguments @('push','--quiet',$pushUrl,'HEAD:gh-pages') -Quiet
 }
 finally { Pop-Location }
 

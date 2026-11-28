@@ -78,6 +78,16 @@ public class TestCatalogTest {
         assertEquals(List.of("Test_One"), TestCatalog.testsInModule(text));
     }
 
+    /** Регистр кириллицы в объявлении сценариев не важен (флаг u: без него (?i) только ASCII). */
+    @Test
+    public void lowercaseCyrillicScenario_found() throws Exception {
+        module("ДемоТест_Нижний", "процедура исполняемыесценарии(юниттесты) экспорт\r\n"
+            + "    юниттесты.добавитьтест(\"Тест_Один\");\r\nконецпроцедуры\r\n"
+            + "Процедура Тест_Один() Экспорт\r\nКонецПроцедуры\r\n");
+        assertEquals(List.of("ДемоТест_Нижний.Тест_Один"),
+            TestCatalog.collect(project, null).tests());
+    }
+
     @Test
     public void module_listsItsTests() throws Exception {
         module("ДемоТест_Закупки", BY_PREFIX);

@@ -6,11 +6,17 @@ import com._1c.g5.v8.dt.core.platform.IBmModelManager;
 import com._1c.g5.v8.dt.core.platform.IConfigurationProvider;
 import com._1c.g5.v8.dt.metadata.mdclass.Configuration;
 import jakarta.inject.Inject;
+import ru.fedukhin.edt.mcp.tools.md.internal.MdFqnResolver;
+import ru.fedukhin.edt.mcp.tools.md.internal.ExternalObjectFiles;
+import org.eclipse.core.resources.IFolder;
+import org.eclipse.core.runtime.CoreException;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Supplier;
+import java.util.function.Predicate;
+import com._1c.g5.v8.dt.core.platform.IV8ProjectManager;
 import org.eclipse.core.resources.IProject;
 import org.eclipse.core.resources.IWorkspaceRoot;
 import org.eclipse.core.resources.ResourcesPlugin;
@@ -33,6 +39,8 @@ import ru.fedukhin.edt.mcp.tools.md.internal.MdObjectRegistry;
  */
 public final class ListFormsTool implements IMcpTool {
 
+    @Override public boolean readOnly() { return true; }
+
     /** Источник имён контейнеров Configuration ("getCatalogs", "getChartsOfAccounts", …). */
     private static final MdObjectRegistry MD_REGISTRY = new MdObjectRegistry();
 
@@ -42,10 +50,13 @@ public final class ListFormsTool implements IMcpTool {
     private final MdObjectLocator locator;
     private final FormRegistry registry;
 
+    private final Predicate<IProject> externalType;
+
     @Inject
     public ListFormsTool(IBmModelManager bm, IConfigurationProvider cfgProvider,
-                         MdObjectLocator locator, FormRegistry registry) {
-        this(() -> ResourcesPlugin.getWorkspace().getRoot(), bm, cfgProvider, locator, registry);
+                         MdObjectLocator locator, FormRegistry registry, IV8ProjectManager projects) {
+        this(() -> ResourcesPlugin.getWorkspace().getRoot(), bm, cfgProvider, locator, registry,
+            ExternalObjectFiles.externalType(projects));
     }
 
     /** Test seam. */
@@ -54,6 +65,13 @@ public final class ListFormsTool implements IMcpTool {
                          IConfigurationProvider cfgProvider,
                          MdObjectLocator locator,
                          FormRegistry registry) {
+        this(rootSupplier, bm, cfgProvider, locator, registry, p -> false);
+    }
+
+    public ListFormsTool(Supplier<IWorkspaceRoot> rootSupplier, IBmModelManager bm,
+                         IConfigurationProvider cfgProvider, MdObjectLocator locator,
+                         FormRegistry registry, Predicate<IProject> externalType) {
+        this.externalType = externalType;
         this.rootSupplier = rootSupplier;
         this.bm           = bm;
         this.cfgProvider  = cfgProvider;
@@ -68,8 +86,8 @@ public final class ListFormsTool implements IMcpTool {
 
     @Override public Map<String, Object> inputSchema() {
         Map<String, Object> properties = new LinkedHashMap<>();
-        properties.put("project",   Map.of("type", "string"));
-        properties.put("parentFqn", Map.of("type", "string"));
+        properties.put("project",   Map.of("type", "string", "description", "EDT workspace project name"));
+        properties.put("parentFqn", Map.of("type", "string", "description", "Fully qualified name of the parent metadata object"));
         Map<String, Object> schema = new LinkedHashMap<>();
         schema.put("type", "object");
         schema.put("properties", properties);
@@ -86,6 +104,10 @@ public final class ListFormsTool implements IMcpTool {
         IProject project = rootSupplier.get().getProject(projectName);
         if (project == null || !project.exists() || !project.isOpen()) {
             throw new ToolException("project '" + projectName + "' not found or not open");
+        }
+
+        if (ExternalObjectFiles.isExternalProject(project, externalType)) {
+            return Map.of("forms", externalForms(project, parentFqn));
         }
 
         List<Map<String, Object>> forms = new ArrayList<>();
@@ -114,8 +136,9 @@ public final class ListFormsTool implements IMcpTool {
                         // контейнера берём из общего реестра, состав — из FormRegistry.
                         for (String kind : registry.supportedKinds()) {
                             MdObjectKind meta = MD_REGISTRY.get(kind);
-                            if (meta == null) continue;
-                            iterateKindContainer(cfg, meta.containerFeatureName(), kind, forms);
+                            String folder = MdFqnResolver.REGISTER_FOLDERS.get(kind);
+                            if (meta != null) iterateKindContainer(cfg, meta.containerFeatureName(), kind, forms);
+                            else if (folder != null) iterateKindContainer(cfg, "get" + folder, kind, forms);
                         }
                     }
                 }
@@ -127,6 +150,31 @@ public final class ListFormsTool implements IMcpTool {
 
         if (err[0] instanceof ToolException te) throw te;
         return Map.of("forms", forms);
+    }
+
+    private static List<Map<String, Object>> externalForms(IProject project, String parentFqn) throws ToolException {
+        var parent = parentFqn == null ? null : MdFqnResolver.parse(parentFqn);
+        if (parent != null && (!parent.external() || parent.formName() != null)) {
+            throw new ToolException("Ожидается FQN внешней обработки или отчёта");
+        }
+        List<Map<String, Object>> result = new ArrayList<>();
+        for (var owner : ExternalObjectFiles.list(project, parent == null ? null : parent.kind())) {
+            if (parent != null && !owner.name().equals(parent.name())) continue;
+            var forms = owner.directory().getFolder("Forms");
+            if (!forms.exists()) continue;
+            try {
+                for (var member : forms.members()) {
+                    if (member instanceof IFolder form
+                            && (form.getFile("Form.form").exists() || form.getFile("Form.oform").exists())) {
+                        result.add(Map.of("name", form.getName(), "parentFqn", owner.fqn(),
+                            "fqn", owner.fqn() + ".Form." + form.getName()));
+                    }
+                }
+            } catch (CoreException e) {
+                throw new ToolException("Не удалось прочитать формы " + owner.fqn(), e);
+            }
+        }
+        return result;
     }
 
     private Configuration resolveConfiguration(com._1c.g5.v8.bm.core.IBmTransaction txn, IProject project) {

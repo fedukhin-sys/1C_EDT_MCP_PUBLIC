@@ -58,4 +58,22 @@ public class EquinoxSecureStringStoreTest {
             assertEquals(StorageException.class, expected.getCause().getClass());
         }
     }
+
+    /**
+     * Первая запись в чистое хранилище: Equinox ставит инициализацию шифра в Job, а тот не идёт, пока
+     * JobManager приостановлен (старт IDE), и {@code put} падает NPE «null algorithm name».
+     */
+    @Test
+    public void cipherNotInitialized_isReportedAsNotReady() throws Exception {
+        ISecurePreferences node = mock(ISecurePreferences.class);
+        org.mockito.Mockito.doThrow(new NullPointerException("null algorithm name"))
+            .when(node).put("k", "v", true);
+
+        try {
+            storeOver(node).put("k", "v");
+            fail("ожидался понятный отказ");
+        } catch (IllegalStateException expected) {
+            org.junit.Assert.assertTrue(expected.getMessage(), expected.getMessage().contains("инициализ"));
+        }
+    }
 }

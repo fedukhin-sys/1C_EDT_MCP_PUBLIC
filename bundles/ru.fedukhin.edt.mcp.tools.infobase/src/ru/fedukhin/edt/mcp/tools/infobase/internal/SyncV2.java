@@ -10,6 +10,7 @@ import com._1c.g5.v8.dt.platform.services.model.InfobaseReference;
 import com._1c.g5.wiring.ServiceAccess;
 import jakarta.inject.Inject;
 import java.io.IOException;
+import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.nio.file.Files;
@@ -17,9 +18,14 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
+import java.util.WeakHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 import org.eclipse.core.resources.IProject;
 import org.eclipse.core.runtime.IProgressMonitor;
@@ -59,7 +65,7 @@ public class SyncV2 {
 
     private final Supplier<Object> lookup;
     private volatile Object cached;
-    private volatile RuntimeException transientFailure;
+    private volatile Throwable transientFailure;
 
     @Inject
     public SyncV2() {
@@ -83,7 +89,7 @@ public class SyncV2 {
      */
     public void requireAvailable() throws ToolException {
         if (isAvailable()) return;
-        RuntimeException cause = transientFailure;
+        Throwable cause = transientFailure;
         if (cause != null) {
             throw new ToolException("сервис синхронизации EDT пока недоступен (EDT ещё загружается?): "
                 + McpJobs.describe(cause) + "; повторите позже", cause);
@@ -94,8 +100,8 @@ public class SyncV2 {
     /**
      * Сервис как {@code Object}: приводить к типу v2 — дело вызывающего кода. {@code null} — API
      * нет (класс отсутствует, сервис не того типа, форма {@code IInfobaseChangesResolver} не
-     * совпадает с ожидаемой) либо сервис временно недоступен ({@link RuntimeException} из
-     * {@link #lookup} — деталь смотри в {@link #requireAvailable()}).
+     * совпадает с ожидаемой) либо сервис сбоит ({@link RuntimeException} или {@link LinkageError}, кроме
+     * {@link NoClassDefFoundError}, из {@link #lookup} — деталь смотри в {@link #requireAvailable()}).
      */
     public Object stateManager() {
         Object sm = cached;
@@ -107,7 +113,11 @@ public class SyncV2 {
         } catch (RuntimeException e) {
             transientFailure = e;
             return null;
+        } catch (NoClassDefFoundError e) {
+            return null;   // класса API нет: это старая ветка EDT, причину называет UNAVAILABLE
         } catch (LinkageError e) {
+            // ExceptionInInitializerError и подобные: API есть, но сбоит. За «старую ветку» это выдавать нельзя.
+            transientFailure = e;
             return null;
         }
         if (looked == null || !isStateManager(looked) || !matchesExpectedResolverShape()) return null;
@@ -155,7 +165,7 @@ public class SyncV2 {
                 return new Risk(project.getName() + " (проект ещё не синхронизировался с этой базой: у EDT нет "
                     + "сведений, что в нём совпадает с базой)", null);
             }
-            if (manager.isProjectDirty(project, infobase)) {
+            if (manager.isProjectDirty(project, infobase) || Boolean.TRUE.equals(dirtyWhenClosed(sm, project, infobase))) {
                 return new Risk(project.getName() + " (есть правки, не залитые в базу)", null);
             }
             return null;
@@ -173,9 +183,47 @@ public class SyncV2 {
         Object sm = stateManager();
         if (sm == null) return new Dirtiness(null, unavailableReason());
         try {
-            return new Dirtiness(((IInfobaseSynchronizationStateManager) sm).isProjectDirty(project, infobase), null);
+            if (((IInfobaseSynchronizationStateManager) sm).isProjectDirty(project, infobase)) return new Dirtiness(true, null);
+            return new Dirtiness(dirtyWhenClosed(sm, project, infobase), null);
         } catch (RuntimeException | LinkageError e) {
             return new Dirtiness(null, McpJobs.describe(e));
+        }
+    }
+
+    /**
+     * Ответ {@code isProjectDirty} «чисто» после закрытия всех проектов рабочей области ничего не значит: делегат EDT
+     * получает {@code closed = true} и до перезапуска отвечает {@code false} не глядя (живой зонд 1.28.0). Тогда то же
+     * сравнение {@link EdtSyncSnapshot#compareRecorded} без флага.
+     *
+     * @return {@code false} — чисто; {@code null} — флаг закрыт, а сравнить нечем
+     */
+    private static Boolean dirtyWhenClosed(Object sm, IProject project, InfobaseReference infobase) {
+        Object delegate;
+        try {
+            delegate = delegateOf(sm);
+        } catch (ToolException e) {
+            return Boolean.FALSE;    // внутреннего API нет: остаётся ответ самой EDT
+        }
+        return EdtSyncSnapshot.isClosed(delegate) ? EdtSyncSnapshot.compareRecorded(delegate, project, infobase) : Boolean.FALSE;
+    }
+
+    /**
+     * Записанный UUID {@code Configuration} проекта для этой базы — только чтение ({@link EdtSyncSnapshot#previous}).
+     * API нет — {@code UNAVAILABLE}: на такой ветке режим загрузки неизвестен, это не повод для отказа. Сервис временно
+     * недоступен или сбоит — {@code FAILED}: неизвестно только сейчас.
+     */
+    public EdtSyncSnapshot.Previous previousConfiguration(IProject project, InfobaseReference infobase) {
+        Object sm = stateManager();
+        if (sm == null) {
+            return transientFailure != null ? EdtSyncSnapshot.Previous.failed(unavailableReason())
+                : EdtSyncSnapshot.Previous.unavailable(unavailableReason());
+        }
+        try {
+            return EdtSyncSnapshot.previous(delegateOf(sm), project, infobase);
+        } catch (MissingDelegateApi e) {
+            return EdtSyncSnapshot.Previous.unavailable(e.getMessage());
+        } catch (ToolException e) {
+            return EdtSyncSnapshot.Previous.failed(e.getMessage());
         }
     }
 
@@ -202,7 +250,7 @@ public class SyncV2 {
 
     /** Почему сервиса v2 нет: временно (EDT загружается) или совсем (старая ветка). */
     private String unavailableReason() {
-        RuntimeException cause = transientFailure;
+        Throwable cause = transientFailure;
         return cause != null ? "сервис синхронизации EDT пока недоступен: " + McpJobs.describe(cause) : V2_MISSING;
     }
 
@@ -305,8 +353,62 @@ public class SyncV2 {
         return EdtSyncStateRecheck.restore(delegate, project, infobase, moved);
     }
 
+    /** Делегата нет в самой версии EDT, в отличие от его сбоя. */
+    private static final class MissingDelegateApi extends ToolException {
+        private static final long serialVersionUID = 1L;
+
+        MissingDelegateApi(String message) {
+            super(message);
+        }
+    }
+
     /** Внутренний делегат сервиса v2 ({@code getDelegate()}, рефлексией); не отдал — {@link ToolException} с причиной. */
-    private static Object delegateOf(Object sm) throws ToolException {
+    public java.nio.file.Path dataLossBaseline(IProject configuration, IProject project, InfobaseReference ref) throws ToolException {
+        Object manager = stateManager();
+        if (manager == null) throw new ToolException(UNAVAILABLE);
+        String ext = configuration.equals(project) ? null : project.getName();
+        return SnapshotRepairAccess.withStore(delegateOf(manager), configuration, ref, false,
+            (holder, store, directory) -> SnapshotFormatRepair.snapshotFile(directory, ext));
+    }
+
+    public Map<String, Object> repairSnapshot(IProject configuration, IProject project, InfobaseReference ref,
+            SnapshotRepairMode mode, boolean dryRun) throws ToolException {
+        Object manager = stateManager();
+        if (manager == null) throw new ToolException(UNAVAILABLE);
+        if (!dryRun && !Boolean.FALSE.equals(flowActive(ref))) {
+            throw new ToolException("Не подтверждено завершение синхронизации выбранной базы");
+        }
+        String runtime = ref.getVersion();
+        if (runtime == null || runtime.isBlank()) runtime = ref.getDefaultVersion();
+        var result = SnapshotRepairAccess.repair(delegateOf(manager), configuration, project, ref, mode, dryRun, runtime);
+        return withWorkspacePath(configuration, result);
+    }
+
+    /** Фиксирует снимок до переноса пустых модулей. Поток загрузки и модель проекта не затрагиваются. */
+    public Map<String, Object> checkpoint(IProject configuration, InfobaseReference ref) throws ToolException {
+        Object manager = stateManager();
+        if (manager == null) throw new ToolException(UNAVAILABLE);
+        if (!Boolean.FALSE.equals(flowActive(ref))) throw new ToolException("База занята синхронизацией");
+        var saved = SnapshotRepairAccess.withStore(delegateOf(manager), configuration, ref, true,
+            (holder, store, dir) -> SnapshotBackup.checkpoint(dir));
+        var info = new java.util.LinkedHashMap<String, Object>();
+        info.put("backupPath", saved.toString());
+        return withWorkspacePath(configuration, info);
+    }
+
+    private static Map<String,Object> withWorkspacePath(IProject configuration, Map<String,Object> result) {
+        if (result.get("backupPath") instanceof String backup) {
+            var workspace = configuration.getWorkspace().getRoot().getLocation();
+            if (workspace != null) {
+                var root = workspace.toFile().toPath().toAbsolutePath().normalize();
+                var path = java.nio.file.Path.of(backup);
+                if (path.startsWith(root)) result.put("backupWorkspacePath", root.relativize(path).toString());
+            }
+        }
+        return result;
+    }
+
+    static Object delegateOf(Object sm) throws ToolException {
         Object delegate;
         try {
             delegate = sm.getClass().getMethod("getDelegate").invoke(sm);
@@ -314,7 +416,9 @@ public class SyncV2 {
             Throwable cause = e.getCause() != null ? e.getCause() : e;
             throw new ToolException("сервис синхронизации EDT не отдал делегат: " + McpJobs.describe(cause));
         } catch (NoSuchMethodException e) {
-            throw new ToolException("в этой версии EDT нет внутреннего метода " + e.getMessage());
+            throw new MissingDelegateApi("в этой версии EDT нет внутреннего метода " + e.getMessage());
+        } catch (NoSuchMethodError | NoClassDefFoundError e) {
+            throw new MissingDelegateApi("внутренний API синхронизации EDT недоступен: " + McpJobs.describe(e));
         } catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
             throw new ToolException("внутренний API синхронизации EDT недоступен: " + McpJobs.describe(e));
         }
@@ -324,8 +428,68 @@ public class SyncV2 {
         return delegate;
     }
 
+    /** Делегаты, у которых счётчик потоков уже сдвинут: сдвиг один раз за жизнь делегата. */
+    private static final Set<Object> SHIFTED_DELEGATES = Collections.newSetFromMap(new WeakHashMap<>());
+
+    /** Шаг между PID в пространстве номеров потоков: на один процесс EDT приходится 10000 номеров. */
+    static final int FLOW_ID_STRIDE = 10_000;
+
+    /**
+     * Разводит номера потоков синхронизации двух экземпляров EDT. Каталог {@code %APPDATA%/.1cedt/ib-sync/flows}
+     * общий для всех процессов, а {@code flowIdCounter} делегата у каждого начинается с нуля: оба EDT
+     * создают и удаляют одни и те же {@code flows/<n>} и роняют друг друга ({@code NoSuchFileException}).
+     * Счётчик переводится на {@code (pid % 100000) * 10000}: номера разных процессов не пересекаются.
+     *
+     * <p>Идемпотентно: второй вызов на том же делегате ничего не делает. Счётчик только растёт: если он уже
+     * дальше базы (в процессе шли потоки), он не трогается. Только рефлексия по внутреннему полю; любой сбой
+     * (другая версия EDT, нет доступа) — не исключение, а причина в ответе.
+     *
+     * @return пусто — сдвиг сделан (или уже был); иначе причина, по которой счётчик не сдвинут
+     */
+    public Optional<String> ensureFlowCounterShifted() {
+        return ensureFlowCounterShifted(ProcessHandle.current().pid());
+    }
+
+    /** @param pid номер процесса (тесты подставляют свой) */
+    public Optional<String> ensureFlowCounterShifted(long pid) {
+        Object sm = stateManager();
+        if (sm == null) return Optional.of(unavailableReason());
+        Object delegate;
+        try {
+            delegate = delegateOf(sm);
+        } catch (ToolException e) {
+            return Optional.of(e.getMessage());
+        }
+        synchronized (SHIFTED_DELEGATES) {
+            if (SHIFTED_DELEGATES.contains(delegate)) return Optional.empty();
+            try {
+                Field field = delegate.getClass().getDeclaredField("flowIdCounter");
+                field.setAccessible(true);
+                AtomicInteger counter = (AtomicInteger) field.get(delegate);
+                int base = (int) (pid % 100_000) * FLOW_ID_STRIDE;
+                counter.accumulateAndGet(base, Math::max);
+                SHIFTED_DELEGATES.add(delegate);
+                return Optional.empty();
+            } catch (NoSuchFieldException e) {
+                return Optional.of("в этой версии EDT нет внутреннего поля " + e.getMessage());
+            } catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
+                return Optional.of("внутренний API синхронизации EDT недоступен: " + McpJobs.describe(e));
+            }
+        }
+    }
+
     /** Сколько ждать чужую синхронизацию базы перед закрытием сеанса агента, сбросом и отметкой (fix round 8). */
     public static final Duration FLOW_WAIT = Duration.ofMinutes(2);
+
+    /** null означает, что ветка EDT не предоставила состояние потока синхронизации. */
+    public Boolean flowActive(InfobaseReference infobase) {
+        try {
+            Object service = stateManager();
+            return service == null ? null : ((IInfobaseSynchronizationStateManager) service).isFlowActive(infobase);
+        } catch (RuntimeException | LinkageError e) {
+            return null;
+        }
+    }
 
     /** Шаг спящего опроса {@code isFlowActive}. */
     static final Duration FLOW_POLL = Duration.ofMillis(500);
@@ -365,7 +529,8 @@ public class SyncV2 {
             }
             long remainingMs = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
             if (remainingMs <= 0) {
-                return "EDT синхронизирует эту базу дольше " + Math.max(1, (max.toMillis() + 999) / 1000) + " с";
+                return max.isZero() ? "EDT сейчас синхронизирует эту базу"
+                    : "EDT синхронизирует эту базу дольше " + Math.max(1, (max.toMillis() + 999) / 1000) + " с";
             }
             try {
                 Thread.sleep(Math.max(1, Math.min(poll.toMillis(), remainingMs)));

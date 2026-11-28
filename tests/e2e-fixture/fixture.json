@@ -1,0 +1,24 @@
+{
+  "описание": "Фикстура живых сценариев чёрным ящиком (Task 65). Исходник, не рабочая копия: рабочая копия строится сценарием setup_fixture на пустой тестовой рабочей области через create_project/create_infobase/create_md_object. Типовых конфигураций нет.",
+  "workspaceRoot": "e2e",
+  "platformVersion": "8.3.27",
+  "infobase": {"name": "E2eIb", "type": "FILE", "location": "e2e-ib"},
+  "projects": {
+    "config": "E2eCfg",
+    "extension": "E2eExt",
+    "broken": "E2eBroken"
+  },
+  "config": {
+    "catalog": {"name": "Товары", "attributes": [["Артикул", "String"], ["SKU", "String"]]},
+    "forms": {
+      "withMainAttribute": "ФормаЭлемента",
+      "withoutMainAttribute": "ФормаБезРеквизита"
+    },
+    "commonModule": {"name": "E2eСервис", "flags": {"server": true, "externalConnection": true, "clientOrdinaryApplication": true}, "source": "modules/E2eСервис.bsl"}
+  },
+  "extension": {"namePrefix": "E2e_", "borrow": ["Catalog.Товары"]},
+  "broken": {
+    "комментарий": "Намеренно битый модуль в отдельном проекте без базы: E2eCfg остаётся пригодным к deploy_project.",
+    "commonModule": {"name": "E2eБитый", "flags": {"server": true}, "source": "modules/E2eБитый.bsl"}
+  }
+}

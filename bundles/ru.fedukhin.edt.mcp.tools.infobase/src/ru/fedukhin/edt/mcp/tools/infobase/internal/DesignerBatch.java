@@ -153,19 +153,29 @@ public class DesignerBatch {
         try {
             while (!process.waitFor(poll.toMillis(), TimeUnit.MILLISECONDS)) {
                 if (monitor != null && monitor.isCanceled()) {
-                    process.destroyForcibly();
+                    stopProcess(process);
                     throw new OperationCanceledException("конфигуратор 1cv8 остановлен: задание отменено");
                 }
                 if (timeout != null && System.nanoTime() - started >= timeout.toNanos()) {
-                    process.destroyForcibly();
+                    stopProcess(process);
                     throw new ToolException("конфигуратор 1cv8 не завершился за " + describe(timeout)
                         + " — процесс остановлен");
                 }
             }
         } catch (InterruptedException e) {
-            process.destroyForcibly();
+            stopProcess(process);
             Thread.currentThread().interrupt();
             throw new OperationCanceledException("ожидание конфигуратора 1cv8 прервано");
+        }
+    }
+
+    private static void stopProcess(Process process) {
+        process.destroyForcibly();
+        try {
+            // Windows освобождает 1CD и файл /Out после завершения процесса.
+            process.waitFor(5, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
     }
 

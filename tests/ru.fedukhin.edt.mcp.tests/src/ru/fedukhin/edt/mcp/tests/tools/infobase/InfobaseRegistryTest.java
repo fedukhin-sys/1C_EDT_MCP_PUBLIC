@@ -44,6 +44,37 @@ import ru.fedukhin.edt.mcp.tools.infobase.internal.ServerInfobaseParams;
 public class InfobaseRegistryTest {
 
     @Test
+    public void reloadUsesPlatformManager() throws Exception {
+        IInfobaseManager manager = mock(IInfobaseManager.class);
+        new InfobaseRegistry(manager, null).reload();
+        verify(manager).reload(any(org.eclipse.core.runtime.IProgressMonitor.class));
+    }
+
+    @Test
+    public void setVersionUpdatesDetachedSectionAndChecksReadback() throws Exception {
+        var manager = mock(IInfobaseManager.class);
+        var registry = new InfobaseRegistry(manager, null);
+        var ref = com._1c.g5.v8.dt.platform.services.model.ModelFactory.eINSTANCE.createInfobaseReference();
+        var id = UUID.randomUUID();
+        ref.setUuid(id);
+        ref.setName("Demo");
+        ref.setVersion("8.3.27");
+        when(manager.findInfobaseByName("Demo")).thenReturn(Optional.of(ref));
+        when(manager.findInfobaseByUuid(id)).thenReturn(Optional.of(ref));
+        org.mockito.Mockito.doAnswer(inv -> {
+            InfobaseReference copy = inv.getArgument(0);
+            org.junit.Assert.assertNotSame(ref, copy);
+            assertEquals(id, copy.getUuid());
+            assertEquals("8.3.27", ref.getVersion());
+            ref.setVersion(copy.getVersion());
+            return null;
+        }).when(manager).update(any(Section.class));
+        assertEquals("8.5.1.1423", registry.setVersion("Demo", "8.5.1.1423"));
+        verify(manager).reload(any(org.eclipse.core.runtime.IProgressMonitor.class));
+        org.junit.Assert.assertThrows(ToolException.class, () -> registry.setVersion("Demo", "invalid"));
+    }
+
+    @Test
     public void listAll_filtersOutNonInfobaseSections() {
         IInfobaseManager mgr = mock(IInfobaseManager.class);
         InfobaseReference ref = mock(InfobaseReference.class);
@@ -54,6 +85,34 @@ public class InfobaseRegistryTest {
         List<InfobaseReference> result = r.listAll();
         assertEquals(1, result.size());
         assertEquals(ref, result.get(0));
+    }
+
+    @Test public void listAllIncludesBasesInNestedGroupsOnce() {
+        var mgr = mock(IInfobaseManager.class);
+        var factory = com._1c.g5.v8.dt.platform.services.model.ModelFactory.eINSTANCE;
+        var top = factory.createGroup();
+        var nested = factory.createGroup();
+        var ref = factory.createInfobaseReference();
+        nested.getSubsections().add(ref);
+        top.getSubsections().add(nested);
+        when(mgr.getAll()).thenReturn(List.of(top, ref));
+        assertEquals(List.of(ref), new InfobaseRegistry(mgr, null).listAll());
+    }
+
+    @Test public void equalNamesRequireUuid() throws Exception {
+        var mgr = mock(IInfobaseManager.class);
+        var factory = com._1c.g5.v8.dt.platform.services.model.ModelFactory.eINSTANCE;
+        var first = factory.createInfobaseReference();
+        var other = factory.createInfobaseReference();
+        first.setName("Demo"); other.setName("Demo");
+        first.setUuid(UUID.randomUUID()); other.setUuid(UUID.randomUUID());
+        org.mockito.Mockito.doReturn(List.of(first, other)).when(mgr).getAll();
+        when(mgr.findInfobaseByUuid(other.getUuid())).thenReturn(Optional.of(other));
+        var registry = new InfobaseRegistry(mgr, null);
+        var failure = org.junit.Assert.assertThrows(ru.fedukhin.edt.mcp.core.api.ToolException.class,
+            () -> registry.unique("Demo"));
+        org.junit.Assert.assertTrue(failure.getMessage().contains(first.getUuid().toString()));
+        assertEquals(other, registry.unique(other.getUuid().toString()));
     }
 
     @Test
@@ -218,7 +277,7 @@ public class InfobaseRegistryTest {
         verify(mgr).add(ref, null);
         assertEquals("Demo", ref.getName());
         assertEquals(uuid, ref.getUuid());
-        assertEquals("8.3.27.2214", ref.getVersion());
+        assertEquals("8.3.27", ref.getVersion());
         assertTrue(ref.getConnectionString() instanceof ServerConnectionString);
         ServerConnectionString cs = (ServerConnectionString) ref.getConnectionString();
         assertEquals("localhost", cs.getServer());

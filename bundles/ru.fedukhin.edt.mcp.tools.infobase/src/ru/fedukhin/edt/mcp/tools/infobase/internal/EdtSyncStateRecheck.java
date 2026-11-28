@@ -134,7 +134,7 @@ final class EdtSyncStateRecheck {
      * типу поля {@code state} держателя и классу хранилища; под замком остаются только вызовы. Только типы JDK:
      * класс в Guice не биндится, но и внутренние классы EDT он не называет.
      */
-    private record Members(Field state, Object store, Constructor<?> newState, Method timestamp,
+    record Members(Field state, Object store, Constructor<?> newState, Method timestamp,
                            Method configurationUuid, Method resourceMetadata, Method resourceVersions,
                            Method generationId, Method extensionStates, Object undefined, Method write,
                            Method mainDumpInfo, Method extensionDumpInfo) {
@@ -171,7 +171,7 @@ final class EdtSyncStateRecheck {
      * состояние этого расширения в карте состояний (ключ — имя проекта, как у EDT). Что-то поменялось — запись
      * хранилища. {@code fullReload} — перенос записанного {@code ConfigDumpInfo} пары в сторону.
      */
-    private static SyncV2.Recheck reset(Members m, Object holder, String projectName, boolean extension,
+    static SyncV2.Recheck reset(Members m, Object holder, String projectName, boolean extension,
                                         boolean fullReload) throws ReflectiveOperationException {
         Object state = m.state().get(holder);
         boolean usable = state != null && state != m.undefined();
@@ -311,7 +311,7 @@ final class EdtSyncStateRecheck {
     }
 
     /** @return причина, если снять замок не удалось, иначе {@code null} */
-    private static String unlock(Method unlockState, Object delegate, InfobaseReference infobase) {
+    static String unlock(Method unlockState, Object delegate, InfobaseReference infobase) {
         try {
             unlockState.invoke(delegate, infobase);
             return null;
@@ -327,7 +327,7 @@ final class EdtSyncStateRecheck {
     }
 
     /** Метод, объявленный в классе или его предках (внутренние методы делегата — {@code private}). */
-    private static Method declaredMethod(Class<?> type, String name, Class<?>... parameters)
+    static Method declaredMethod(Class<?> type, String name, Class<?>... parameters)
             throws NoSuchMethodException {
         for (Class<?> c = type; c != null; c = c.getSuperclass()) {
             try {
@@ -342,7 +342,7 @@ final class EdtSyncStateRecheck {
     }
 
     /** Поле, объявленное в классе или его предках (класс держателя у EDT — пакетный). */
-    private static Field declaredField(Class<?> type, String name) throws NoSuchFieldException {
+    static Field declaredField(Class<?> type, String name) throws NoSuchFieldException {
         for (Class<?> c = type; c != null; c = c.getSuperclass()) {
             try {
                 Field f = c.getDeclaredField(name);

@@ -2,6 +2,8 @@ package ru.fedukhin.edt.mcp.tools.md;
 
 import com._1c.g5.v8.dt.core.platform.IBmModelManager;
 import jakarta.inject.Inject;
+import ru.fedukhin.edt.mcp.core.api.ToolProperty;
+import ru.fedukhin.edt.mcp.tools.md.internal.MdFqnResolver;
 import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
@@ -11,14 +13,15 @@ import java.util.function.Supplier;
 import org.eclipse.core.resources.IFile;
 import org.eclipse.core.resources.IFolder;
 import org.eclipse.core.resources.IProject;
-import org.eclipse.core.resources.IResource;
 import org.eclipse.core.resources.IWorkspaceRoot;
 import org.eclipse.core.resources.ResourcesPlugin;
 import org.eclipse.core.runtime.CoreException;
 import org.eclipse.core.runtime.NullProgressMonitor;
 import ru.fedukhin.edt.mcp.core.api.IMcpTool;
 import ru.fedukhin.edt.mcp.core.api.ToolException;
+import ru.fedukhin.edt.mcp.tools.md.internal.FileEditLocks;
 import ru.fedukhin.edt.mcp.tools.md.internal.MdoFileEditor;
+import ru.fedukhin.edt.mcp.tools.md.internal.BmSyncWaiter;
 
 /**
  * {@code create_data_composition_schema} — MVP-tool для Stage 8f.
@@ -50,6 +53,8 @@ import ru.fedukhin.edt.mcp.tools.md.internal.MdoFileEditor;
  * НЕ перезаписывает существующий файл, возвращает {@code dcsCreated=false}.
  */
 public final class CreateDataCompositionSchemaTool implements IMcpTool {
+
+    @Override public boolean readOnly() { return false; }
 
     /** Skeleton .dcs — минимум валидный для EDT/платформы. */
     public static final String DCS_SKELETON = """
@@ -122,9 +127,9 @@ public final class CreateDataCompositionSchemaTool implements IMcpTool {
     public Map<String, Object> inputSchema() {
         Map<String, Object> str = Map.of("type", "string");
         Map<String, Object> props = new LinkedHashMap<>();
-        props.put("project",      str);
-        props.put("reportFqn",    str);
-        props.put("templateName", str);
+        props.put("project",      ToolProperty.described(str, "EDT workspace project name"));
+        props.put("reportFqn",    ToolProperty.described(str, "Fully qualified report or external report name"));
+        props.put("templateName", ToolProperty.described(str, "Metadata template name"));
         Map<String, Object> schema = new LinkedHashMap<>();
         schema.put("type", "object");
         schema.put("properties", props);
@@ -140,50 +145,44 @@ public final class CreateDataCompositionSchemaTool implements IMcpTool {
         String templateName = args.get("templateName") instanceof String s && !s.isEmpty()
                 ? s : DEFAULT_TEMPLATE_NAME;
 
-        if (!reportFqn.startsWith("Report.")) {
-            throw new ToolException("reportFqn must be 'Report.<Name>', got: " + reportFqn);
-        }
-        String reportName = reportFqn.substring("Report.".length());
-        if (reportName.isEmpty()) {
-            throw new ToolException("report name is empty in fqn: " + reportFqn);
-        }
-
+        var report = MdFqnResolver.report(reportFqn, templateName);
         IProject project = rootSupplier.get().getProject(projectName);
         if (project == null || !project.exists() || !project.isOpen()) {
             throw new ToolException("project '" + projectName + "' not found or not open");
         }
-        try { project.refreshLocal(IResource.DEPTH_INFINITE, new NullProgressMonitor()); }
-        catch (CoreException ignored) { /* best-effort */ }
+        BmSyncWaiter.refresh(project);
 
-        String mdoRel = "src/Reports/" + reportName + "/" + reportName + ".mdo";
+        String mdoRel = MdFqnResolver.portable(report.mdoPath());
         IFile reportMdo = project.getFile(mdoRel);
         if (!reportMdo.exists()) {
             throw new ToolException("report .mdo not found at " + mdoRel
                     + " (create with create_md_object kind=Report first)");
         }
+        mdoEditor.requireEditable(reportMdo);
 
         // 1. Создать (если нет) папки Templates/<TemplateName>/ и сам .dcs файл.
-        String dcsRel = "src/Reports/" + reportName + "/Templates/" + templateName + "/Template.dcs";
+        String dcsRel = MdFqnResolver.portable(report.dcsPath());
         IFile dcsFile = project.getFile(dcsRel);
-        boolean dcsCreated = false;
-        try {
-            if (!dcsFile.exists()) {
+        // Проверка и создание под замком: create с force=true затёр бы схему, созданную и уже
+        // наполненную параллельным вызовом.
+        boolean dcsCreated = FileEditLocks.withLock(dcsFile, () -> {
+            try {
+                if (dcsFile.exists()) {
+                    return false;
+                }
                 ensureParents(dcsFile);
                 byte[] bytes = DCS_SKELETON.getBytes(StandardCharsets.UTF_8);
                 dcsFile.create(new ByteArrayInputStream(bytes), true, new NullProgressMonitor());
-                dcsCreated = true;
+                return true;
+            } catch (CoreException e) {
+                throw new ToolException("failed to create .dcs at " + dcsRel + ": " + e.getMessage());
             }
-        } catch (CoreException e) {
-            throw new ToolException("failed to create .dcs at " + dcsRel + ": " + e.getMessage());
-        }
+        });
 
         // 2. Регистрация в Report .mdo.
-        boolean mdoChanged = mdoEditor.addReportDcsTemplate(reportMdo, reportName, templateName);
+        boolean mdoChanged = mdoEditor.addDcsTemplateForReport(reportMdo, reportFqn, templateName);
 
-        if (bmModelManager != null) {
-            try { bmModelManager.waitModelSynchronization(project); }
-            catch (Throwable ignored) { /* best-effort */ }
-        }
+        BmSyncWaiter.awaitModelOrWarnNoRefresh(bmModelManager, project);
 
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("reportFqn",    reportFqn);

@@ -68,7 +68,7 @@ public final class JsonSchemaExtras {
             gen.writeStartObject();
             if (value.type() != null) gen.writeObjectField("type", value.type());
             if (value.properties() != null) gen.writeObjectField("properties", value.properties());
-            if (value.required() != null) gen.writeObjectField("required", value.required());
+            if (value.required() != null && !value.required().isEmpty()) gen.writeObjectField("required", value.required());
             if (value.additionalProperties() != null) {
                 gen.writeObjectField("additionalProperties", value.additionalProperties());
             }

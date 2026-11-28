@@ -1,6 +1,14 @@
 package ru.fedukhin.edt.mcp.tools.form.internal;
 
+import com._1c.g5.v8.bm.integration.IBmSingleNamespaceTask;
+import com._1c.g5.v8.dt.core.platform.IBmModelManager;
+import com._1c.g5.v8.dt.form.model.AbstractDataPath;
+import com._1c.g5.v8.dt.form.model.Form;
+import com._1c.g5.v8.dt.metadata.mdclass.BasicForm;
 import jakarta.inject.Singleton;
+import java.util.function.Function;
+import org.eclipse.core.resources.IProject;
+import ru.fedukhin.edt.mcp.core.api.ToolException;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -23,6 +31,44 @@ import ru.fedukhin.edt.mcp.tools.md.internal.McoreTypeReader;
  */
 @Singleton
 public class FormReader {
+
+    /** Все обращения к дочерним объектам выполняются внутри транзакции проекта. */
+    static <T> T readModel(IBmModelManager bm, IProject project, String fqn, Function<Form, T> read)
+            throws ToolException {
+        if (bm == null) throw new ToolException("Недоступен менеджер модели EDT");
+        ToolException[] lookupError = new ToolException[1];
+        T result = bm.executeReadOnlyTask(project, (IBmSingleNamespaceTask<T>) txn -> {
+            try {
+                var metadata = new MdObjectLocator().findForm(txn, fqn, project.getName());
+                if (metadata instanceof BasicForm basic && basic.getForm() instanceof Form form) {
+                    return read.apply(form);
+                }
+            } catch (ToolException e) {
+                lookupError[0] = e;
+            }
+            return null;
+        });
+        if (lookupError[0] != null) throw lookupError[0];
+        if (result == null) throw new ToolException("Форма недоступна в модели EDT: " + fqn);
+        return result;
+    }
+
+    public Map<String, Object> snapshot(IBmModelManager bm, IProject project, String fqn) throws ToolException {
+        return snapshot(bm, project, fqn, null);
+    }
+
+    public Map<String, Object> snapshot(IBmModelManager bm, IProject project, String fqn, String section) throws ToolException {
+        return readModel(bm, project, fqn, form -> {
+            Map<String, Object> data = new LinkedHashMap<>();
+            String title = extractLocalizedString(form.getTitle());
+            if (title != null) data.put("title", title);
+            if (section == null || section.equals("items")) data.put("items", readItemsFlat(form));
+            if (section == null || section.equals("tree")) data.put("tree", readItemsTree(form));
+            if (section == null || section.equals("attributes")) data.put("attributes", readAttributes(form));
+            if (section == null || section.equals("commands")) data.put("commands", readCommands(form));
+            return data;
+        });
+    }
 
     /**
      * Flat DFS list of items with "path" (slash-separated names from root).
@@ -80,8 +126,8 @@ public class FormReader {
         m.put("type", item.eClass() != null ? item.eClass().getName()
                                             : item.getClass().getSimpleName());
         Object dataPath = invokeOrNull(item, "getDataPath");
-        if (dataPath != null) {
-            m.put("dataPath", dataPath.toString());
+        if (dataPath instanceof AbstractDataPath path && !path.getSegments().isEmpty()) {
+            m.put("dataPath", String.join(".", path.getSegments()));
         }
         return m;
     }

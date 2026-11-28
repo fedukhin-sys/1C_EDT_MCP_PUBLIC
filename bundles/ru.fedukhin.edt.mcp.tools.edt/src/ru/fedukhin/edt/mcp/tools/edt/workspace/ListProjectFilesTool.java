@@ -13,10 +13,14 @@ import org.eclipse.core.resources.IResource;
 import org.eclipse.core.resources.IWorkspaceRoot;
 import org.eclipse.core.resources.ResourcesPlugin;
 import org.eclipse.core.runtime.CoreException;
+import ru.fedukhin.edt.mcp.core.api.ToolProperty;
 import ru.fedukhin.edt.mcp.core.api.IMcpTool;
+import ru.fedukhin.edt.mcp.core.api.Paging;
 import ru.fedukhin.edt.mcp.core.api.ToolException;
 
 public class ListProjectFilesTool implements IMcpTool {
+
+    @Override public boolean readOnly() { return true; }
 
     private final Supplier<IWorkspaceRoot> rootSupplier;
 
@@ -38,8 +42,9 @@ public class ListProjectFilesTool implements IMcpTool {
         Map<String, Object> globProp = new LinkedHashMap<>();
         globProp.put("type", "string");
         Map<String, Object> properties = new LinkedHashMap<>();
-        properties.put("name", nameProp);
-        properties.put("glob", globProp);
+        properties.put("name", ToolProperty.described(nameProp, "EDT workspace project name"));
+        properties.put("glob", ToolProperty.described(globProp, "Glob applied to project-relative paths"));
+        Paging.addSchema(properties);
         Map<String, Object> schema = new LinkedHashMap<>();
         schema.put("type", "object");
         schema.put("properties", properties);
@@ -48,7 +53,7 @@ public class ListProjectFilesTool implements IMcpTool {
         return schema;
     }
 
-    @Override public List<Map<String, Object>> call(Map<String, Object> args) throws ToolException {
+    @Override public Object call(Map<String, Object> args) throws ToolException {
         String name = GetProjectTool.stringArg(args, "name");
         String glob = (args == null) ? null : (String) args.get("glob");
         Pattern pattern = (glob == null || glob.isEmpty()) ? null : compileGlob(glob);
@@ -68,6 +73,7 @@ public class ListProjectFilesTool implements IMcpTool {
             throw new ToolException("failed to read project members: " + e.getMessage());
         }
         out.sort((a, b) -> ((String) a.get("path")).compareTo((String) b.get("path")));
+        if (args.containsKey("offset") || args.containsKey("limit")) return Paging.of(args, 100, 1000).page("files", out);
         return out;
     }
 

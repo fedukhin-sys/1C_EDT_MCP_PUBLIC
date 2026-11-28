@@ -17,11 +17,17 @@ import java.util.function.Supplier;
 import org.eclipse.core.resources.IProject;
 import org.eclipse.core.resources.IWorkspaceRoot;
 import org.eclipse.core.resources.ResourcesPlugin;
+import ru.fedukhin.edt.mcp.core.api.ToolProperty;
+import ru.fedukhin.edt.mcp.core.api.EdtErrorChain;
 import ru.fedukhin.edt.mcp.core.api.IMcpTool;
+import ru.fedukhin.edt.mcp.core.api.IProjectReadiness;
 import ru.fedukhin.edt.mcp.core.api.ToolException;
 
 public class GetProjectTool implements IMcpTool {
 
+    @Override public boolean readOnly() { return true; }
+
+    private final IProjectReadiness readiness;
     private final Supplier<IWorkspaceRoot> rootSupplier;
     private final IV8ProjectManager projectManager;
     private final IRuntimeVersionSupport versionSupport;
@@ -37,6 +43,13 @@ public class GetProjectTool implements IMcpTool {
                           IV8ProjectManager projectManager,
                           IRuntimeVersionSupport versionSupport,
                           IConfigurationProvider configProvider) {
+        this(rootSupplier, projectManager, versionSupport, configProvider, name -> IProjectReadiness.find().status(name));
+    }
+
+    public GetProjectTool(Supplier<IWorkspaceRoot> rootSupplier, IV8ProjectManager projectManager,
+                          IRuntimeVersionSupport versionSupport, IConfigurationProvider configProvider,
+                          IProjectReadiness readiness) {
+        this.readiness = readiness;
         this.rootSupplier = rootSupplier;
         this.projectManager = projectManager;
         this.versionSupport = versionSupport;
@@ -44,13 +57,13 @@ public class GetProjectTool implements IMcpTool {
     }
 
     @Override public String name() { return "get_project"; }
-    @Override public String description() { return "Get details of a project by name (type, location, version, open flag)"; }
+    @Override public String description() { return "Get details of a project by name (type, location, version, open flag, model readiness and active synchronization)"; }
 
     @Override public Map<String, Object> inputSchema() {
         Map<String, Object> nameProp = new LinkedHashMap<>();
         nameProp.put("type", "string");
         Map<String, Object> properties = new LinkedHashMap<>();
-        properties.put("name", nameProp);
+        properties.put("name", ToolProperty.described(nameProp, "EDT workspace project name"));
         Map<String, Object> schema = new LinkedHashMap<>();
         schema.put("type", "object");
         schema.put("properties", properties);
@@ -71,9 +84,17 @@ public class GetProjectTool implements IMcpTool {
         out.put("exists", true);
         out.put("open", project.isOpen());
         out.put("location", project.getLocation() == null ? null : project.getLocation().toString());
-        IV8Project v8 = projectManager.getProject(project);
+        IV8Project v8;
+        Version v;
+        try {
+            v8 = projectManager.getProject(project);
+            v = versionSupport.getRuntimeVersion(project);
+        } catch (RuntimeException e) {
+            // Например, файлы удалены мимо EDT (ProjectManifestException, DT-INF/PROJECT.PMF); причина не только эта.
+            throw new ToolException("проект '" + name + "' есть в рабочей области, но EDT не отдала его свойства: "
+                + EdtErrorChain.rootMessage(e) + ". Если файлы проекта удалены, проверьте каталог на диске", e);
+        }
         out.put("type", classify(v8));
-        Version v = versionSupport.getRuntimeVersion(project);
         out.put("version", v == null ? null : v.toString());
         String scriptVariant = null;
         if (v8 instanceof IConfigurationProject) {
@@ -87,6 +108,7 @@ public class GetProjectTool implements IMcpTool {
             }
         }
         out.put("scriptVariant", scriptVariant);
+        out.putAll(readiness.describe(name));
         return out;
     }
 

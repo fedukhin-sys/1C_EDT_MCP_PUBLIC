@@ -270,4 +270,39 @@ public class GetInfobaseSyncStateToolTest {
             assertTrue(e.getMessage(), e.getMessage().contains("maxFiles"));
         }
     }
+
+    private void askAboutExtension() throws Exception {
+        IProject sklad = mock(IProject.class);
+        when(sklad.getName()).thenReturn("Demo.Склад");
+        when(targets.openProject("Demo.Склад")).thenReturn(sklad);
+        IExtensionProject v8 = mock(IExtensionProject.class);
+        when(v8.getParentProject()).thenReturn(conf);
+        when(projects.getProject(sklad)).thenReturn(v8);
+    }
+
+    /** Спрашивали про расширение: отказ называет его, а не только родителя. */
+    @Test
+    public void extensionWithoutInfobase_errorNamesRequestedProject() throws Exception {
+        GetInfobaseSyncStateTool tool = tool();
+        askAboutExtension();
+        when(targets.resolve(conf, null, false))
+            .thenThrow(new ToolException("проект 'Demo' не связан ни с одной информационной базой"));
+        try {
+            tool.call(Map.of("project", "Demo.Склад"));
+            org.junit.Assert.fail("ожидался отказ");
+        } catch (ToolException e) {
+            assertTrue(e.getMessage(), e.getMessage().contains("Demo.Склад"));
+            assertTrue(e.getMessage(), e.getMessage().contains("не связан"));
+        }
+    }
+
+    @Test
+    public void extensionForeignInfobase_warningNamesRequestedProject() throws Exception {
+        GetInfobaseSyncStateTool tool = tool();
+        askAboutExtension();
+        when(registry.findByName("Чужая")).thenReturn(java.util.Optional.of(ib));
+        when(targets.associatedInfobases(conf)).thenReturn(List.of());
+        Map<String, Object> out = tool.call(Map.of("project", "Demo.Склад", "infobase", "Чужая"));
+        assertTrue(String.valueOf(out.get("warning")), String.valueOf(out.get("warning")).contains("Demo.Склад"));
+    }
 }

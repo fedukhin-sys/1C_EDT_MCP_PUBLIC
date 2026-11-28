@@ -221,12 +221,15 @@ public final class SyncV2Fakes {
      * (отдаёт {@code Optional}, как у EDT) и поле {@code lock}. {@code findOrCreate…} тоже есть — чтобы тест поймал
      * вызов: созданный держатель изменил бы ответ {@code isProjectDirty}.
      */
-    public static final class SnapshotDelegate {
+    public static class SnapshotDelegate {
         private final Object lock = new Object();
         public final List<String> calls = new ArrayList<>();
         /** Держатель любой формы (у EDT — пакетный класс с полями {@code state}, {@code synchronizationStore}). */
         public Object holder;
         public IProject storeProject;
+        /** Что отдаст {@code resolveInfobaseSsStoreLocation}: каталог снимка, когда держателя нет. */
+        public Path storeLocation;
+        private final Object configDumpInfoParser = new Object();
 
         public SnapshotDelegate(Object holder) {
             this.holder = holder;
@@ -239,6 +242,11 @@ public final class SyncV2Fakes {
         private IProject calculateStoreProject(IProject project) {
             calls.add("calculateStoreProject");
             return storeProject != null ? storeProject : project;
+        }
+
+        private Path resolveInfobaseSsStoreLocation(IProject project, InfobaseReference infobase) {
+            calls.add("resolveInfobaseSsStoreLocation");
+            return storeLocation;
         }
 
         private Optional<Object> findProjectInfobaseSynchronizationStateHolder(IProject project,

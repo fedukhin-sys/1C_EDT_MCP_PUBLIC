@@ -17,6 +17,11 @@ public interface IMcpTool {
 
     String description();
 
+    /** Подсказки MCP-клиенту о возможных эффектах любого поддерживаемого режима инструмента. */
+    default boolean readOnly() { return false; }
+
+    default boolean destructive() { return false; }
+
     /** JSON Schema of the tool's input, as a JSON-like Map. */
     Map<String, Object> inputSchema();
 
@@ -34,7 +39,9 @@ public interface IMcpTool {
      * {@code containsRealPersonalData} слоем обезличивания.
      *
      * <p>Переопределять только тем инструментам, у которых инфобаза — честный,
-     * объявленный в {@link #inputSchema()} аргумент (например {@code query_event_log}).
+     * объявленный в {@link #inputSchema()} аргумент, по которому они и работают
+     * ({@code query_event_log}, {@code run_tests}), или известна серверной сессии
+     * (debug-инструменты: база берётся у {@code DebugSession} по {@code debugSessionId}).
      * Дефолт {@code null} означает «инфобаза неизвестна» → fail-closed, флаг не
      * проверяется и результат обезличивается всегда. Именно поэтому ключ берётся
      * у инструмента, а не из сырых {@code args}: иначе клиент дописывает в аргументы
@@ -42,4 +49,11 @@ public interface IMcpTool {
      * обезличивание данных совсем другой базы.
      */
     default String privacyInfobaseKey(Map<String, Object> args) { return null; }
+
+    /**
+     * Подсказка в отказе «неизвестный аргумент» для имени, которое клиенты передают по привычке
+     * (например, {@code synonym} в {@code add_attribute}). Фиксированный текст с рабочим путём
+     * либо {@code null}; чужой ввод в текст не подставлять.
+     */
+    default String unknownArgumentHint(String argumentName) { return null; }
 }

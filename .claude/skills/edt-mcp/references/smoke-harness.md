@@ -19,10 +19,11 @@
 
 ```js
 'use strict';
-// usage: node mcp-smoke.js <token> <steps.json>
+// usage: node mcp-smoke.js <steps.json>
 const http = require('http');
-const TOKEN = process.argv[2];
-const STEPS = require(process.argv[3]);
+const TOKEN = process.env.EDT_MCP_TOKEN;
+if (!TOKEN) throw new Error('Задайте EDT_MCP_TOKEN в окружении процесса');
+const STEPS = JSON.parse(require('fs').readFileSync(process.argv[2], 'utf8'));
 const BASE = 'http://127.0.0.1:3001'; // порт нужной инстанции — из ~/.edt-mcp/instances/<pid>.json
 let endpoint = null, nextId = 1, buffer = '';
 const pending = new Map();
@@ -86,8 +87,8 @@ async function run() {
 ## Использование
 
 ```powershell
-$tok = (Get-Content "C:\path\to\MCP_token.txt" -Raw).Trim()
-node "C:\path\to\mcp-smoke.js" $tok "C:\path\to\steps.json"
+# EDT_MCP_TOKEN передаётся процессу из хранилища учётных данных.
+node .\mcp-smoke.js .\steps.json
 ```
 
 `steps.json` — массив `{ label, tool, args }`.
@@ -100,7 +101,10 @@ node "C:\path\to\mcp-smoke.js" $tok "C:\path\to\steps.json"
   (резолвер уходит в IPv6). Если харнес таймаутит на живом сервере — это первое, что проверить.
 - **Сервер может отвалиться**: порт перестаёт слушаться при работающем EDT. Лечится
   перезапуском EDT / MCP-сервера. После рестарта первые секунды соединение таймаутит —
-  опрашивай с паузой.
-- **Проверить, что сервер жив**: `Get-NetTCPConnection -State Listen | Where-Object LocalPort -in 3001..3006` (инстанция занимает первый свободный порт диапазона; точный порт — в маячке `~/.edt-mcp/instances/<pid>.json`).
+  опрашивай с паузой. Порт может смениться, читай маячок заново.
+- **Каждая новая SSE-сессия требует `initialize`.** `tools/call` на сессии без handshake висит
+  без ответа и таймаута; на неизвестный `sessionId` сервер сразу отвечает 404. Этот клиент делает
+  handshake при каждом запуске, поэтому после рестарта EDT он работает, пока коннектор клиента не переподключён.
+- **Проверить, что сервер жив**: `Get-NetTCPConnection -State Listen | Where-Object LocalPort -in 3001..3006` (инстанция сначала пробует сохранённый порт, затем свободные порты диапазона; точный порт — в маячке `~/.edt-mcp/instances/<pid>.json`).
 - **Ротация токена** (`Preferences → Regenerate token`) немедленно инвалидирует старый —
-  обнови файл с токеном.
+  обновите значение EDT_MCP_TOKEN в окружении запускаемого процесса.

@@ -6,6 +6,9 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.*;
 import java.util.List;
 import java.util.Map;
+import org.eclipse.core.resources.IFile;
+import org.eclipse.core.resources.IFolder;
+import org.eclipse.core.resources.IResource;
 import org.eclipse.core.resources.IProject;
 import org.eclipse.core.resources.IWorkspaceRoot;
 import org.eclipse.emf.common.util.BasicEList;
@@ -52,6 +55,55 @@ public class ListFormsToolTest {
     // -----------------------------------------------------------------------
     // Test 1: list with parentFqn — returns the one form
     // -----------------------------------------------------------------------
+
+    @Test public void emptyExternalProject_doesNotTouchBm() throws Exception {
+        IWorkspaceRoot root = mock(IWorkspaceRoot.class);
+        IProject project = projectMock("Demo", root);
+        var bm = mock(IBmModelManager.class);
+        var tool = new ListFormsTool(() -> root, bm, mock(IConfigurationProvider.class),
+            new MdObjectLocator(), new FormRegistry(), project::equals);
+        assertEquals(Map.of("forms", List.of()), tool.call(Map.of("project", "Demo")));
+        when(project.hasNature("com._1c.g5.v8.dt.core.V8ExternalObjectsNature")).thenReturn(true);
+        var unregistered = new ListFormsTool(() -> root, bm, mock(IConfigurationProvider.class),
+            new MdObjectLocator(), new FormRegistry(), ignored -> false);
+        assertEquals(Map.of("forms", List.of()), unregistered.call(Map.of("project", "Demo")));
+        verify(bm, never()).executeReadOnlyTask(eq(project), any());
+    }
+
+    @Test public void externalProject_scansFiles() throws Exception {
+        IWorkspaceRoot root = mock(IWorkspaceRoot.class);
+        IProject project = projectMock("Demo", root);
+        IFolder owners = mock(IFolder.class);
+        IFolder processor = mock(IFolder.class);
+        IFolder forms = mock(IFolder.class);
+        IFolder main = mock(IFolder.class);
+        IFolder ordinary = mock(IFolder.class);
+        IFile absent = mock(IFile.class);
+        IFile formFile = mock(IFile.class);
+        when(project.getFolder("src/ExternalDataProcessors")).thenReturn(owners);
+        when(owners.exists()).thenReturn(true);
+        when(owners.members()).thenReturn(new IResource[]{processor});
+        when(processor.getName()).thenReturn("Проверка");
+        when(processor.getFile("Проверка.mdo")).thenReturn(formFile);
+        when(processor.getFolder("Forms")).thenReturn(forms);
+        when(forms.exists()).thenReturn(true);
+        when(forms.members()).thenReturn(new IResource[]{main, ordinary});
+        when(ordinary.getName()).thenReturn("Обычная");
+        when(ordinary.getFile("Form.form")).thenReturn(absent);
+        when(ordinary.getFile("Form.oform")).thenReturn(formFile);
+        when(main.getName()).thenReturn("Главная");
+        when(main.getFile("Form.form")).thenReturn(formFile);
+        when(formFile.exists()).thenReturn(true);
+        var tool = new ListFormsTool(() -> root, mock(IBmModelManager.class), mock(IConfigurationProvider.class),
+            new MdObjectLocator(), new FormRegistry());
+        for (var args : List.of(Map.<String,Object>of("project", "Demo"), Map.<String,Object>of("project", "Demo",
+                "parentFqn", "ExternalDataProcessor.Проверка"))) {
+            var result = (Map<?,?>) tool.call(args);
+            assertEquals(List.of(Map.of("name", "Главная", "parentFqn", "ExternalDataProcessor.Проверка",
+                "fqn", "ExternalDataProcessor.Проверка.Form.Главная"), Map.of("name", "Обычная",
+                "parentFqn", "ExternalDataProcessor.Проверка", "fqn", "ExternalDataProcessor.Проверка.Form.Обычная")), result.get("forms"));
+        }
+    }
 
     @Test
     public void listWithParentFqn_returnsSingleForm() throws Exception {

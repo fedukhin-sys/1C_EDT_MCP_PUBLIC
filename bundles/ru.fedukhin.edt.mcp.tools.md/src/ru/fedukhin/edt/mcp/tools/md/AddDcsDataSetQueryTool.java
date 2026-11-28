@@ -1,20 +1,21 @@
 package ru.fedukhin.edt.mcp.tools.md;
 
 import jakarta.inject.Inject;
+import ru.fedukhin.edt.mcp.core.api.ToolProperty;
+import ru.fedukhin.edt.mcp.tools.md.internal.MdFqnResolver;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Supplier;
 import org.eclipse.core.resources.IFile;
 import org.eclipse.core.resources.IProject;
-import org.eclipse.core.resources.IResource;
 import org.eclipse.core.resources.IWorkspaceRoot;
 import org.eclipse.core.resources.ResourcesPlugin;
-import org.eclipse.core.runtime.CoreException;
-import org.eclipse.core.runtime.NullProgressMonitor;
 import ru.fedukhin.edt.mcp.core.api.IMcpTool;
+import ru.fedukhin.edt.mcp.core.api.PostWriteMarkers;
 import ru.fedukhin.edt.mcp.core.api.ToolException;
 import ru.fedukhin.edt.mcp.tools.md.internal.DcsFileEditor;
+import ru.fedukhin.edt.mcp.tools.md.internal.BmSyncWaiter;
 
 /**
  * {@code add_dcs_data_set_query} — Stage 8f sub-tool: добавить
@@ -36,6 +37,8 @@ import ru.fedukhin.edt.mcp.tools.md.internal.DcsFileEditor;
  */
 public final class AddDcsDataSetQueryTool implements IMcpTool {
 
+    @Override public boolean destructive() { return true; }
+
     private final Supplier<IWorkspaceRoot> rootSupplier;
     private final DcsFileEditor           editor;
 
@@ -51,21 +54,23 @@ public final class AddDcsDataSetQueryTool implements IMcpTool {
 
     @Override public String name()        { return "add_dcs_data_set_query"; }
     @Override public String description() {
-        return "Stage 8f: append a <dataSet xsi:type=\"DataSetQuery\"> to an existing Template.dcs. "
-             + "Args: reportFqn='Report.X', templateName (default 'ОсновнаяСхема'), dataSetName, "
-             + "query (text of 1C query, may be empty), dataSource (default: first <dataSource> in .dcs). Idempotent.";
+        return "Append a <dataSet xsi:type=\"DataSetQuery\"> to an existing Template.dcs. "
+             + "Args: reportFqn (Report/ExternalReport), templateName (default 'ОсновнаяСхема'), dataSetName, "
+             + "query (text of 1C query, may be empty), dataSource (default: first <dataSource> in .dcs). Idempotent. "
+             + "The first real set replaces the empty skeleton НаборДанных1; later sets go right after the last dataSet.";
     }
 
     @Override
     public Map<String, Object> inputSchema() {
         Map<String, Object> str = Map.of("type", "string");
         Map<String, Object> props = new LinkedHashMap<>();
-        props.put("project",      str);
-        props.put("reportFqn",    str);
-        props.put("templateName", str);
-        props.put("dataSetName",  str);
-        props.put("query",        str);
-        props.put("dataSource",   str);
+        props.put("waitMarkers", PostWriteMarkers.option());
+        props.put("project",      ToolProperty.described(str, "EDT workspace project name"));
+        props.put("reportFqn",    ToolProperty.described(str, "Fully qualified report or external report name"));
+        props.put("templateName", ToolProperty.described(str, "Metadata template name"));
+        props.put("dataSetName",  ToolProperty.described(str, "DCS data set name"));
+        props.put("query",        ToolProperty.described(str, "1C query text"));
+        props.put("dataSource",   ToolProperty.described(str, "DCS data source name"));
         Map<String, Object> schema = new LinkedHashMap<>();
         schema.put("type", "object");
         schema.put("properties", props);
@@ -84,23 +89,17 @@ public final class AddDcsDataSetQueryTool implements IMcpTool {
         String templateName = args.get("templateName") instanceof String t && !t.isEmpty()
                 ? t : "ОсновнаяСхема";
 
-        if (!reportFqn.startsWith("Report.")) {
-            throw new ToolException("reportFqn must be 'Report.<Name>', got: " + reportFqn);
-        }
-        String reportName = reportFqn.substring("Report.".length());
-
+        var report = MdFqnResolver.report(reportFqn, templateName);
         IProject project = rootSupplier.get().getProject(projectName);
         if (project == null || !project.exists() || !project.isOpen()) {
             throw new ToolException("project '" + projectName + "' not found or not open");
         }
-        try { project.refreshLocal(IResource.DEPTH_INFINITE, new NullProgressMonitor()); }
-        catch (CoreException ignored) { /* best-effort */ }
+        BmSyncWaiter.refresh(project);
 
-        String dcsRel = "src/Reports/" + reportName + "/Templates/" + templateName + "/Template.dcs";
+        String dcsRel = MdFqnResolver.portable(report.dcsPath());
         IFile dcsFile = project.getFile(dcsRel);
         if (!dcsFile.exists()) {
-            throw new ToolException("Template.dcs not found at " + dcsRel
-                    + " (create with create_data_composition_schema first)");
+            throw AddDcsCalculatedFieldTool.templateNotFound(dcsRel, templateName);
         }
 
         boolean added = editor.addDataSetQuery(dcsFile, dataSetName, dataSource, query);
@@ -111,6 +110,7 @@ public final class AddDcsDataSetQueryTool implements IMcpTool {
         result.put("dcsPath",      dcsRel);
         result.put("dataSetName",  dataSetName);
         result.put("added",        added);
+        if (Boolean.TRUE.equals(args.get("waitMarkers"))) PostWriteMarkers.collect(dcsFile, result);
         return result;
     }
 

@@ -1,0 +1,41 @@
+# Ратчет мест рефлексии (getMethod/getDeclaredMethod/loadClass/Class.forName) в bundles/*/src.
+# Рост числа (общего или по файлу) ронит scripts/check-edt-api.py: новый вызов надо внести в реестр
+# (scripts/edt-reflection-registry.txt) и только потом поднять число. Перегенерация: --write-sites.
+total 118
+variable 38
+ru.fedukhin.edt.mcp.core/src/ru/fedukhin/edt/mcp/core/api/EdtErrorChain.java 1
+ru.fedukhin.edt.mcp.core/src/ru/fedukhin/edt/mcp/core/internal/http/AuthGateServlet.java 1
+ru.fedukhin.edt.mcp.tools.debug/src/ru/fedukhin/edt/mcp/tools/debug/internal/ExceptionBreakpointService.java 1
+ru.fedukhin.edt.mcp.tools.form/src/ru/fedukhin/edt/mcp/tools/form/CreateFormTool.java 6
+ru.fedukhin.edt.mcp.tools.form/src/ru/fedukhin/edt/mcp/tools/form/GetFormItemTool.java 3
+ru.fedukhin.edt.mcp.tools.form/src/ru/fedukhin/edt/mcp/tools/form/ListFormsTool.java 6
+ru.fedukhin.edt.mcp.tools.form/src/ru/fedukhin/edt/mcp/tools/form/di/ToolsFormExecutableExtensionFactory.java 1
+ru.fedukhin.edt.mcp.tools.form/src/ru/fedukhin/edt/mcp/tools/form/internal/FormReader.java 2
+ru.fedukhin.edt.mcp.tools.form/src/ru/fedukhin/edt/mcp/tools/form/internal/MdObjectLocator.java 3
+ru.fedukhin.edt.mcp.tools.infobase/src/ru/fedukhin/edt/mcp/tools/infobase/internal/BranchContext.java 2
+ru.fedukhin.edt.mcp.tools.infobase/src/ru/fedukhin/edt/mcp/tools/infobase/internal/EdtApplicationState.java 3
+ru.fedukhin.edt.mcp.tools.infobase/src/ru/fedukhin/edt/mcp/tools/infobase/internal/EdtSyncSnapshot.java 12
+ru.fedukhin.edt.mcp.tools.infobase/src/ru/fedukhin/edt/mcp/tools/infobase/internal/EdtSyncStateRecheck.java 10
+ru.fedukhin.edt.mcp.tools.infobase/src/ru/fedukhin/edt/mcp/tools/infobase/internal/ExtensionProtections.java 4
+ru.fedukhin.edt.mcp.tools.infobase/src/ru/fedukhin/edt/mcp/tools/infobase/internal/InfobaseDeployer.java 2
+ru.fedukhin.edt.mcp.tools.infobase/src/ru/fedukhin/edt/mcp/tools/infobase/internal/InfobaseRegistry.java 1
+ru.fedukhin.edt.mcp.tools.infobase/src/ru/fedukhin/edt/mcp/tools/infobase/internal/SyncStateProbe.java 1
+ru.fedukhin.edt.mcp.tools.infobase/src/ru/fedukhin/edt/mcp/tools/infobase/internal/SyncV2.java 4
+ru.fedukhin.edt.mcp.tools.md/src/ru/fedukhin/edt/mcp/tools/md/GetMdObjectTool.java 4
+ru.fedukhin.edt.mcp.tools.md/src/ru/fedukhin/edt/mcp/tools/md/ListMdObjectsTool.java 3
+ru.fedukhin.edt.mcp.tools.md/src/ru/fedukhin/edt/mcp/tools/md/RenameAttributeTool.java 2
+ru.fedukhin.edt.mcp.tools.md/src/ru/fedukhin/edt/mcp/tools/md/RenameMdObjectTool.java 1
+ru.fedukhin.edt.mcp.tools.md/src/ru/fedukhin/edt/mcp/tools/md/SetMdPropertyTool.java 2
+ru.fedukhin.edt.mcp.tools.md/src/ru/fedukhin/edt/mcp/tools/md/di/ToolsMdExecutableExtensionFactory.java 1
+ru.fedukhin.edt.mcp.tools.md/src/ru/fedukhin/edt/mcp/tools/md/internal/AttributeFactory.java 5
+ru.fedukhin.edt.mcp.tools.md/src/ru/fedukhin/edt/mcp/tools/md/internal/AttributeReader.java 7
+ru.fedukhin.edt.mcp.tools.md/src/ru/fedukhin/edt/mcp/tools/md/internal/EditGate.java 5
+ru.fedukhin.edt.mcp.tools.md/src/ru/fedukhin/edt/mcp/tools/md/internal/McoreTypeReader.java 1
+ru.fedukhin.edt.mcp.tools.md/src/ru/fedukhin/edt/mcp/tools/md/internal/MdNames.java 2
+ru.fedukhin.edt.mcp.tools.md/src/ru/fedukhin/edt/mcp/tools/md/internal/MdObjectFactory.java 7
+ru.fedukhin.edt.mcp.tools.md/src/ru/fedukhin/edt/mcp/tools/md/internal/MdObjectLocator.java 1
+ru.fedukhin.edt.mcp.tools.md/src/ru/fedukhin/edt/mcp/tools/md/internal/MdoFileEditor.java 1
+ru.fedukhin.edt.mcp.tools.md/src/ru/fedukhin/edt/mcp/tools/md/internal/PropertyAccessor.java 6
+ru.fedukhin.edt.mcp.tools.privacy/src/ru/fedukhin/edt/mcp/tools/privacy/internal/MetadataScanner.java 4
+ru.fedukhin.edt.mcp.tools.tests/src/ru/fedukhin/edt/mcp/tools/tests/ListTestModulesTool.java 2
+ru.fedukhin.edt.mcp.tools.tests/src/ru/fedukhin/edt/mcp/tools/tests/di/ToolsTestsExecutableExtensionFactory.java 1

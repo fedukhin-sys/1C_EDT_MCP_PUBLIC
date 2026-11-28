@@ -7,12 +7,15 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import org.eclipse.core.resources.ResourcesPlugin;
+import ru.fedukhin.edt.mcp.core.api.ToolProperty;
 import ru.fedukhin.edt.mcp.core.api.IMcpTool;
 import ru.fedukhin.edt.mcp.core.api.ToolException;
 import ru.fedukhin.edt.mcp.tools.infobase.CreateInfobaseTool;
 import ru.fedukhin.edt.mcp.tools.testrun.internal.TestRunnerInstaller;
 
 public class InstallTestRunnerTool implements IMcpTool {
+
+    @Override public boolean destructive() { return true; }
 
     private final TestRunnerInstaller installer;
     private final IV8ProjectManager projectManager;
@@ -30,12 +33,14 @@ public class InstallTestRunnerTool implements IMcpTool {
              + "project first, and make sure the infobase either has no users, accepts OS "
              + "authentication, or is given user/password in run_tests. "
              + "Re-running on an installed project rewrites outdated runner modules from the "
-             + "current template (updatedModules) — deploy_project afterwards.";
+             + "current template (updatedModules) — deploy_project afterwards. "
+             + "Refused if the configuration root is on vendor support: install into an extension.";
     }
 
     @Override public Map<String, Object> inputSchema() {
         Map<String, Object> proj = new LinkedHashMap<>(); proj.put("type", "string");
-        Map<String, Object> properties = new LinkedHashMap<>(); properties.put("project", proj);
+        Map<String, Object> properties = new LinkedHashMap<>(); properties.put("project", ToolProperty.described(proj,
+            "EDT workspace project name"));
         Map<String, Object> schema = new LinkedHashMap<>();
         schema.put("type", "object");
         schema.put("properties", properties);

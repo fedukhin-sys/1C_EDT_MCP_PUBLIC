@@ -28,6 +28,22 @@ public class SyncStateReportTest {
         return new EdtSyncSnapshot.Recorded(files, 1_700_000_000_000L);
     }
 
+    @Test public void zeroByteFilesAreLimitedAndNamedRelativeToProject() throws Exception {
+        var src = java.nio.file.Files.createTempDirectory("edt-zero");
+        try {
+            java.nio.file.Files.createFile(src.resolve("empty.bsl"));
+            java.nio.file.Files.writeString(src.resolve("full.bsl"), "1");
+            var out = new java.util.LinkedHashMap<String, Object>();
+            SyncStateReport.addZeroByteFiles(out, src, 4);
+            assertEquals(java.util.List.of("src/empty.bsl"), out.get("zeroByteFiles"));
+            assertEquals(false, out.get("zeroByteFilesTruncated"));
+        } finally {
+            java.nio.file.Files.deleteIfExists(src.resolve("empty.bsl"));
+            java.nio.file.Files.deleteIfExists(src.resolve("full.bsl"));
+            java.nio.file.Files.delete(src);
+        }
+    }
+
     @Test
     public void row_statesAlways_errorOnlyWhenPresent() {
         Map<String, Object> ok = SyncStateReport.row(new ProjectSyncState("Demo", "configuration", "EQUAL", true,

@@ -1,514 +1,155 @@
 ---
 name: edt-mcp
-description: Manage 1C:EDT extension/configuration projects via the EDT_MCP MCP server — create metadata objects, borrow from parent config, build forms, write BSL, run checks, deploy infobases. Use whenever the user wants to author or modify a 1C:EDT project from outside the IDE.
+description: Use when working with a 1C:EDT project through the EDT_MCP server or mcp__edt-* tools — расширение, деплой, заимствование, форма, раннер, EDT, метаданные, BSL-модуль, маркеры, внешняя обработка .epf/.erf, база из .dt, загрузка .cfe, журнал регистрации, запуск клиента, отладка. Also when deploy_project applies nothing, a client warns «не синхронизирована с проектом», or a 1cv8 process looks hung.
 ---
 
-# EDT_MCP — пользование MCP-сервером для 1C:EDT
+# EDT_MCP — работа с 1C:EDT через MCP
 
-EDT_MCP — это MCP-плагин для 1C:EDT, экспортирующий **107 инструментов** работы с проектами 1С:Предприятие через HTTP+SSE. Этот скилл — практический справочник: реальные имена параметров, рецепты для типовых задач, главные правила работы.
+EDT_MCP отдаёт по HTTP+SSE **138 инструментов** для проектов 1С:Предприятия. Состав и параметры версии 1.38 приведены в [каталоге](references/tools.md). У установленного сервера их можно сверить через `tools/list`.
 
-Справочники: [references/tools.md](references/tools.md) — все инструменты и их аргументы;
-[references/1c-gotchas.md](references/1c-gotchas.md) — грабли BSL/1С;
-[references/1c-standards.md](references/1c-standards.md) — доводка объектов до стандартов 1С;
-[references/smoke-harness.md](references/smoke-harness.md) — минимальный MCP-клиент для проверок.
+Перед деплоем проверьте маркеры проекта. Параметр `saveBaseline:true` сохраняет полный снимок маркеров. При удалении данных `deploy_project` возвращает список `dataLoss`. Передавайте `acceptDataLoss:true` только для подтверждённого списка и конкретной базы. Статус `notCompared` означает, что сверка недоступна.
 
-## TL;DR — как подключиться
+Для поиска по исходникам используйте `search_code`, для объявления и типа под курсором — `go_to_definition` и `get_symbol_info`. Позиции начинаются с единицы. Ссылки на метод или объект метаданных показывает `find_references`, вызывающие и вызываемые методы — `get_call_hierarchy`. При `complete:false` найденные места доступны, но отсутствие строки не доказывает отсутствие вызовов. Проверяйте `reason` и опрашивайте `get_job_status`, если получен `jobId`.
 
-1. **Сервер должен крутиться в EDT IDE.** Инстанция занимает первый свободный порт диапазона (по умолчанию 3001–3006), поэтому проверять надо диапазон: `Get-NetTCPConnection -State Listen | Where-Object LocalPort -in 3001..3006`. Точный адрес живой инстанции — в её маячке `~/.edt-mcp/instances/<pid>.json` (поля `port`, `workspacePath`, `projects`; JSON начинается со смещения 1, нулевой байт занят замком присутствия). Автозапуск по умолчанию **выключен**: если сервера нет, пользователь включает Auto-start в `Window → Preferences → EDT MCP` либо жмёт `Window → EDT MCP → Start`.
-2. **Токен** — в `Window → Preferences → EDT MCP` (одна строка). Сохрани в файл, скажем `MCP_token.txt`.
-3. **Endpoints** (порт — фактический, из маячка): SSE = `http://127.0.0.1:<порт>/mcp/sse`, messages = `http://127.0.0.1:<порт>/mcp/messages?sessionId=…` (sessionId возвращает SSE-handshake в первом `event: endpoint`).
-4. **Тестировать через готовый harness**: [references/smoke-harness.md](references/smoke-harness.md).
+После внешней загрузки CFE перед ремонтом вызовите `repair_infobase_sync_state` с `dryRun=true`. При полном заборе источником служит база. Если долгий предпросмотр вернул `jobId`, дождитесь `get_job_status`.
 
-### Несколько инстанций EDT одновременно (с 1.23.0)
+**Ответ инструмента об успехе ничего не доказывает.** `deployed:true`, `validated:true`, пустой список маркеров и готовый `.epf` бывают при сломанном коде. Доказательства: все маркеры без фильтра по серьёзности и запуск нового кода в базе.
 
-Рабочая область Eclipse процессная: сервер видит только проекты своего workspace.
-Инстанций может быть несколько, каждая на своём порту диапазона. Прежде чем
-работать — определи нужную: прочитай `~/.edt-mcp/instances/*.json`, найди запись,
-у которой требуемый проект есть в `projects[]`, и дальше обращайся на её `port`.
-Подтверди выбор одним вызовом `get_workspace_info` (он отдаёт `root`, `projects`,
-`port`, `pid`); сервер и сам представляется в `initialize` — `serverInfo.title`
-вида `EDT_MCP @ <workspace>` и первый абзац `instructions`.
+## Проверка расширения перед обновлением типовой конфигурации
 
-Монопольные операции (`deploy_project`, прогоны тестов, сборка и импорт внешних
-объектов, отладка, `create_infobase`) берут межпроцессный замок: если ресурс занят
-соседней инстанцией, вернётся отказ с именем держателя и pid — это не баг, а
-ожидание своей очереди.
+1. Передай проект расширения и проект новой основы в `check_release_fitness` и `list_interceptors`. Разбери конфликты UUID, типов, сигнатур и контролируемого текста. При неполном разборе изучи предупреждения и исходные модули.
+2. Вызови `check_platform_verdict` с файлами `configurationFile` (CF новой основы), `extensionFile` (CFE расширения) и установленной версией `platform`. Дождись задания. При `applies=false` смотри `refusedAt` и `platformSaid`; при `applies=null` устрани причину прерванной проверки. Проверь `stagingRemoved`.
+3. После положительного вердикта проверь маркеры и выполни деплой на копии базы. Запусти клиент через настроенный профиль EDT, проверь изменённый сценарий и фактические свойства расширения в базе.
 
+## Куда идти
 
-## Архитектурные допущения
+| Задача | Файл | Когда читать |
+|---|---|---|
+| Имена аргументов, типы | [references/tools.md](references/tools.md) | Перед первым вызовом незнакомого инструмента: схемы строгие (`additionalProperties: false`), лишний параметр = отказ |
+| Деплой, маркеры, no-op, ошибки деплоя, агент конфигуратора | [references/deploy.md](references/deploy.md) | Сбой или no-op `deploy_project`, непонятный маркер |
+| База из `.dt`, расширения из `.cfe`, проект из базы, окно «не синхронизирована» | [references/infobase-sync.md](references/infobase-sync.md) | До любого из этих сценариев: там предупреждения о потере правок |
+| Заимствование, `&После`, `&ИзменениеИКонтроль`, формы, обработчики | [references/forms-borrow.md](references/forms-borrow.md) | До `borrow_*`, `add_extension_method_override`, `create_form`, `add_form_*` |
+| Справочник, перечисление, регистр, подсистема, базовый СКД, флаги модуля, переименование, удаление | [references/metadata.md](references/metadata.md) | До `create_md_object` и `set_md_property`; **всегда** перед переименованием |
+| `.epf`/`.erf`, макеты `.mxlx` | [references/external-objects.md](references/external-objects.md) | До создания, импорта и сборки внешнего объекта |
+| Запуск клиента, тесты, раннер, журнал, отладка | [references/tests-runner.md](references/tests-runner.md) | До запуска клиента и первого прогона, когда прогон висит |
+| Отчёт на СКД | скилл `edt-skd` | Создание или правка схемы |
+| Ловушки BSL, ручная правка `.mdo`/`.form`/`.mxlx`, headless `.epf` | [references/1c-gotchas.md](references/1c-gotchas.md) | Перед написанием BSL и ручной правкой файлов |
+| Чистый проход `check_run`: обёртки `#Если`, области, представления, `Комментарий`, привилегированное проведение, права ролей | [references/1c-standards.md](references/1c-standards.md) | Доводка созданных объектов |
+| Вызовы без Claude-клиента | [references/smoke-harness.md](references/smoke-harness.md) | Коннектор отвалился, а сервер жив |
+| Старый совет из заметки | [references/fixed-history.md](references/fixed-history.md) | Прежде чем применять обход: возможно, уже закрыто |
 
-- **Проект** — это название Eclipse-проекта в workspace, на котором открыт EDT. Например `МояКонфигурация.Расширение`. Все tools принимают `project` как строку.
-- **FQN** (fully qualified name) метаданных — формат `Kind.Name`, где `Kind` ∈ `{Catalog, Document, InformationRegister, AccumulationRegister, Constant, Enum, CommonModule, Role, Subsystem, DataProcessor, Report, ChartOfCharacteristicTypes, CommonForm, …}`. Примеры: `Catalog.Партнеры`, `Document.ЗаказКлиента`. Для вложенных — `Catalog.Контрагенты.TabularSection.КонтактнаяИнформация`, `Catalog.X.Form.Y`, `Catalog.X.Attribute.Y`/`Dimension.Y`/`Resource.Y`.
-- **modulePath** — относительный путь от корня проекта: `src/Catalogs/X/ObjectModule.bsl`, `src/Catalogs/X/Forms/Y/Module.bsl`, `src/CommonModules/X/Module.bsl`, `src/Documents/X/RecordSetModule.bsl` и т.п.
+Число инструментов по бандлам и назначения приведены в [каталоге сервера](https://github.com/fedukhin-sys/1C_EDT_MCP_PUBLIC/blob/main/docs/tools.md). При установке навыка отдельно ориентируйтесь на `tools/list` подключённой EDT.
+
+## Подключение
+
+1. **Сервер должен крутиться в EDT IDE.** Инстанция сначала пробует сохранённый порт рабочей области, затем свободные порты диапазона (по умолчанию 3001–3006), поэтому проверять надо диапазон: `Get-NetTCPConnection -State Listen | Where-Object LocalPort -in 3001..3006`. Точный адрес живой инстанции — в её маячке `~/.edt-mcp/instances/<pid>.json` (поля `port`, `workspacePath`, `projects`; JSON начинается со смещения 1, нулевой байт занят замком присутствия). Автозапуск по умолчанию **выключен**: если сервера нет, пользователь включает Auto-start в `Window → Preferences → EDT MCP` либо жмёт `Window → EDT MCP → Start`.
+2. **Токен** — в `Window → Preferences → EDT MCP` (одна строка). Храните его в защищённом хранилище клиента.
+3. **Endpoints** (порт — фактический, из маячка): SSE = `http://127.0.0.1:<порт>/mcp/sse`, messages = `http://127.0.0.1:<порт>/mcp/messages?sessionId=…` (`sessionId` возвращает SSE-handshake в первом `event: endpoint`).
+4. **После рестарта EDT** вызовы таймаутят: лечится `/mcp` → Reconnect на стороне клиента, Restart сервера в EDT не помогает. Порт может смениться.
+
+**Несколько инстанций EDT одновременно (с 1.23.0).** Рабочая область Eclipse процессная: сервер видит только проекты своего workspace. Инстанций может быть несколько, каждая на своём порту диапазона. Прежде чем работать, определи нужную: прочитай `~/.edt-mcp/instances/*.json`, найди запись, у которой требуемый проект есть в `projects[]`, и обращайся на её `port`. Подтверди выбор одним вызовом `get_workspace_info` (он отдаёт `root`, `projects`, `port`, `pid`); сервер и сам представляется в `initialize`: `serverInfo.title` вида `EDT_MCP @ <workspace>` и первый абзац `instructions`.
+
+Монопольные операции (`deploy_project`, прогоны тестов, сборка и импорт внешних объектов, отладка, `create_infobase`) берут межпроцессный замок: если ресурс занят соседней инстанцией, вернётся отказ с именем держателя и pid. Для базы отказ приходит через 10 с (не после `timeoutSeconds`); кто держит замок, показывает `get_infobase_lock`. Это не баг, а ожидание своей очереди.
+
+## Допущения
+
+- **Проект** — название Eclipse-проекта в workspace, на котором открыт EDT. Например `МояКонфигурация.Расширение`. Все инструменты принимают `project` как строку.
+- **FQN** метаданных — формат `Kind.Name`, где `Kind` ∈ `{Catalog, Document, InformationRegister, AccumulationRegister, Constant, Enum, CommonModule, Role, Subsystem, DataProcessor, Report, ChartOfCharacteristicTypes, CommonForm, …}`. Примеры: `Catalog.Партнеры`, `Document.ЗаказКлиента`. Для вложенных: `Catalog.Контрагенты.TabularSection.КонтактнаяИнформация`, `Catalog.X.Form.Y`, `Catalog.X.Attribute.Y`/`Dimension.Y`/`Resource.Y`.
+- **modulePath** — путь от корня проекта: `src/Catalogs/X/ObjectModule.bsl`, `src/Catalogs/X/Forms/Y/Module.bsl`, `src/CommonModules/X/Module.bsl`, `src/Documents/X/RecordSetModule.bsl` и т.п.
 - **Только русский identifier set** в этом проекте (если язык конфы Russian). Имена не транслитерируются.
 
-## Инструменты и их параметры
+## Главные правила
 
-**Полная таблица всех 107 инструментов с точными именами аргументов и тип-выражениями —
-[references/tools.md](references/tools.md).** Читай её перед первым вызовом незнакомого
-инструмента: схемы строгие (`additionalProperties: false`), лишний параметр = отказ.
+1. **ОСНОВНУЮ КОНФИГУРАЦИЮ РАБОЧИХ БАЗ НИКОГДА НЕ МЕНЯЕМ** — любую клиентскую/продуктивную конфигурацию. Любой код, объекты, тест-раннеры, диагностика — ТОЛЬКО через расширение (extension-проект с `parentConfigurationName`) или внешнюю обработку (external-object). `install_test_runner`/`create_test_module`/`create_md_object`/`write_module` в проект-конфигурацию запрещены; `deploy_project` проекта-конфигурации запрещён без явного разрешения пользователя. Причина: конфигурации на замке поддержки — инкрементальная загрузка падает («редактирование объекта метаданных Configuration запрещено»), EDT молча переходит на ПОЛНУЮ загрузку (десятки минут–часы) и снимает базу с поддержки.
+2. **После деплоя расширения проверьте `extensionProtections` в результате задания.** Сборка с этой возможностью читает в ИБ имя и оба флага. Для прикладного и тестового расширений ожидаются `safeMode=false` и `unsafeActionProtection=false`. При ошибке шага `extension-protections` проверьте статус загрузки и доступность агента EDT. На прежних сборках поле отсутствует и параметры расширения проверяет администратор. Новые настройки действуют со следующего сеанса.
+3. **Перед `deploy_project`** — `check_run` и `check_list_markers`, чини маркеры с `blocksDeploy: true` (`summary.compileBlockers > 0`), см. триаж ниже. С 1.28 деплой **расширения** сам отказывает при таких маркерах (предпроверка, обход `skipPrecheck`), а деплой основной конфигурации только предупреждает: проверку маркеров всё равно делай сам.
+4. **После любой мутации** через MCP — на критичных шагах ориентируйся на содержимое `.mdo` на диске: BM-модель обновляется асинхронно, дисковая запись — синхронная и достоверная.
+5. **EDT BM async**: после `create_project`/`open_project` сразу `list_md_objects` может вернуть `namespace inactive`. Опрашивай с интервалом 5-10 с до 90 секунд.
+6. **Определите владельца процесса 1С.** Для диагностики используйте `list_running_clients` и `get_infobase_lock`. При необходимости локально сопоставьте PID, время запуска и признак `AgentMode`. Выводите только эти поля. Полная командная строка может содержать учётные данные. Для зависшего задания сначала прочитайте `get_job_status`, при необходимости вызовите `cancel_job`. Учитывайте владельца сеанса и разрешение на его завершение.
+7. **Кодировка**: EDT-файлы (`.mdo`, `.bsl`, `.form`) **только UTF-8 без BOM**. В PowerShell `Set-Content -Encoding utf8` пишет **с BOM** и double-encoding'ом, кириллица превращается в `Р`-иероглифы. Используй `[System.IO.File]::WriteAllText(path, content, [System.Text.UTF8Encoding]::new($false))` или MCP-`write_module`.
+8. **CRLF vs LF**: `.env` пиши с LF. `.bsl` EDT читает и с LF, и с CRLF; в типовых модулях обычно CRLF, а `write_module` пишет текст как передан (отправил LF — файл станет LF), поэтому скрипты-патчи определяют перевод строки по файлу. На Windows `Set-Content` без `-NoNewline` ставит CRLF, что иногда ломает парсеры.
+9. **Расширение метода (override)** — сигнатура процедуры **1:1** с базовой (имена параметров тоже). Иначе валидатор EDT отвергнет; сам инструмент её не сверяет.
+10. **Объекты регистра**: для AccumulationRegister/InformationRegister `add_attribute` обязательно указать `role: "Dimension"` или `role: "Resource"`. Без `role` инструмент откажет, а `"Attribute"` для измерения или ресурса бессмыслен.
+11. **Inactive после краха 1cv8**: если 1cv8 DESIGNER крашится посредине, EDT BM остаётся в неконсистентном состоянии. Помогает `close_project` + `open_project` + опрос BM.
+12. **Расположение конфы** — для extension `parentConfigurationName` обязателен (имя родительской конфигурации). Если родителя не указать — extension не привяжется и deploy будет жаловаться на UUID-маппинг.
+13. **Текст запроса — только по фактическим метаданным.** Перед написанием любого запроса (наборы данных СКД, `add_dcs_data_set_query`, `set_dcs_query_text`, запросы в BSL) сверь по `.mdo`, что все таблицы, реквизиты и поля ТЧ существуют — НЕ выдумывай реквизиты «по аналогии» и не угадывай «стандартные» имена. `check_run` несуществующие поля и таблицы не ловит — «Поле не найдено» всплывёт только в рантайме 1С.
+14. **`restore_infobase_from_dt` уничтожает данные базы.** Запускать только по явной просьбе пользователя; для рабочих баз и их копий, где данные нужны, — с `backupTo`.
+15. **НИКОГДА не писать паузу холостым циклом.** Конструкция вида `Пока ТекущаяУниверсальнаяДатаВМиллисекундах() < Граница Цикл КонецЦикла;` (и любые её вариации на `ТекущаяДата()`, счётчиках, «подождать чуть-чуть») **запрещена в любом коде — прод, тесты, диагностика**: пока цикл крутится, ядро процессора загружено на 100 %. На сервере 1С глобального `Приостановить()` нет — пауза доступна только так:
+    - **внутри фонового задания**: `ПолучитьТекущийСеансИнформационнойБазы().ПолучитьФоновоеЗадание().ОжидатьЗавершенияВыполнения(Секунд)` (образец в типовой УТ — `РаспознаваниеДокументовHTTP.Приостановить`);
+    - **в обычном серверном сеансе**: ждать чужое фоновое задание — `ФоновыеЗадания.ОжидатьЗавершенияВыполнения(Задания, Таймаут)`; возврат по таймауту и есть пауза, процессор при этом простаивает;
+    - **на клиенте**: `ПодключитьОбработчикОжидания`.
+    Если ни один вариант не подходит — значит паузу надо не эмулировать, а перестроить сценарий (например, перенести долгий шаг в фоновое задание).
 
-Группировка: workspace/projects (10), infobase+deploy (9), metadata (34), eventlog (2),
-BSL-модули (5), forms (11), quality (4), privacy (4), xUnit (8), client+debug (19).
+## Как проверить результат операции
 
-## Рецепты — типовые задачи
+| Кажется | На деле | Делай |
+|---|---|---|
+| `deployed:true` — код в базе | До 1.28 деплой не читал маркеры, и `1cv8 ENTERPRISE` потом молча падал `exit=1`. С 1.28 расширение с блокирующими маркерами получает отказ предпроверки, основная конфигурация — только предупреждение; `deployed:true` и даже `applied:true` запуск кода не заменяют | Правило 3, затем запуск нового кода |
+| `force=true` заставит залить | Это параметр EDT `keepConnected`, он ничего не форсирует. «С force помогло» — вероятно, совпадение с окончанием обработки файлов моделью | Не передавай. No-op лечи так: дождись модели (`write_module` тем же текстом, пауза), проверь маркеры и живых клиентов (`list_running_clients includeForeign:true`), повтори |
+| `applied: false` или `unknown` в ответе деплоя | `noChanges`: снимок синхронизации не изменился, правок не было. `notApplied`: EDT и после обновления видит расхождения. `unknown`: данных мало (`reason: unverified`: снимок не прочитан), клиент держит базу (`holders`) или вызов подключён к чужому заданию (`attachedJobApplied`). Порога BUG-18 больше нет | При `unknown` запусти новый метод или ищи в ЖР `DBConfigExtensionUpdate` |
+| В ответе деплоя, `open_project`, `close_project` нет `deployed`/`open`, есть `jobId` | Не успело за `waitSeconds` (45 с): задание идёт дальше и держит замок базы | `get_job_status waitSeconds: 240`, пока `RUNNING`; `HUNG` — лимит вышел, тело не вернулось, опрос продолжай. Остановить: `cancel_job` (кооперативно). Повтор того же вызова подключается к живому заданию |
+| Проект заливается инкрементально | Тихий переход на полную загрузку: UUID расходится со снимком или упал замок поддержки | Правило 1, [deploy.md](references/deploy.md) |
+| Пустой `check_list_markers` — чисто | С 1.28 закрытый проект — отказ, а не пустой ответ; но на неготовой модели список неполон (`modelReady:false`, `warning`), у маркера после правки может быть `stale:true`, `check_run checkIds=[…]` может быть пуст. Запросы, баланс `#Область`, XDTO форм не проверяются | `check_run` без `checkIds` на открытом проекте, смотри `modelReady`, `staleMarkers`; запуск кода |
+| `validated:true` у `write_module` | Синтаксис итогового текста проверил штатный парсер BSL. Имена функций и переменных проверяет EDT при валидации проекта | Маркеры |
+| `build_external_object` сам откажет при BSL-ошибках | С 1.28 блокирует по `blocksBuild` (синтаксис, компиляция, каскад, неопределённый символ, обработчик формы без метода), стиль не блокирует, обход `force=true`. Тексты ещё не сверены на живых снимках; форма без модуля собирается молча | Маркеры до сборки, проверка файла после: [external-objects.md](references/external-objects.md) |
+| `associate_infobase` обязателен | Для расширения и внешнего объекта проверьте `inherited=true` и имя родителя в `via`. | Передайте имя нужной базы. |
+| Переименование или удаление метаданных | В схеме инструмента с `previewToken` сначала вызови `dryRun=true`. Результат применения проверь по `jobId` | [Предпросмотр и проверка](references/metadata.md#переименование-и-удаление) |
+| Поле на реквизит расширения в заимствованной форме работает | EDT при экспорте выбрасывает `DataPath`: `deployed:true`, серверные тесты зелёные, а поле без данных | Поле кодом в `ПриСозданииНаСервере` «После»: [forms-borrow.md](references/forms-borrow.md) |
+| `run_launch_configuration` просто запускает клиент | Перед стартом EDT заливает проект в базу. С 1.28 при состоянии не `UPDATED` у проекта или его расширений (и при неизвестном) вызов отказывает без `allowProjectSync=true`; занятая база тоже отказ (`allowBusyInfobase`). `launched` — `true`/`false`/`null`, а не строка | Проверьте состояние базы и исходников. Если обновление недопустимо, отложите запуск. Порядок работы с профилем описан в [tests-runner.md](references/tests-runner.md) |
+| `install_test_runner` безопасен в конфигурации | До 1.28.0 дописывал вторую `ПриНачалеРаботыСистемы`: при БСП клиент не стартует, деплой зелёный. С 1.28.0 вставляет вызов в существующую процедуру (дубль от старой версии убирать вручную), а в основной конфигурации с запретом изменения (на поддержке) отказывает: ставь раннер в расширение | [tests-runner.md](references/tests-runner.md) |
+| Правка файла проходит всегда | С 1.28 параллельные правки одного файла идут по очереди (отказ «файл занят» через 30 с), правка модуля или формы, открытых в окне EDT с несохранёнными изменениями, отказывает, объект на поддержке отказывает до записи; `write_module` отказывает при потере более половины кода без `allowMassDelete` | Сохрани или закрой окно, повтори; точечные режимы `write_module` вместо полной замены |
+| `restore_infobase_from_dt` не трогает регламентные задания | С 1.28 на серверной базе ставит их запрет (шаг `lock-jobs`) и оставляет; нужен работающий `ras` (плагин его не запускает) на порту менеджера плюс четыре, иначе отказ до загрузки | `lockScheduledJobs=false` или запусти `ras`; вернуть разрешение: `releaseScheduledJobs: true`; руками: `set_infobase_cluster_flags` |
 
-### Создание справочника с атрибутами и табличной частью
-```jsonc
-[
-  { "tool": "create_md_object", "args": { "project": "X", "kind": "Catalog", "name": "ТестСправочник" } },
-  { "tool": "add_attribute", "args": { "project": "X", "fqn": "Catalog.ТестСправочник", "name": "Сумма", "type": "Number(15,2)" } },
-  { "tool": "add_attribute", "args": { "project": "X", "fqn": "Catalog.ТестСправочник", "name": "Партнер", "type": "CatalogRef.Партнеры" } },
-  { "tool": "add_tabular_section", "args": { "project": "X", "ownerFqn": "Catalog.ТестСправочник", "name": "Состав" } },
-  { "tool": "add_tabular_section_attribute", "args": { "project": "X", "tsFqn": "Catalog.ТестСправочник.TabularSection.Состав", "name": "Номенклатура", "type": "CatalogRef.Номенклатура" } }
-]
-```
+## Триаж маркеров
 
-### Перечисление со значениями
-```jsonc
-[
-  { "tool": "create_md_object", "args": { "project": "X", "kind": "Enum", "name": "СтатусыЗаказа" } },
-  { "tool": "add_enum_value", "args": { "project": "X", "fqn": "Enum.СтатусыЗаказа", "name": "Новый", "synonym": "Новый" } },
-  { "tool": "add_enum_value", "args": { "project": "X", "fqn": "Enum.СтатусыЗаказа", "name": "ВРаботе", "synonym": "В работе" } },
-  // прочитать текущие значения: ключ values
-  { "tool": "list_attributes", "args": { "project": "X", "fqn": "Enum.СтатусыЗаказа" } }
-]
-```
-Ссылка на значение из BSL/типов — `EnumRef.СтатусыЗаказа`.
+Решает не `severity` и не `summary.major`, а поля классификатора. Маркер несёт `category`, `blocksDeploy`, `blocksBuild`, `blocksCompile` (блокирует деплой или сборку); `summary.compileBlockers` считает такие маркеры, `summary.blocker`/`critical` с 1.28 настоящие (по исходной серьёзности EDT). `severity` остаётся `error`/`warning`/`info` (`ERRORS` — это `error`), исходная в `rawSeverity`. Список отсортирован: блокирующие первыми, по умолчанию 500 маркеров (`limit` до 5000, `nextOffset`); сводка считается по всем.
 
-### Заимствование объектов основной конфы в расширение
-```jsonc
-[
-  { "tool": "borrow_md_object", "args": { "project": "X", "fqn": "Catalog.Партнеры" } },
-  { "tool": "borrow_md_object", "args": { "project": "X", "fqn": "Document.ЗаказКлиента" } },
-  { "tool": "borrow_form", "args": { "project": "X", "parentFqn": "Document.ЗаказКлиента", "formName": "ФормаДокумента" } },
-  { "tool": "borrow_form_pictures", "args": { "project": "X", "formFqn": "Document.ЗаказКлиента.Form.ФормаДокумента" } }
-]
-```
-**Внимание:** `borrow_form_pictures` принимает **FQN формы** (`Document.X.Form.Y`), не родителя. Без `borrow_form_pictures` валидатор EDT ругается «Picture mismatch» на заимствованной форме.
+- **Чинить до деплоя (`blocksDeploy: true`):** `syntax`, `compile`, `cascade`, `undefined-symbol` («Переменная/Функция/Процедура 'X' не определена […]» с реально используемым контекстом: сервер, тонкий клиент, толстый клиент управляемого приложения, либо без контекста), `dangling-ref` на `Configuration.mdo`; `unknown` из `BslEditor` с серьёзностью `ERRORS`/`BLOCKER`/`CRITICAL`. `cascade` («Данный модуль может содержать только процедуры и функции», «не разрешена слева от ключевого слова препроцессора») исчезает после правки первичных ошибок: чини и перезапрашивай, список буквально не разбирай.
+- **Посмотри, старту не мешает, падает в рантайме (сильное предупреждение):** `runtime-risk` («Свойство объекта не обнаружено», «Окружение для метода не установлено»), `form-handler` («назначен обработчик, но метод отсутствует»: сборку `.epf` блокирует, деплой нет), `query-syntax` (недопустимая лексема в `.dcs`), `dcs-schema` (остальное в схеме: имя варианта, настройки), `dangling-ref` вне `Configuration.mdo`.
+- **Пропускаем (`WARN`/`SKIP`):** `env-risk` (неопределённый символ только в Web-клиенте, мобильном, внешнем соединении, обычном приложении), `md-flags`, `md-orphan`, `deprecation`, `security`, `performance`, `style` (SSL-стиль, «Метод устарел», «Отсутствует включение безопасного режима…», «Цикл содержит вызов метода с запросом»), `quality`.
+- **Когда нули не доказательство:** `modelReady:false`, `staleMarkers > 0` или `stale:true` у маркера (создан раньше правки файла; повторная валидация может не пересоздать маркер, это подсказка), `warning` в ответе; закрытый проект теперь отказ. `check_run` без `checkIds` и с `waitSeconds: 300` обновляет проект и ждёт модель; `check_list_markers` с `waitSeconds` по умолчанию 0 ничего не обновляет.
+- **Не видно маркерам:** тексты запросов в BSL, баланс `#Область`, XDTO форм, часть рантайм-ошибок: [references/deploy.md](references/deploy.md).
 
-### Override метода в адаптированном объекте
-```jsonc
-{ "tool": "add_extension_method_override", "args": {
-   "project": "X",
-   "modulePath": "src/Documents/ЗаказКлиента/ObjectModule.bsl",
-   "source": "&После(\"ОбработкаПроведения\")\nПроцедура Расш_ОбработкаПроведения(Отказ, Режим)\n\tДвижения.МойРегистр.Записывать = Истина;\n\t...\nКонецПроцедуры\n"
-} }
-```
-Аннотации: `&Перед("Имя")`, `&После("Имя")`, `&ИзменениеИКонтроль("Имя")`. Сигнатура процедуры **должна 1:1 совпадать с базовой** (включая параметры и их имена).
+Тексты `form-handler`, `md-flags`, `md-orphan`, `dangling-ref` и код `bsl-legacy-` сверены с классификатором по описанию, не по живым снимкам: неожиданную категорию или `unknown` с `blocksDeploy: true` прочитай глазами. После фикса — `check_list_markers` повторно.
 
-**`#Вставка` — препроцессорная директива, НЕ комментарий.** Внутри `&ИзменениеИКонтроль` правки помечаются `#Вставка` / `#КонецВставки` (вставка) и `#Удаление` / `#КонецУдаления` (удаление) — директивами с `#` в начале строки (column 0), **без** `//`. Тело `&ИзменениеИКонтроль` должно содержать **полную копию базового метода** + эти блоки (EDT сверяет с оригиналом).
+## Рецепты верхнего уровня
 
-**Обёртка `#Если` для методов модулей объектов:** методы `&После`/`&Перед`/`&ИзменениеИКонтроль` в `ObjectModule.bsl` адаптированного объекта обязательно обернуть в ТУ ЖЕ препроцессорную обёртку, что и базовый модуль (обычно `#Если Сервер Или ТолстыйКлиентОбычноеПриложение Или ВнешнееСоединение Тогда … #КонецЕсли`; бывает вложенной — напр. `Catalog.Номенклатура`: `#Если НЕ МобильныйАвтономныйСервер Тогда` + вложенный `#Если Сервер…`). Иначе — error «Метод расширения имеет большую видимость». Tool `add_extension_method_override` делает это автоматически — дублирует guard из базового `ObjectModule.bsl`.
-
-Tool сам создаёт файл если его нет, дописывает в конец. Дубль по имени процедуры — auto-merge body (v1.10.5+).
-
-### Форма элемента с группами и таблицей
-```jsonc
-[
-  { "tool": "create_form", "args": { "project": "X", "parentFqn": "Catalog.ТестСправочник", "name": "ФормаЭлемента" } },
-  { "tool": "add_form_group", "args": { "project": "X", "formFqn": "Catalog.ТестСправочник.Form.ФормаЭлемента", "name": "Страницы", "groupType": "Pages" } },
-  { "tool": "add_form_group", "args": { "project": "X", "formFqn": "...", "name": "Реквизиты", "groupType": "Page", "parentPath": "Страницы" } },
-  { "tool": "add_form_field", "args": { "project": "X", "formFqn": "...", "name": "ПолеНаименование", "dataPath": "Объект.Наименование", "parentPath": "Страницы/Реквизиты" } },
-  { "tool": "add_form_table", "args": { "project": "X", "formFqn": "...", "name": "ТЧ", "dataPath": "Объект.Состав", "parentPath": "Страницы/Таблица" } },
-  { "tool": "add_form_field", "args": { "project": "X", "formFqn": "...", "name": "КолНоменклатура", "dataPath": "Объект.Состав.Номенклатура", "parentPath": "Страницы/Таблица/ТЧ" } }
-]
-```
-
-### Обработчик формы + код в Module.bsl
-```jsonc
-[
-  // 1. Tool привязывает имя метода в Form.form И САМ создаёт Module.bsl (если его нет)
-  //    с stub-процедурой: правильная аннотация + стандартная сигнатура по event'у.
-  //    Возвращает stubAdded (boolean). Идемпотентен по имени процедуры.
-  { "tool": "set_form_handler", "args": {
-    "project": "X",
-    "formFqn": "Catalog.X.Form.ФормаЭлемента",
-    "event": "OnCreateAtServer",
-    "handlerName": "ПриСозданииНаСервере" } },
-  // 2. Замени тело stub'а реальным кодом (write_module тоже умеет создавать файлы и папки):
-  { "tool": "write_module", "args": {
-    "project": "X",
-    "path": "src/Catalogs/X/Forms/ФормаЭлемента/Module.bsl",
-    "content": "&НаСервере\nПроцедура ПриСозданииНаСервере(Отказ, СтандартнаяОбработка)\n\tСообщить(\"Привет\");\nКонецПроцедуры\n" } }
-]
-```
-Список событий и аннотаций директивы:
-- `OnCreateAtServer` — `&НаСервере`
-- `OnOpen`, `OnClose` — `&НаКлиенте`
-- `BeforeWrite`, `OnWrite`, `AfterWrite` — `&НаСервере`/`&НаКлиенте` в зависимости
-- `Команда_X_Click` — `&НаКлиенте`
-
-### Регистр сведений с независимой записью
-```jsonc
-[
-  { "tool": "create_md_object", "args": { "project": "X", "kind": "InformationRegister", "name": "МойРС" } },
-  { "tool": "add_attribute", "args": { "project": "X", "fqn": "InformationRegister.МойРС", "name": "Объект", "type": "AnyRef", "role": "Dimension" } },
-  { "tool": "add_attribute", "args": { "project": "X", "fqn": "InformationRegister.МойРС", "name": "ДатаЗаписи", "type": "Date", "role": "Resource" } }
-]
-```
-`writeMode=Independent` и `dataLockControlMode=Managed` ставятся **по умолчанию** при `create_md_object`. Менять `writeMode` потом — через `set_md_property property=writeMode value=Independent/RecorderSubordinate`.
-
-### Регистр накопления с регистраторами
-```jsonc
-[
-  { "tool": "create_md_object", "args": { "project": "X", "kind": "AccumulationRegister", "name": "МойРН" } },
-  { "tool": "add_attribute", "args": { "project": "X", "fqn": "AccumulationRegister.МойРН", "name": "Документ", "type": "DocumentRef.ТестДокумент", "role": "Dimension" } },
-  // составной тип: добавили один, потом расширили
-  { "tool": "set_md_type", "args": { "project": "X", "fqn": "AccumulationRegister.МойРН.Dimension.Документ", "type": ["DocumentRef.ТестДокумент", "DocumentRef.ЗаказКлиента"] } },
-  { "tool": "add_attribute", "args": { "project": "X", "fqn": "AccumulationRegister.МойРН", "name": "Количество", "type": "Number(15,3)", "role": "Resource" } },
-  { "tool": "add_register_recorder", "args": { "project": "X", "register": "AccumulationRegister.МойРН", "document": "Document.ТестДокумент" } },
-  { "tool": "add_register_recorder", "args": { "project": "X", "register": "AccumulationRegister.МойРН", "document": "Document.ЗаказКлиента" } }
-]
-```
-
-### СКД-отчёт
-
-> **Для отчётов на Системе компоновки данных — отдельный скилл [edt-skd](../edt-skd/SKILL.md).**
-> Он содержит доменные паттерны СКД: реальный формат файла схемы `.dcs`, наборы данных
-> (запрос/объект/объединение), роли полей и корректные остатки, ресурсы, вычисляемые поля,
-> параметры периода, связи наборов, структуру настроек `settingsVariant`, условное оформление
-> и программную компоновку из BSL. Ниже — только базовый MCP-рецепт; за паттернами и доводкой
-> схемы иди в `edt-skd`.
+**Правка кода → база → проверка.**
 
 ```jsonc
 [
-  { "tool": "create_md_object", "args": { "project": "X", "kind": "Report", "name": "МойОтчет" } },
-  { "tool": "create_data_composition_schema", "args": { "project": "X", "reportFqn": "Report.МойОтчет" } },
-  // templateName по умолчанию = ОсновнаяСхема
-  { "tool": "add_dcs_data_set_query", "args": {
-    "project": "X", "reportFqn": "Report.МойОтчет", "dataSetName": "DataSet1",
-    "query": "ВЫБРАТЬ ... ИЗ РегистрНакопления.X ГДЕ Период МЕЖДУ &НачалоПериода И &КонецПериода" } },
-  { "tool": "add_dcs_parameter", "args": { "project": "X", "reportFqn": "Report.МойОтчет", "parameterName": "НачалоПериода", "valueType": "Date" } },
-  { "tool": "add_dcs_parameter", "args": { "project": "X", "reportFqn": "Report.МойОтчет", "parameterName": "КонецПериода", "valueType": "Date" } },
-  { "tool": "add_dcs_total_field", "args": { "project": "X", "reportFqn": "Report.МойОтчет", "dataPath": "Сумма", "expression": "Сумма(Сумма)" } }
-]
-```
-**Текст запроса — только по реально существующим данным.** Перед тем как писать `query` в наборе данных СКД, проверь по `.mdo` (через `list_project_files` + Read), что КАЖДАЯ таблица, реквизит, поле ТЧ и стандартный атрибут реально существуют. Не выдумывай реквизиты по аналогии и не предполагай «стандартные» имена. Частые ловушки: `ЭтоГруппа`/`Родитель` есть только у иерархических справочников — у иерархии «только элементы» поля `ЭтоГруппа` НЕТ; имя реквизита-контрагента бывает `Контрагент`/`Партнер`/`Клиент`. **`check_run` ошибки в тексте запроса СКД НЕ ловит** — «Поле не найдено» вылезет только в рантайме 1С при открытии отчёта.
-
-Назначить основную форму отчёта/справочника/документа: `set_md_property property=defaultForm value=Kind.X.Form.Y` (универсальное имя; dispatch по kind на `setDefaultObjectForm` / `setDefaultForm` / `setDefaultRecordForm` / `setDefaultListForm`).
-
-### Внешняя обработка/отчёт + печатная форма (.mxlx)
-
-Внешние обработки/отчёты живут в **отдельном проекте** типа `external-object` (nature `V8ExternalObjectsNature`), привязанном к родительской конфигурации. Объект добавляется **файлово** (у внешних объектов нет Configuration-контейнера, EDT API умеет лишь создавать новый проект с семенем) — это и делает `create_external_object`.
-
-```jsonc
-[
-  // 0. (однократно) создать проект внешних объектов под родительскую конфу
-  { "tool": "create_project", "args": { "name": "ВнешниеОбработки", "type": "external-object", "version": "8.3.27", "parentConfigurationName": "МояКонфигурация" } },
-  // 1. создать саму обработку (или ExternalReport)
-  { "tool": "create_external_object", "args": { "project": "ВнешниеОбработки", "kind": "ExternalDataProcessor", "name": "ДосудебнаяПретензия", "synonym": "Досудебная претензия" } },
-  // 2. сгенерировать макет печатной формы .mxlx (письмо: 2 колонки, параметры, объединения)
-  { "tool": "add_md_template", "args": {
-      "project": "ВнешниеОбработки",
-      "ownerFqn": "ExternalDataProcessor.ДосудебнаяПретензия",
-      "templateName": "ПФ_MXL_ДосудебнаяПретензия",
-      "synonym": "Досудебная претензия",
-      "columns": [720, 224],
-      "rows": [
-        { "cells": [ { "parameter": "ИсходящийНомер" }, { "parameter": "БлокПолучателя" } ] },
-        { "cells": [ { "text": "ДОСУДЕБНАЯ ПРЕТЕНЗИЯ", "span": 2, "bold": true, "align": "center", "wrap": false } ] },
-        { "cells": [ { "parameter": "ТелоПисьма", "span": 2 } ] },
-        { "cells": [ { "text": "С уважением,", "span": 2 } ] }
-      ] } },
-  // 3. ОБЯЗАТЕЛЬНО перед сборкой — проверка (сборка синтаксис не проверяет!)
-  { "tool": "check_list_markers", "args": { "project": "ВнешниеОбработки" } },
-  // 4. собрать .epf штатным экспортом EDT (сам откажется при BSL-ошибках;
-  //    проекту нужна ассоциированная ИБ — associate_infobase)
-  { "tool": "build_external_object", "args": {
-      "project": "ВнешниеОбработки",
-      "fqn": "ExternalDataProcessor.ДосудебнаяПретензия",
-      "outPath": "C:/out/ДосудебнаяПретензия.epf" } }
-]
-```
-
-- **`create_external_object`** пишет `src/ExternalDataProcessors/<Имя>/<Имя>.mdo` (skeleton с `producedTypes/objectType` + `containedObjects`; classId = id MdClass-а: `c3831ec8-d8d5-4f93-8a22-f9bfae07327f` обработка, `e41aff26-25cf-4bb6-b6c1-3f478a75f374` отчёт) и пустой `ObjectModule.bsl`. Логику печати (`СведенияОВнешнейОбработке`, `Печать(...)`) пишешь через `write_module`.
-- **`add_md_template`** генерит `Templates/<Имя>/Template.mxlx` и регистрит `<templates>` в `.mdo`. Ячейка: `text` ИЛИ `parameter`; `span`/`rowSpan` → объединение (`<merge>`); `bold`, `size`, `align` (`left`/`center`/`right`/`justify`), `valign` (`top`/`center`/`bottom`), `wrap`. **Объединение НЕ через `<i>`** — генератор сам пишет `<merge>` (0-based `r`/`c`, `w`=span−1). `ownerFqn` поддерживает не только внешние объекты, но и `DataProcessor.X`/`Report.X`/`Catalog.X`/`Document.X`. `overwrite=false` (default) не трогает существующий макет — ручную доводку вёрстки в редакторе EDT не затрёт.
-- Сумма ширин колонок должна влезать в одну печатную страницу портрета (эмпирически ≈820 ед.; 1060 → тело уходит на 2-ю страницу). В BSL печати ставь `ТабДок.АвтоМасштаб = Истина` (НЕ `РазмерБумаги = ТипРазмераБумаги.A4` — ошибка компиляции).
-- **`import_external_object`** (v1.22.0) заводит **готовый** `.epf`/`.erf` в существующий external-object проект — тем же путём, что мастер «Импорт → Внешние отчёты и обработки» в IDE (`IExternalObjectRestorer` распаковывает файл в Designer-XML, `IImportOperationFactory` импортирует его в исходники EDT). Аргументы: `project*`, `file*`, `overwrite`, `timeoutSeconds`. Версия платформы и базовый проект конфигурации берутся из самого проекта, ИБ для распаковки — из ассоциированного приложения (`associate_infobase` обязателен, ИБ блокируется на время). **Имя объекта определяется содержимым файла, а не его именем**: `АРМ_150626.epf` даёт `ExternalDataProcessor.АРМ` — переименовать потом можно через `rename_md_object`. Существующий объект с тем же именем не перезаписывается, пока не передан `overwrite=true`.
-- **`build_external_object`** собирает `.epf`/`.erf` **штатным экспорт-сервисом EDT** (`IExternalObjectDumper` — тот же, что за «Export» в IDE), без 1cv8 DESIGNER и служебной ИБ. Аргументы: `project*`, `fqn*`, `outPath*`, `timeoutSeconds`. ИБ, учётка и версия платформы берутся из **приложения, ассоциированного с проектом** (`associate_infobase` обязателен); на время сборки ИБ блокируется. Precheck скоупится на каталог целевой обработки — BSL-блокеры соседних обработок того же проекта сборке не мешают. Первое обращение к ИБ в свежем сеансе EDT может дать транзиентный «Infobase … is already connected» — инструмент сам ретраит один раз с паузой 1 с.
-- **⚠ Сборка `.epf` синтаксис НЕ проверяет** — ни экспорт EDT, ни ручной пайплайн (1cedtcli/1cv8) не компилируют модуль, битый BSL молча уедет в файл. Поэтому `build_external_object` **сам отказывается собирать**, пока у целевой обработки есть BSL-ошибки компиляции (те же маркеры, что у `check_list_markers`). Если собираешь внешним пайплайном — `check_list_markers` ДО сборки обязателен, это единственный барьер.
-- «Деплой» к внешним объектам не применяется: валидация — `check_list_markers` (blocker:0/critical:0), затем `build_external_object`. Если всё же собираешь ручным пайплайном вне EDT: кириллические пути для 1cedtcli лечатся junction'ом.
-
-### Subsystem (командный интерфейс)
-```jsonc
-[
-  { "tool": "create_md_object", "args": { "project": "X", "kind": "Subsystem", "name": "МояПодсистема" } },
-  { "tool": "add_subsystem_content", "args": { "project": "X", "subsystemFqn": "Subsystem.МояПодсистема", "contentFqn": "Catalog.ТестСправочник" } },
-  { "tool": "add_subsystem_content", "args": { "project": "X", "subsystemFqn": "Subsystem.МояПодсистема", "contentFqn": "Document.ТестДокумент" } }
-]
-```
-Для вложенной подсистемы `subsystemFqn`: `Subsystem.Родитель.Subsystem.Дочерняя` (полный nested FQN).
-
-### Проверка качества + деплой
-```jsonc
-[
+  { "tool": "write_module", "args": { "project": "X", "path": "src/CommonModules/М/Module.bsl", "content": "..." } },
+  // модель EDT подхватывает правку ~4 с и дольше: маркеры сразу после записи старые
   { "tool": "check_run", "args": { "project": "X", "waitSeconds": 300 } },
-  { "tool": "check_list_markers", "args": { "project": "X" } }
-]
-```
-В `summary`: `{ blocker, critical, major, minor, trivial }`. **Деплоим только при blocker=0 и critical=0**. `major` SSL-стиля (см. ниже) — игнор.
-
-**Категоризация маркеров:**
-- **BLOCKER** (фикс обязательно): `BslEditor` + сообщения про синтаксис/компиляцию («Ожидается имя переменной», «Ожидается выражение», «Встроенная функция…», «Данный модуль может содержать только процедуры и функции»), любые `summary.blocker`/`critical`.
-- **WARN** (пропускаем): SSL-стиль («Описание Экспорт-функции должно содержать блок Возвращаемое значение», «Метод доступен НаКлиенте», «Метод необходимо разместить в одной из верхнеуровневых областей: ОписаниеПеременных…»), security guidelines, deprecation, Web-mismatch, `MdValidationChecker` про флаги модуля.
-
-После фикса BLOCKER'ов — `check_list_markers` повторно, далее `associate_infobase` + `deploy_project`
-(проекту расширения ассоциация не нужна и не удастся: в EDT 2026.1 он следует за базой
-родительской конфигурации — `deploy_project` с явным `infobase`).
-
-### Запуск клиента и тестов
-
-Если в EDT уже есть настроенная конфигурация запуска — предпочитай `run_launch_configuration`
-(1.21.0): она запускает тем же кодом, что кнопка в IDE, с учёткой/типом клиента/версией
-платформы из самой конфигурации, и не страдает от расхождений ручной командной строки 1cv8
-(кодировка кириллического логина, версия ИБ в свойствах и т.п.).
-
-```jsonc
-[
-  { "tool": "list_launch_configurations", "args": {} },
-  { "tool": "run_launch_configuration", "args": { "name": "Upiter Тонкий клиент", "mode": "run" } },
+  { "tool": "check_list_markers", "args": { "project": "X" } },
+  { "tool": "deploy_project", "args": { "project": "X", "infobase": "МояИБ", "timeoutSeconds": 600 } },
+  // deployed:true не доказательство: запусти новый код
+  { "tool": "run_test_method", "args": { "project": "X", "infobase": "МояИБ", "moduleFqn": "CommonModule.МоиТесты", "methodName": "Тест_Сценарий1", "launchConfiguration": "Тестовый клиент" } }
 ]
 ```
 
-`run_client` — низкоуровневый вариант, когда конфигурации запуска нет:
+**Новое расширение, от нуля до теста.**
 
-```jsonc
-[
-  { "tool": "associate_infobase", "args": { "project": "X", "infobase": "МояИБ", "setDefault": true } },
-  { "tool": "deploy_project", "args": { "project": "X", "infobase": "МояИБ", "force": true, "timeoutSeconds": 600 } },
-  { "tool": "run_client", "args": { "infobase": "МояИБ", "clientType": "thin" } },
-  // тесты xUnitFor1C:
-  { "tool": "install_test_runner", "args": { "project": "X" } },
-  { "tool": "create_test_module", "args": { "project": "X", "name": "МоиТесты", "language": "ru" } },
-  { "tool": "add_test_method", "args": { "project": "X", "moduleFqn": "CommonModule.МоиТесты", "methodName": "Сценарий1", "body": "..." } },
-  // user/password — если в ИБ есть пользователи (без них 1cv8 виснет на диалоге логина до таймаута)
-  { "tool": "run_test_method", "args": { "project": "X", "infobase": "МояИБ", "moduleFqn": "CommonModule.МоиТесты", "methodName": "Тест_Сценарий1", "user": "Админ", "password": "..." } }
-]
-```
+1. `create_project` с `type: "extension"`, `parentConfigurationName`, `namePrefix`. Базу не связывать: расширение следует за родителем.
+2. `borrow_md_object`, `borrow_form`, `borrow_form_pictures`, `add_extension_method_override`: [forms-borrow.md](references/forms-borrow.md). Новые объекты: [metadata.md](references/metadata.md).
+3. `install_test_runner`, `create_test_module`, `add_test_method`: [tests-runner.md](references/tests-runner.md).
+4. Маркеры, `deploy_project` с явным `infobase`, правило 2 про флаги, `run_test_method`.
 
-### База из .dt, расширения из .cfe, проект из базы (фоновые задания, 1.24.0)
+**Длинные инструменты** (`create_infobase_from_dt`, `restore_infobase_from_dt`, `update_extensions_from_cfe`, `update_project_from_infobase`) отвечают `jobId`; итог — `get_job_status` с `waitSeconds: 240`, пока `status = RUNNING`. `deploy_project`, `open_project`, `close_project` — тоже задания, но ждут итога `waitSeconds` (по умолчанию 45): нет `deployed` или `open` в ответе, значит пришёл `jobId` и надо опрашивать. Занятая база отказывает через 10 с (`get_infobase_lock`), отмена — `cancel_job`. Не вызывай `deploy_project` после загрузки `.dt`/`.cfe`: он затрёт загруженное содержимым проекта ([infobase-sync.md](references/infobase-sync.md)).
 
-Длинные инструменты отвечают `jobId` сразу; итог — `get_job_status` с `waitSeconds: 240`,
-повторять, пока `status = RUNNING`. Задания живут в памяти инстанции EDT: после её
-перезапуска `get_job_status` ответит «не найдено».
+## Совместимость версий
 
-```jsonc
-[
-  // 1. Новый проект конфигурации создан в EDT руками → новая база из .dt (выгрузка реальной
-  //    конфигурации, а не пустой базы).
-  //    SERVER: dbName (по умолчанию = ref) — только НОВАЯ БД. Защита: если такая БД в СУБД уже
-  //    есть, 1С подключает к ней новую базу — задание остановится сразу после создания, до
-  //    загрузки .dt; удалить регистрацию в кластере (rac infobase drop БЕЗ --drop-database)
-  //    и повторить с новым dbName.
-  { "tool": "create_infobase_from_dt", "args": { "project": "Demo", "dtFile": "E:/dumps/demo.dt",
-      "type": "SERVER", "dbUser": "postgres", "dbPassword": "...", "user": "Администратор", "password": "..." } },
-  { "tool": "get_job_status", "args": { "jobId": "j1a2b3c4d", "waitSeconds": 240 } },
-  // 2. Расширения из .cfe в связанную базу и в проекты расширений:
-  { "tool": "update_extensions_from_cfe", "args": { "project": "Demo",
-      "extensions": [ { "file": "E:/ext/Demo_Склад.cfe" }, { "file": "E:/ext/x.cfe", "name": "Demo_Логистика" } ] } },
-  // 3. Перезаливка связанной базы из .dt (ТОЛЬКО по явной просьбе пользователя):
-  { "tool": "restore_infobase_from_dt", "args": { "project": "Demo", "dtFile": "E:/dumps/demo.dt",
-      "backupTo": "E:/dumps/demo-before.dt" } },
-  // Примитив: проект ← база. Новый проект, ещё не синхронизирован с базой — без флага откажет:
-  { "tool": "update_project_from_infobase", "args": { "project": "UHKA", "discardProjectChanges": true } }
-]
-```
+Проверьте `serverInfo.version` в ответе `initialize`. Настроенный профиль EDT можно передать в `run_tests` и `run_test_method` как `launchConfiguration`. Учётную запись и тип клиента задаёт профиль. При отдельной установке навыка сверяйте параметры с реестром инструментов подключённой версии.
 
-- Проект **заменяется версией из базы**. Инструмент откажет, если в проекте есть правки,
-  не залитые в базу, **или** у EDT нет состояния синхронизации проекта с этой базой (новый,
-  ни разу не синхронизированный проект). Новый или пустой проект —
-  `discardProjectChanges: true`: это **полная замена** — из базы выгружается вся конфигурация,
-  файлы, которых в базе нет, удаляются из проекта (и локальные правки теряются, даже если сама база
-  не менялась; если EDT всё же ответит «изменений нет», результат скажет, что проект не заменён —
-  см. ниже). Выгрузка всей конфигурации на большой базе — десятки минут: флаг — для нового
-  проекта или чтобы отбросить правки, не «на всякий случай». `deploy_project` — только если в проекте есть нужные
-  правки: он **заменяет конфигурацию базы содержимым проекта**, и пустой или только что
-  созданный проект затрёт базу.
-- Отказ может прийти и из задания (`FAILED` в `get_job_status` с тем же текстом): свежую правку
-  (`write_module`, сохранение в IDE) EDT видит только после того, как её модель обработает
-  изменение (~4 с и дольше, пока правки идут), поэтому без `discardProjectChanges` задание
-  проверяет проекты заново, дождавшись модели, — сразу после `wait-edt-checks`, до загрузки
-  `.dt`/`.cfe` (шаг `check-projects`), и ещё раз — прямо перед забором изменений базы. Проект не тронут.
-  У `update_project_from_infobase`: правки нужны — залейте их (`deploy_project`), не нужны — повторите с флагом.
-- **Отказ до загрузки** у `restore_infobase_from_dt` и `update_extensions_from_cfe` (текст «загрузка … заменит
-  …, а затем и проекты — версией из базы…»; при вызове и в шаге `check-projects`): **`deploy_project` здесь не
-  поможет** — задание загрузит `.dt`/`.cfe` поверх залитого, а затем заменит и проект версией из базы, правки
-  потеряются. Нужные правки сохраните отдельно (git; для `.dt` ещё `backupTo` — сохранить и текущую базу),
-  затем повторите с `discardProjectChanges: true`.
-- **После загрузки — любой исход обновления проекта** (`restore_infobase_from_dt`,
-  `update_extensions_from_cfe`): отказ, сбой («…уже загружен(о) в базу…, но проект … из базы не обновлён…») или
-  предупреждение («…не вызывайте сейчас deploy_project…»). База УЖЕ загружена, проект прежний или обновлён не
-  полностью. Здесь **не вызывайте `deploy_project`** — он заменит только что загруженную конфигурацию содержимым
-  проекта. Нужные правки сохраните отдельно (git), затем `update_project_from_infobase` с
-  `discardProjectChanges: true`. Не обновился проект конфигурации — его проекты расширений задание тоже не
-  обновляло (текст их называет).
-- `name` у `.cfe` (`update_extensions_from_cfe`) — имя, под которым расширение загружается в базу (по
-  умолчанию — имя файла без `.cfe`); должно совпадать с собственным именем расширения внутри `.cfe`. Иначе
-  применение может упасть «Расширение с таким именем уже существует!», а загруженное, но не применённое
-  расширение останется в конфигурации базы — результат подскажет: удалите его в конфигураторе или загрузите
-  `.cfe` под собственным именем расширения.
-- **Проекты расширений с базой не связываются.** EDT 2026.1 связывает базу только с проектом
-  конфигурации, а проект расширения следует за ней: `associate_infobase` для проекта
-  расширения не вызывать (откажет «already associated with project …»).
-  `update_project_from_infobase` на проекте расширения без `infobase` берёт базу
-  родительской конфигурации. Проект расширения, связанный только с другой базой, сценарии
-  не трогают (`restore_infobase_from_dt` — `extensionProjectsOfOtherInfobases`,
-  `update_extensions_from_cfe` — `WARNING` с причиной).
-- Для расширения без проекта в workspace результат скажет: расширение в базу уже загружено;
-  создать пустой проект расширения с этим именем (`create_project type=extension,
-  parentConfigurationName=<проект конфигурации>`) и выполнить для него
-  `update_project_from_infobase` с `discardProjectChanges: true` — база берётся у
-  родительской конфигурации, а пустой проект с ней ещё не синхронизирован.
-- Объекты, удалённые в базе, удаляются и из проекта. `NO_CHANGES` без замены содержимого —
-  если база совпадает с последним синхронизированным состоянием (например, загружен тот же
-  `.dt`); результат тогда предупреждает, если в проекте остались расхождения.
-- У EDT две быстрые проверки «база не менялась», и обе отвечают `NO_CHANGES`, не сравнивая
-  конфигурацию: после каждого обновления соединение EDT с базой не спрашивает базу вовсе, пока открыт
-  сеанс агента конфигуратора, а идентификатор поколения данных базы не меняет загрузка `.dt`/`.cfe`.
-  Поэтому перед каждым обновлением инструменты закрывают сеанс агента на базе (EDT откроет его сама —
-  около 20 с на каждое открытие даже на маленькой базе; в `restore_infobase_from_dt` и
-  `update_extensions_from_cfe` — на каждый обновляемый проект) и сбрасывают идентификатор (внутренний API
-  EDT). Не вышло — при `NO_CHANGES` в результате предупреждение «…по быстрой проверке… проверьте проект»:
-  сравните проект с базой сами. С `discardProjectChanges: true` ответ `NO_CHANGES` — аномалия: результат
-  прямо скажет, что проект **не заменён**, и почему; `deploy_project` тогда не вызывайте (он зальёт ту самую
-  правку, которую вы хотели отбросить). Записанное состояние синхронизации пары (`ConfigDumpInfo`) для полной
-  замены не удаляется, а откладывается и после забора возвращается, если полной замены не было: результат
-  скажет «записанное состояние синхронизации проекта с базой прежнее» — обновление можно просто повторить.
-  Только если вернуть его не удалось, результат скажет, что EDT считает проект ни разу не синхронизированным, —
-  тогда перезапустите EDT и повторите с флагом (повтор без перезапуска может попасть в то же состояние). Если
-  полная замена сорвалась, а изменения базы всё же забраны, результат скажет «полная замена не выполнена…»:
-  объекты, которых изменения базы не коснулись, остались как были.
-- Сразу после запуска EDT или открытия (создания) проекта EDT сама фоново проверяет состояние
-  синхронизации проектов с базами («Обновление состояния синхронизации проекта»). Все четыре инструмента
-  первым шагом задания (`wait-edt-checks`) ждут окончания этих проверок (до 10 мин), а перед закрытием
-  сеанса агента, сбросом и отметкой — окончания чужой синхронизации базы (до 2 мин): иначе наш шаг рвёт
-  агент EDT и срывает отметку. Не дождались — задание падает с «…ещё проверяет состояние… повторите позже;
-  ничего не тронуто»: просто повторите позже. Не удалось даже спросить EDT, идёт ли синхронизация базы, —
-  считается, что идёт: сеанс агента не закрывается, сброс и отметка не делаются, причина — в результате.
-- `update_project_from_infobase` — только для проектов конфигурации и расширений: проект внешних отчётов
-  и обработок он не принимает (EDT хранит его состояние у родительской конфигурации).
-- После обновления проект отмечается совпадающим с базой (сама EDT, и в IDE тоже, считает
-  подтянутое «незалитым» до следующей заливки) — если перезагрузка была полной или проект
-  совпадал с базой до обновления. Инкрементальное обновление проекта, который EDT считала
-  несинхронизированным (полная замена сорвалась, или после загрузки `.dt`/`.cfe` EDT передала изменения
-  своей стороны), не отмечается: `verify-project` — `WARNING`, объекты, которых обновление не коснулось,
-  остались как были. После загрузки или с `discardProjectChanges` **не вызывайте `deploy_project`**: нужные
-  правки сохраните отдельно (git), затем `update_project_from_infobase` с `discardProjectChanges: true`.
-- **Окно «Конфигурация информационной базы … не синхронизирована с проектом …» при запуске клиента** —
-  сначала `get_infobase_sync_state project=<конфигурация>` (только чтение): итог у самой EDT
-  (`applicationUpdateState`, `launchDialogExpected`) и виновные проекты — конфигурация и каждое расширение
-  (`NOT_EQUAL` + `projectDirty: true` — файлы разошлись со снимком синхронизации; `connected: false` — проект не
-  подключён к базе). `details: true` — какие именно файлы: против снимка в памяти EDT и на диске
-  (`disk.sameAsMemory: false` — окно появится после перезапуска EDT). Кнопку «Обновить и запустить» в окне не
-  жать — она зальёт проект в базу.
-- **Не редактируйте проект, пока задание не завершилось** (`SUCCEEDED`/`FAILED` в
-  `get_job_status`; `write_module`, правки в IDE, другие инструменты). Без `discardProjectChanges` правку,
-  сделанную до забора изменений базы (в том числе пока ждали чужую синхронизацию и закрывали сеанс агента),
-  ловит повторная проверка прямо перед забором — отказ, проект не тронут. Правку объекта, которого
-  обновление не касалось, инструмент ловит и позже и тогда проект не отмечает («во время обновления в
-  проекте изменились объекты, которых обновление не касалось: …»). Но правка файла, который
-  записало само обновление, сделанная после этой проверки, считается его собственной всё время от забора до
-  отметки (копирование, постобработка EDT и импорт в модель; при полной перезагрузке это каждый файл
-  конфигурации и может длиться минуты) — такая правка перезапишется или запишется синхронизированной и не
-  зальётся в базу.
-- Ожидание модели EDT (до и после обновления, в шаге `check-projects` — по каждому проекту)
-  отменой задания не прерывается, EDT ограничивает его 15 минутами: задание может закончиться
-  позже `timeoutMinutes` — на единицы, в худшем случае десятки минут.
-- `.dt` для сценария 1 — выгрузка базы с реальной конфигурацией: у базы с пустой
-  конфигурацией по умолчанию EDT не сохраняет состояние синхронизации, и `verify-project`
-  останется `WARNING`.
-- Перед загрузкой `.dt` флаг ПДн базы снова `true` (по имени и по UUID базы) — снимать
-  `set_infobase_pii_flag` только для баз без реальных данных.
-- Клиентские сеансы базы мешают загрузке `.dt`/`.cfe` — перед запуском `list_running_clients includeForeign: true`.
-
-## Известное ограничение
-
-**Extension attributes на adopted Document + form binding** — EDT-редактор формы подсвечивает «Объект.X 2 сегмент ссылается на неизвестный объект» для new attributes на adopted Document, выведенных на форму. `deploy` зелёный, расширение работает в runtime. Workaround: использовать собственный Document расширения (а не adopted) для new attributes с form binding'ом.
+В 1.38 `run_launch_configuration` проверяет внешние изменения в каталогах `src` конфигурации и расширений даже при состоянии `UPDATED`. Если изменение нужно развернуть, проверьте маркеры, разверните его в выбранную базу и дождитесь `UPDATED`. Для проверки запуска получите итог фонового задания и убедитесь, что `launched=true`.
 
 ## Smoke harness
 
-Минимальный JS-клиент для прогона серии tool-вызовов без Claude-клиента, endpoints,
-использование и грабли (PowerShell + кавычки, node v24 + `family: 4`) —
-**[references/smoke-harness.md](references/smoke-harness.md)**.
-
-## Грабли BSL/1С из боевых задач
-
-Полный список проверенных ловушек — **[references/1c-gotchas.md](references/1c-gotchas.md)**: зарезервированные слова (`И`, `Знач`), отсутствующие матфункции (Abs/Знак), цепочки от конструктора, `&ИзменениеИКонтроль` (запрет любых правок в теле), XDTO-порядок узлов Form.form, `\b` vs кириллица в regex, вёрстка `.mxlx`/`merge`, АвтоМасштаб/МасштабПечати, headless .epf (защита от опасных действий, `-RedirectStandardError`), операционка xUnit/MCP-сессий. Читать перед написанием BSL и ручной правкой `.mdo`/`.form`/`.mxlx`.
-
-## Доводка объектов до стандартов 1С
-
-MCP-инструменты создают **минимальные** объекты — для чистого прохода `check_run` их
-`.mdo`/`.bsl` приходится дополнять вручную: обёртки `#Если`, области `#Область`, устаревшие
-методы, представления и `Комментарий` у документов, привилегированный режим проведения,
-права ролей (`setForNewObjects`), вёрстка `.mxlx`, рассинхрон модели EDT.
-Всё это — **[references/1c-standards.md](references/1c-standards.md)**.
-
-## Главные правила работы
-
-1. **ОСНОВНУЮ КОНФИГУРАЦИЮ РАБОЧИХ БАЗ НИКОГДА НЕ МЕНЯЕМ** — любую клиентскую/продуктивную конфигурацию. Любой код, объекты, тест-раннеры, диагностика — ТОЛЬКО через расширение (extension-проект с `parentConfigurationName`) или внешнюю обработку (external-object). `install_test_runner`/`create_test_module`/`create_md_object`/`write_module` в проект-конфигурацию — запрещены; `deploy_project` проекта-конфигурации — запрещён без явного разрешения пользователя. Причина: конфигурации на замке поддержки — инкрементальная загрузка падает («редактирование объекта метаданных Configuration запрещено»), EDT молча переходит на ПОЛНУЮ загрузку (десятки минут–часы) и снимает базу с поддержки.
-2. **Новое расширение → предупреди пользователя снять «Защиту от опасных действий».** При первом запуске/подключении свежего расширения платформа 1С блокирует его защитой от опасных действий (интерактивный вопрос в клиенте / отказ загрузки). Headless-запуски (тест-раннер, run_client) при этом молча виснут или падают. Перед первым запуском после `deploy_project` нового extension-проекта попроси пользователя снять защиту (Конфигуратор → расширения → снять флаг «Защита от опасных действий», или через профиль безопасности), и только после его подтверждения продолжай.
-3. **Перед `deploy_project`** — обязательно `check_list_markers`, фиксь только BLOCKER (см. категоризацию выше).
-4. **После любой мутации** через MCP — на критичных шагах ориентируйся на содержимое `.mdo` на диске: BM-модель обновляется асинхронно, дисковая запись — синхронная и достоверная.
-5. **EDT BM async**: после `create_project`/`open_project` сразу `list_md_objects` может вернуть `namespace inactive`. Опрашивай с интервалом 5-10s до 90 секунд.
-6. **1cv8 процессы**: deploy запускает 1cv8 DESIGNER который захватывает infobase. Между двумя deploys убедись что предыдущий 1cv8 завершён (`Get-Process 1cv8 | Stop-Process -Force`). Авторизуй убийство процессов у пользователя заранее.
-7. **Кодировка**: EDT-файлы (`.mdo`, `.bsl`, `.form`) **только UTF-8 без BOM**. В PowerShell `Set-Content -Encoding utf8` пишет **с BOM** и double-encoding'ом, кириллица превращается в `Р`-иероглифы. Используй `[System.IO.File]::WriteAllText(path, content, [System.Text.UTF8Encoding]::new($false))` или MCP-`write_module`.
-8. **CRLF vs LF**: `.env`, `.bsl` пиши с LF. На Windows `Set-Content` без `-NoNewline` ставит CRLF, что иногда ломает парсеры.
-9. **Расширение метода (override)** — сигнатура процедуры **1:1** с базовой (имена параметров тоже). Иначе валидатор EDT отвергнет.
-10. **Объекты регистра**: для AccumulationRegister/InformationRegister `add_attribute` обязательно указать `role: "Dimension"` или `role: "Resource"`. Без role — создастся `Attribute`, что для регистра бессмысленно.
-11. **Inactive после кражи 1cv8**: если 1cv8 DESIGNER крашится посредине, EDT BM остаётся в неконсистентном состоянии. Помогает `close_project` + `open_project` + опрос BM.
-12. **Расположение конфы** — для extension `parentConfigurationName` обязателен (имя родительской конфигурации). Если родителя не указать — extension не привяжется и deploy будет жаловаться на UUID-маппинг.
-13. **Текст запроса — только по фактическим метаданным.** Перед написанием любого запроса (наборы данных СКД, `add_dcs_data_set_query`, `set_dcs_query_text`, запросы в BSL) сверь по `.mdo`, что все таблицы, реквизиты и поля ТЧ существуют — НЕ выдумывай реквизиты «по аналогии» и не угадывай «стандартные» имена. `check_run` ошибки запроса СКД не ловит — «Поле не найдено» всплывёт только в рантайме 1С.
-14. **`restore_infobase_from_dt` уничтожает данные базы.** Запускать только по явной просьбе пользователя; для рабочих баз и их копий, где данные нужны, — с `backupTo`.
-
-## Что НЕ работает / не покрыто (по состоянию на v1.23.0)
-
-Сверено с кодом main v1.23.0 (2026-08-18). Часть граблей прошлых редакций **закрыта** — см. «Починено в v1.18.0–v1.22.0» ниже, не воспроизводи старые workaround'ы. Оставшиеся пункты — ограничения платформы 1С/EDT, кодом плагина не закрываются.
-
-### Актуальные ограничения (платформа 1С / EDT)
-
-- **Сборка `.epf` синтаксис НЕ проверяет** (ограничение платформы: ни штатный экспорт EDT, ни `1cedtcli export`, ни `1cv8 DESIGNER` не компилируют BSL — битый модуль молча уедет в файл). Инструмент `build_external_object` поэтому **сам отбивает сборку при BSL-ошибках** (те же маркеры, что у `check_list_markers`), но если собираешь внешним пайплайном — `check_list_markers` ДО сборки обязателен, это единственный барьер.
-- **`check_run` НЕ ловит ошибки в тексте запроса СКД** (EDT не валидирует запросы внутри `.dcs`) — «Поле не найдено» вылезет только в рантайме 1С при открытии отчёта. Сверяй запрос по `.mdo` руками (правило 13).
-- **Фоновую EDT-синхронизацию нельзя отменить.** `deploy_project` по `timeoutSeconds` честно возвращает ошибку и освобождает executor, но сам EDT-пайплайн не обязан реагировать на cancel — «грязная» BM-сериализация может продолжать держать 1cv8 в фоне. Если после timeout-ошибки следующий deploy странный — кильни 1cv8 и повтори.
-- **`debug_client` + breakpoints** — рабочая цепочка, но требует тёплый infobase (deploy успешен, конфа актуальна). Если не получается attach — проверь `deploy_project` сначала. Серверные точки останова этой сессией не перехватываются (см. references/1c-standards.md).
-- **Extension attributes на adopted Document + form binding** — баг редактора EDT, см. «Известное ограничение» выше.
-- **`CommonForm` и `CommonPicture` не создаются с нуля** — им нужны сопутствующие артефакты (`Form.form`, файл картинки), которые `create_md_object` не создаёт; доступны для чтения и `borrow_md_object`.
-
-### Починено в v1.18.0–v1.22.0 — старые workaround'ы больше не нужны
-
-- **Импорт готового `.epf`/`.erf` в проект (v1.22.0):** `import_external_object` — раньше файл
-  заводился в EDT только руками через мастер импорта в IDE. Теперь цикл «взять существующую
-  обработку → править исходники в EDT → `build_external_object`» замыкается без GUI.
-- **Запуск клиента через launch-конфигурации EDT (v1.21.0):** `list_launch_configurations` +
-  `run_launch_configuration` — запуск тем же кодом, что кнопка run/debug в IDE (учётка, тип
-  клиента, версия платформы из конфигурации). Закрывает класс проблем «headless 1cv8 не
-  принимает учётку, которая работает из EDT» и «run_client не находит установку по версии
-  из свойств ИБ».
-
-- **`create_md_object` создаёт все data-kinds (v1.20.0, донастройка — v1.20.1):** `Task`, `BusinessProcess`, `ChartOfAccounts`, `ChartOfCalculationTypes`, `ChartOfCharacteristicTypes`, `ExchangePlan`, `DocumentJournal` больше не отбиваются. Донастройка после создания: бизнес-процессу задай задачу (`set_md_property property=task value=Task.X` — иначе error «Не выбрана задача»), журналу — регистрируемые документы (`add_register_recorder register=DocumentJournal.X document=Document.Y` — иначе error «не заданы регистрируемые документы»); `ExchangePlan` получает `thisNode` автоматически.
-- **`anyOf`/`oneOf` публикуются в схемах (v1.20.0):** «ровно один из `name`/`uuid`/`logDir`» у `query_event_log`/`get_event_log_path` теперь виден клиенту в `inputSchema`, не только словами в description.
-- **`run_tests`/`run_test_method` без раннера падают сразу с подсказкой (v1.20.0)** — раньше висели до таймаута; `install_test_runner` по-прежнему обязателен, но забыть его теперь дёшево.
-- **Раннер привязан к своему проекту (v1.26.0):** тест выполняет только раннер проекта из вызова, даже если в базе раннеры стоят в нескольких расширениях (раньше тест шёл в каждом — вдвое дольше, побочные эффекты дважды). Раннеры, поставленные до 1.26.0, этого не умеют: повторный `install_test_runner` (ответ `updatedModules`) + `deploy_project` в КАЖДОМ проекте с раннером.
-- **`run_tests` по модулю и по всем модулям работает (v1.26.0):** состав — по исходникам проекта (регистрации `ЮнитТесты.ДобавитьТест` в `ИсполняемыеСценарии`, без них — экспортные `Тест_*` без параметров); модули «…Клиент» — только `run_test_method`; пустой набор — отказ сразу.
-- **`add_form_button` для общей команды (v1.26.0):** `commandName: "CommonCommand.X"` пишется как есть; командная панель — в `parentPath` по имени (`ФормаКоманднаяПанель`, `Группа/Список/СписокКоманднаяПанель`); тип кнопки — по месту (`buttonType` в ответе).
-- **`create_project type=extension` (v1.26.0):** режим совместимости расширения не выше режима родительской конфигурации — запрос 8.5.1 к конфигурации 8.3.27 даёт 8.3.27 с `warning`.
-- **`run_test_method` больше не висит до таймаута (v1.26.0):** результат записан, а клиент держит модальное окно — через 30 с клиент закрывается принудительно, ответ — результат с `warning`; необработанная ошибка сеанса прогона в журнале регистрации (модуль не компилируется в рантайме) — через 30 с отказ с текстом ошибки (модуль, строка). Принудительно закрытый клиент держит лицензию до засыпания сеанса (~20 мин) — в тестах не оставляй модальных окон.
-
-- **`deploy_project` на EDT 2026.x** (был `ClassCastException: InfobaseConflictResolutionResult cannot be cast to InfobaseConflictResolution`) — **починен**. Обход через `1cedtcli export` + `1cv8 DESIGNER /LoadCfg` больше не требуется.
-- **`deploy_project` на EDT 2023.x** падал `NoSuchMethodError` на `isConnected` — **починен** (рефлексия + фолбэк). ⚠ Live-smoke на 2023.x не проводился: ожидается, но не проверено.
-- **Табличные части читаются**: `list_attributes` / `get_md_object` возвращают ключ `tabularSections`.
-- **Перечисления читаются и пополняются**: ключ `values` в `list_attributes` / `get_md_object` + инструмент `add_enum_value`.
-- **Сборка `.epf` инструментом есть** — `build_external_object` (с обязательным precheck). С v1.19.0 — на штатном экспорт-сервисе EDT (`IExternalObjectDumper`): параметры `serviceInfobase`/`platformVersion` **удалены из схемы**, служебная ИБ и 1cv8 DESIGNER не нужны; нужна ассоциация проекта с ИБ (`associate_infobase`). С v1.19.1 precheck скоупится на целевую обработку; с v1.19.2 — авто-ретрай транзиентного «already connected».
-- **`run_tests`/`run_test_method` принимают `user`/`password`** (`/N /P` для 1cv8) — запуск на ИБ с пользователями работает (подтверждено live).
-- **`create_project type=configuration` работает** — создаёт скелет с `Configuration.mdo`; `get_project` видит тип, `create_md_object` не падает «namespace may not be null» (починено в v1.19.0).
-- **`check_list_markers path`** стал настоящим фильтром, DTO несёт реальный путь маркера.
-- **`query_event_log order=date_desc`** больше не возвращает самые старые записи; добавлен ключ `partial` для недочитанного хвоста активной `.lgp`.
-- **`run_tests`**: честный таймаут (`killed` в результате), executor больше не клинит.
-- **`list_md_objects`** работает на external-object проектах и знает все 19 borrow-kind'ов.
+Минимальный JS-клиент для прогона серии tool-вызовов без Claude-клиента, endpoints, использование и грабли (PowerShell + кавычки, node v24 + `family: 4`): [references/smoke-harness.md](references/smoke-harness.md).
 
 ## Памятки
 
 - Проект, в котором ты сейчас работаешь: смотри `list_projects` + `get_project name=X` (поле `exists`, `open`).
 - Infobase: `list_infobases` + `get_infobase`. Имя — то, что в EDT-IDE в `Window → 1C:Enterprise → Infobases`.
-- Token rotation: `Window → Preferences → EDT MCP → Regenerate token` — после ротации старый перестаёт работать, нужно обновить файл.
+- Token rotation: `Window → Preferences → EDT MCP → Regenerate token` — после ротации старый перестаёт работать, обновите значение в хранилище клиента.
 - Прод-сервер пишет токен в Equinox secure prefs, не в открытом виде; забирать **только** через preference page.

@@ -1,7 +1,11 @@
 package ru.fedukhin.edt.mcp.tools.testrun;
 
 import com._1c.g5.v8.dt.platform.services.model.InfobaseReference;
+import com._1c.g5.v8.dt.core.platform.IV8ProjectManager;
 import jakarta.inject.Inject;
+import ru.fedukhin.edt.mcp.core.api.ToolProperty;
+import ru.fedukhin.edt.mcp.tools.infobase.internal.BranchContext;
+import ru.fedukhin.edt.mcp.tools.infobase.internal.InfobaseGuard;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -14,50 +18,60 @@ import ru.fedukhin.edt.mcp.core.api.ToolException;
 import ru.fedukhin.edt.mcp.tools.infobase.CreateInfobaseTool;
 import ru.fedukhin.edt.mcp.tools.infobase.internal.InfobaseRegistry;
 import ru.fedukhin.edt.mcp.tools.infobase.internal.RuntimeCli;
-import ru.fedukhin.edt.mcp.tools.testrun.internal.SessionErrorProbe;
 import ru.fedukhin.edt.mcp.tools.testrun.internal.TestCatalog;
 import ru.fedukhin.edt.mcp.tools.testrun.internal.TestResult;
 import ru.fedukhin.edt.mcp.tools.testrun.internal.TestRunResult;
 import ru.fedukhin.edt.mcp.tools.testrun.internal.TestRunnerInstaller;
 import ru.fedukhin.edt.mcp.tools.testrun.internal.TestRunnerLauncher;
+import ru.fedukhin.edt.mcp.tools.testrun.internal.TestRunExecution;
+import ru.fedukhin.edt.mcp.tools.testrun.internal.TestExtensionMode;
+import ru.fedukhin.edt.mcp.tools.infobase.internal.InfobaseJobs;
 import ru.fedukhin.edt.mcp.tools.testrun.internal.TestSelectorEncoder;
 
 public class RunTestsTool implements IMcpTool {
 
+    @Override public boolean destructive() { return true; }
+
     /** Общая часть описания run_tests и run_test_method. */
-    static final String RUN_BEHAVIOUR = "Only this project's runner executes the tests, even if "
-        + "other extensions of the infobase have runners too (runners installed by an older "
-        + "plugin ignore this — re-run install_test_runner and deploy). The run returns as soon "
-        + "as the result is written, even if a test left a modal window open (the client is "
-        + "then closed forcibly, see 'warning'), and fails fast when the run session shows an "
-        + "unhandled error in the event log (e.g. a module that compiles in EDT but not at "
-        + "runtime) instead of waiting for the timeout.";
+    static final String RUN_BEHAVIOUR = "background=true returns jobId and resultFile (timeout up to 4 hours, "
+        + "1 hour synchronously). Only the selected project's runner executes; reinstall and deploy older runners. "
+        + "Returns a written result even if the client is held by a modal dialog (forced close with a warning). "
+        + "An unhandled error in the run session ends the test early.";
 
-    private static final int DEFAULT_TIMEOUT_SECONDS = 600;
     private static final int MIN_TIMEOUT_SECONDS = 30;
-    private static final int MAX_TIMEOUT_SECONDS = 3600;
 
+    @Inject private InfobaseJobs jobs;
+    @Inject private TestExtensionMode extensionMode;
     private final TestRunnerLauncher launcher;
     private final InfobaseRegistry infobaseRegistry;
     private final RuntimeCli runtimeCli;
     private final TestRunnerInstaller.ModuleScaffolder scaffolder;
     private final com._1c.g5.v8.dt.platform.services.core.infobases.IInfobaseAssociationManager assoc;
 
+    private final IV8ProjectManager projects;
+
     @Inject
     public RunTestsTool(TestRunnerLauncher launcher, InfobaseRegistry infobaseRegistry,
                         RuntimeCli runtimeCli, TestRunnerInstaller.ModuleScaffolder scaffolder,
-            com._1c.g5.v8.dt.platform.services.core.infobases.IInfobaseAssociationManager assoc) {
+            com._1c.g5.v8.dt.platform.services.core.infobases.IInfobaseAssociationManager assoc, IV8ProjectManager projects) {
         this.launcher = launcher;
         this.infobaseRegistry = infobaseRegistry;
         this.runtimeCli = runtimeCli;
         this.scaffolder = scaffolder;
         this.assoc = assoc;
+        this.projects = projects;
+    }
+
+    public RunTestsTool(TestRunnerLauncher launcher, InfobaseRegistry infobaseRegistry,
+                        RuntimeCli runtimeCli, TestRunnerInstaller.ModuleScaffolder scaffolder,
+            com._1c.g5.v8.dt.platform.services.core.infobases.IInfobaseAssociationManager assoc) {
+        this(launcher, infobaseRegistry, runtimeCli, scaffolder, assoc, null);
     }
 
     /** Старый seam: без менеджера ассоциаций сверка даёт предупреждение, но не отказ. */
     public RunTestsTool(TestRunnerLauncher launcher, InfobaseRegistry infobaseRegistry,
                         RuntimeCli runtimeCli, TestRunnerInstaller.ModuleScaffolder scaffolder) {
-        this(launcher, infobaseRegistry, runtimeCli, scaffolder, null);
+        this(launcher, infobaseRegistry, runtimeCli, scaffolder, null, null);
     }
 
     @Override public String name() { return "run_tests"; }
@@ -68,9 +82,8 @@ public class RunTestsTool implements IMcpTool {
              + "ЮнитТесты.ДобавитьТест(\"...\"), or, if none are registered, exported no-arg "
              + "procedures named Тест_*/Test_*. Modules named «…Клиент» run only one by one via "
              + "run_test_method (skipped in the all-modules run). An empty set is an error. "
-             + "Requires install_test_runner scaffolding in the project (checked up front). "
-             + "Pass user/password if the infobase has users; without them 1cv8 relies on OS "
-             + "authentication and otherwise blocks on a login dialog until the timeout. "
+             + "Requires install_test_runner. launchConfiguration uses the EDT profile account. "
+             + "Otherwise supply user/password or use OS authentication. "
              + RUN_BEHAVIOUR;
     }
 
@@ -81,14 +94,17 @@ public class RunTestsTool implements IMcpTool {
         Map<String, Object> user = new LinkedHashMap<>(); user.put("type", "string");
         Map<String, Object> password = new LinkedHashMap<>(); password.put("type", "string");
         Map<String, Object> timeout = new LinkedHashMap<>();
-        timeout.put("type", "integer"); timeout.put("minimum", MIN_TIMEOUT_SECONDS); timeout.put("maximum", MAX_TIMEOUT_SECONDS);
+        timeout.put("type", "integer"); timeout.put("minimum", MIN_TIMEOUT_SECONDS); timeout.put("maximum", TestRunnerLauncher.MAX_BACKGROUND_SECONDS);
         Map<String, Object> properties = new LinkedHashMap<>();
-        properties.put("project", proj);
-        properties.put("infobase", ib);
-        properties.put("moduleFqn", mod);
-        properties.put("user", user);
-        properties.put("password", password);
-        properties.put("timeoutSeconds", timeout);
+        properties.put("project", ToolProperty.described(proj, "EDT workspace project name"));
+        properties.put("infobase", ToolProperty.described(ib, "Name of the infobase registered in EDT"));
+        properties.put("moduleFqn", ToolProperty.described(mod, "Fully qualified test module name"));
+        properties.put("user", ToolProperty.described(user, "1C infobase user"));
+        properties.put("password", ToolProperty.described(password, "Password for the infobase user"));
+        properties.put("timeoutSeconds", ToolProperty.described(timeout, "Overall operation timeout in seconds"));
+        properties.put("background", Map.of("type", "boolean", "description", "Start the operation as a background job"));
+        properties.put("launchConfiguration", ToolProperty.described(Map.of("type", "string", "minLength", 1),
+            "Name of the EDT launch profile"));
         Map<String, Object> allowForeign = new LinkedHashMap<>();
         allowForeign.put("type", "boolean");
         allowForeign.put("description", "Allow running against an infobase the project is not associated with");
@@ -107,17 +123,18 @@ public class RunTestsTool implements IMcpTool {
         String moduleFqn = (args != null && args.get("moduleFqn") instanceof String ms) ? ms : null;
         String user = (args != null && args.get("user") instanceof String us) ? us : null;
         String password = (args != null && args.get("password") instanceof String ps) ? ps : null;
-        int timeoutSeconds = parseTimeout(args);
+        String profile = TestRunExecution.profileName(args.get("launchConfiguration"), user, password);
+        boolean background = Boolean.TRUE.equals(args.get("background"));
+        int timeoutSeconds = TestRunExecution.timeout(args.get("timeoutSeconds"), background);
 
         IProject iproject = ResourcesPlugin.getWorkspace().getRoot().getProject(projectName);
         if (!iproject.exists() || !iproject.isOpen()) {
             throw new ToolException("project '" + projectName + "' not open");
         }
         String runner = requireRunnerInstalled(scaffolder, iproject, projectName);
-        InfobaseReference ref = infobaseRegistry.findByName(infobaseName).orElseThrow(() ->
-            new ToolException("infobase '" + infobaseName + "' not found"));
-        String exe = runtimeCli.resolveExecutableForInfobase(ref);
-        if (exe == null) {
+        InfobaseReference ref = infobaseRegistry.unique(infobaseName);
+        String exe = profile == null ? runtimeCli.resolveExecutableForInfobase(ref) : null;
+        if (profile == null && exe == null) {
             throw new ToolException("1cv8 executable not found for infobase '" + infobaseName + "'");
         }
 
@@ -134,40 +151,34 @@ public class RunTestsTool implements IMcpTool {
         // как задеплоить не туда. Сверяем с ассоциацией проекта.
         Object af = args == null ? null : args.get("allowForeignInfobase");
         boolean allowForeign = af instanceof Boolean ? (Boolean) af : false;
-        java.util.Optional<String> guardWarning = ru.fedukhin.edt.mcp.tools.infobase.internal.InfobaseGuard
-            .check(projectName, infobaseName,
-                   ru.fedukhin.edt.mcp.tools.infobase.internal.InfobaseGuard.associatedNames(assoc, iproject),
-                   allowForeign);
+        InfobaseGuard.checkWrite(iproject, infobaseName, ref, assoc, projects,
+            allowForeign, BranchContext.platform());
 
         // Замок по базе: два параллельных прогона по одной ИБ пишут в неё документы
         // и портят друг другу данные. Файлы результатов при этом не конфликтуют
         // (имена — UUID), поэтому расхождение выглядело бы как плавающие падения.
-        String lockKey = ru.fedukhin.edt.mcp.tools.infobase.internal.InfobaseLockKey.of(ref);
-        String holder = "run_tests project=" + projectName + " pid=" + ProcessHandle.current().pid();
-        TestRunResult res;
-        try (ru.fedukhin.edt.mcp.core.ipc.InterProcessLock lock =
-                 ru.fedukhin.edt.mcp.core.ipc.InterProcessLock.acquire(
-                     lockKey, holder, java.time.Duration.ofSeconds(timeoutSeconds))) {
-            res = launcher.runWithTimeout(exe, ref.getConnectionString().asConnectionString(),
-                selector, timeoutSeconds, user, password, SessionErrorProbe.forInfobase(ref, user));
-        } catch (ru.fedukhin.edt.mcp.core.ipc.LockTimeoutException e) {
-            throw new ToolException(e.getMessage());
-        } catch (java.io.IOException e) {
-            throw new ToolException("не удалось взять замок '" + lockKey + "': " + e.getMessage(), e);
-        }
-        if (res.tests().isEmpty()) {
-            throw new ToolException("раннер вернул 0 тестов из " + selection.tests().size()
-                + ": обычно раннер в базе старого образца и не знает списка тестов —"
-                + " install_test_runner и deploy_project проекта, затем повторить; иначе клиент"
-                + " не прочитал файл списка " + listFile);
-        }
-        Map<String, Object> out = toMap(res);
-        if (!selection.skippedClientModules().isEmpty()) {
-            addWarning(out, "клиентские тестовые модули пропущены (их тесты — по одному через"
-                + " run_test_method): " + String.join(", ", selection.skippedClientModules()));
-        }
-        guardWarning.ifPresent(w -> addWarning(out, w));
-        return out;
+        return TestRunExecution.start(name(), "project=" + projectName, ref, resultFile,
+            timeoutSeconds, background, jobs, monitor -> {
+                var binding = InfobaseGuard.checkWrite(iproject, infobaseName, ref, assoc, projects,
+                    allowForeign, BranchContext.platform());
+                TestRunResult res = TestRunExecution.runClient(launcher, ref, exe,
+                    selector, timeoutSeconds, user, password, monitor, profile, binding.owner(),
+                    () -> extensionMode.confirmedSafe(iproject, ref, monitor));
+                if (res.tests().isEmpty()) {
+                    throw new ToolException("раннер вернул 0 тестов из " + selection.tests().size()
+                        + ": обычно раннер в базе старого образца и не знает списка тестов —"
+                        + " install_test_runner и deploy_project проекта, затем повторить; иначе клиент"
+                        + " не прочитал файл списка " + listFile);
+                }
+                Map<String, Object> out = toMap(res);
+                if (!selection.skippedClientModules().isEmpty()) {
+                    addWarning(out, "клиентские тестовые модули пропущены (их тесты — по одному через"
+                        + " run_test_method): " + String.join(", ", selection.skippedClientModules()));
+                }
+                out.put("associationProject", binding.owner());
+                binding.warning().ifPresent(w -> addWarning(out, w));
+                return out;
+            });
     }
 
     /** Файл списка тестов «Модуль.Метод» по строке рядом с файлом результата (UTF-8). */
@@ -209,18 +220,7 @@ public class RunTestsTool implements IMcpTool {
             + "': run install_test_runner, deploy_project the project, then retry");
     }
 
-    private static int parseTimeout(Map<String, Object> args) throws ToolException {
-        Object t = (args == null) ? null : args.get("timeoutSeconds");
-        if (t == null) return DEFAULT_TIMEOUT_SECONDS;
-        int v;
-        if (t instanceof Number n) v = n.intValue();
-        else throw new ToolException("timeoutSeconds must be an integer");
-        if (v < MIN_TIMEOUT_SECONDS || v > MAX_TIMEOUT_SECONDS) {
-            throw new ToolException("timeoutSeconds must be in ["
-                + MIN_TIMEOUT_SECONDS + ", " + MAX_TIMEOUT_SECONDS + "], got " + v);
-        }
-        return v;
-    }
+
 
     public static Map<String, Object> toMap(TestRunResult r) {
         Map<String, Object> out = new LinkedHashMap<>();
@@ -239,6 +239,7 @@ public class RunTestsTool implements IMcpTool {
         }
         out.put("tests", tests);
         if (r.warning() != null) out.put("warning", r.warning());
+        if (r.foreignErrors() != null) out.put("foreignSessionErrors", r.foreignErrors());
         return out;
     }
 
@@ -249,4 +250,9 @@ public class RunTestsTool implements IMcpTool {
 
     /** Assert-сообщения xUnit формируются в 1С и содержат реальные значения базы. */
     @Override public boolean returnsInfobaseData() { return true; }
+
+    /** База — объявленный аргумент, по которому и идёт прогон: подложить чужую нельзя. */
+    @Override public String privacyInfobaseKey(Map<String, Object> args) {
+        return args != null && args.get("infobase") instanceof String s && !s.isBlank() ? s : null;
+    }
 }

@@ -2,7 +2,7 @@ package ru.fedukhin.edt.mcp.core.internal.registry;
 
 import java.util.Collection;
 import java.util.Collections;
-import java.util.LinkedHashMap;
+import java.util.TreeMap;
 import java.util.Map;
 import java.util.Optional;
 import org.eclipse.core.runtime.ILog;
@@ -15,7 +15,7 @@ public class ToolRegistry implements IToolRegistry {
 
     private static final ILog LOG = Platform.getLog(ToolRegistry.class);
 
-    private final Map<String, IMcpTool> byName = new LinkedHashMap<>();
+    private final Map<String, IMcpTool> byName = new TreeMap<>();
 
     public ToolRegistry(Collection<IMcpTool> tools) {
         for (IMcpTool t : tools) {

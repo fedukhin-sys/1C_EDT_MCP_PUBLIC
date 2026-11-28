@@ -28,6 +28,21 @@
                     </compilerArgs>
                 </configuration>
             </plugin>
+            <!--
+                Корень репозитория для ратчетов контракта (ToolContractRatchetTest): они читают
+                plugin.xml всех бандлов и docs/tools.md. Если путь неверен, тест падает, а не
+                молча проходит. Остальные systemProperties берутся из родительского pom.
+            -->
+            <plugin>
+                <groupId>org.eclipse.tycho</groupId>
+                <artifactId>tycho-surefire-plugin</artifactId>
+                <version>${tycho-version}</version>
+                <configuration>
+                    <systemProperties combine.children="append">
+                        <mcp.repo.root>${project.basedir}/../..</mcp.repo.root>
+                    </systemProperties>
+                </configuration>
+            </plugin>
         </plugins>
     </build>
 </project>

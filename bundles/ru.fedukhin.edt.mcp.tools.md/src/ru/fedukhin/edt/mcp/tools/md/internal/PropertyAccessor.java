@@ -2,18 +2,28 @@ package ru.fedukhin.edt.mcp.tools.md.internal;
 
 import com._1c.g5.v8.dt.core.platform.IV8Project;
 import com._1c.g5.v8.dt.core.platform.IV8ProjectManager;
+import com._1c.g5.v8.dt.metadata.mdclass.CommonModule;
+import com._1c.g5.v8.dt.metadata.mdclass.ReturnValuesReuse;
 import com._1c.g5.v8.dt.metadata.mdclass.Language;
+import com._1c.g5.v8.dt.metadata.mdclass.ObjectBelonging;
+import com._1c.g5.v8.dt.metadata.mdclass.Configuration;
+import com._1c.g5.v8.dt.metadata.mdclass.MdObject;
+import com._1c.g5.v8.dt.md.extension.IMdAdoptedPropertyAccess;
+import com._1c.g5.v8.dt.md.extension.IMdPropertyTypeProvider;
+import com._1c.g5.v8.dt.metadata.mdclass.extension.type.MdPropertyState;
+import com._1c.g5.v8.dt.metadata.mdclass.extension.type.MdPropertyType;
 import jakarta.inject.Inject;
 import java.util.Set;
+import java.util.Map;
 import org.eclipse.core.resources.IProject;
 import org.eclipse.emf.common.util.EMap;
 import org.eclipse.emf.ecore.EObject;
 import ru.fedukhin.edt.mcp.core.api.ToolException;
 
 /**
- * Whitelist setter для MdObject и его attributes (см. spec §5.4).
+ * Редактирование атрибутов метаданных по метамодели EDT.
  *
- * <p>Whitelist:
+ * <p>Специализированные операции и совместимые псевдонимы:
  * <ul>
  *   <li>Any MdObject: synonym (String), comment (String).</li>
  *   <li>CommonModule additionally: server, client, externalConnection, global, privileged,
@@ -40,10 +50,13 @@ import ru.fedukhin.edt.mcp.core.api.ToolException;
  */
 public final class PropertyAccessor {
 
+    private static final Set<String> EXTENSION_ROOT_PROPERTIES = Set.of("vendor", "version", "synonym", "namePrefix",
+            "configurationExtensionPurpose", "configurationExtensionCompatibilityMode", "keepMappingToExtendedConfigurationObjectsByIDs");
     private static final Set<String> COMMON_MD_PROPS = Set.of("synonym", "comment");
     private static final Set<String> COMMON_MODULE_FLAGS =
             Set.of("server", "client", "externalConnection", "global", "privileged",
-                   "serverCallsAllowed", "serverCall");
+                   "serverCallsAllowed", "serverCall", "clientManagedApplication", "clientOrdinaryApplication",
+                   "returnValuesReuse");
     private static final Set<String> ATTRIBUTE_PROPS = Set.of("synonym", "comment", "type");
     /** InformationRegister-only properties (BUG-07). */
     private static final Set<String> INFORMATION_REGISTER_PROPS = Set.of("writeMode");
@@ -56,8 +69,19 @@ public final class PropertyAccessor {
 
     private final IV8ProjectManager projectManager;
 
-    @Inject
+    private final IMdAdoptedPropertyAccess adopted;
+    private final IMdPropertyTypeProvider propertyTypes;
+
     public PropertyAccessor(IV8ProjectManager projectManager) {
+        this(projectManager, null, null);
+    }
+
+    @Inject
+    public PropertyAccessor(IV8ProjectManager projectManager,
+            IMdAdoptedPropertyAccess adopted,
+            IMdPropertyTypeProvider propertyTypes) {
+        this.adopted = adopted;
+        this.propertyTypes = propertyTypes;
         this.projectManager = projectManager;
     }
 
@@ -67,9 +91,9 @@ public final class PropertyAccessor {
      * @param target   MdObject или дочерний attribute/dimension/resource
      * @param kind     строковый kind ("Catalog", "CommonModule", "Attribute", "Dimension", "Resource", ...)
      * @param project  Eclipse-проект (нужен для определения языка при записи synonym)
-     * @param property имя свойства из whitelist
+     * @param property имя свойства метамодели или псевдоним
      * @param value    новое значение (String или Boolean)
-     * @throws ToolException если свойство не в whitelist, тип значения неверный,
+     * @throws ToolException если свойство недоступно для записи, тип значения неверный,
      *                       или свойство "type" запрошено напрямую
      */
     public void set(EObject target, String kind, IProject project,
@@ -83,12 +107,28 @@ public final class PropertyAccessor {
         boolean isInformationRegister = "InformationRegister".equals(kind);
         boolean isDefaultForm = "defaultForm".equals(property) && DEFAULT_FORM_KINDS.contains(kind);
         boolean isBusinessProcessTask = "task".equals(property) && "BusinessProcess".equals(kind);
+        var adoptedObject = target instanceof MdObject md
+                && md.getObjectBelonging() == ObjectBelonging.ADOPTED;
+        // Эти два FQN разрешает SetMdPropertyTool, comment хранится в самом расширении.
+        if (adoptedObject && !isDefaultForm && !isBusinessProcessTask && !isOwnExtensionProperty(target, property)) {
+            setAdopted(target, project, property, value);
+            return;
+        }
         if (!allowed.contains(property)
                 && !(isCommonModule && COMMON_MODULE_FLAGS.contains(property))
                 && !(isInformationRegister && INFORMATION_REGISTER_PROPS.contains(property))
                 && !isDefaultForm
                 && !isBusinessProcessTask) {
-            throw new ToolException("property '" + property + "' is not whitelisted for kind " + kind);
+            var feature = target.eClass() == null ? null : target.eClass().getEStructuralFeature(property);
+            if (MdScalarProperty.localized(feature)) {
+                @SuppressWarnings("unchecked")
+                EMap<String, String> map = (EMap<String, String>) target.eGet(feature);
+                setLocalized(map, project, value);
+                return;
+            }
+            Object converted = MdScalarProperty.convert(target, feature, property, value);
+            target.eSet(feature, converted);
+            return;
         }
         try {
             switch (property) {
@@ -96,11 +136,12 @@ public final class PropertyAccessor {
                     invoke(target, "setComment", String.class, requireString(value, property));
                     break;
                 case "synonym":
-                    setSynonym(target, project, requireString(value, property));
+                    setSynonym(target, project, value);
                     break;
                 case "type":
                     throw new ToolException(
                             "'type' is set via add_attribute/rename_attribute, not set_md_property");
+                case "clientManagedApplication":
                 case "client":
                     // Spike adaptation: CommonModule.setClientManagedApplication(boolean)
                     invoke(target, "setClientManagedApplication", boolean.class,
@@ -136,6 +177,14 @@ public final class PropertyAccessor {
                     invoke(target, "setTask",
                             com._1c.g5.v8.dt.metadata.mdclass.Task.class, taskObj);
                     break;
+                case "returnValuesReuse":
+                    ReturnValuesReuse reuse = ReturnValuesReuse.get(requireString(value, property));
+                    if (reuse == null) throw new ToolException("returnValuesReuse: " + ReturnValuesReuse.VALUES);
+                    ((CommonModule) target).setReturnValuesReuse(reuse);
+                    break;
+                case "clientOrdinaryApplication":
+                    ((CommonModule) target).setClientOrdinaryApplication(requireBoolean(value, property));
+                    break;
                 case "server":
                 case "externalConnection":
                 case "global":
@@ -156,7 +205,7 @@ public final class PropertyAccessor {
     }
 
     @SuppressWarnings("unchecked")
-    private void setSynonym(EObject target, IProject project, String value) throws ToolException {
+    private void setSynonym(EObject target, IProject project, Object value) throws ToolException {
         EMap<String, String> map;
         try {
             map = (EMap<String, String>) target.getClass().getMethod("getSynonym").invoke(target);
@@ -168,6 +217,20 @@ public final class PropertyAccessor {
             throw new ToolException(
                     "getSynonym() returned null on " + target.getClass().getSimpleName());
         }
+        setLocalized(map, project, value);
+    }
+
+    private void setLocalized(EMap<String, String> map, IProject project, Object value) throws ToolException {
+        if (value instanceof Map<?, ?> translations) {
+            for (var entry : translations.entrySet()) {
+                if (!(entry.getKey() instanceof String key) || key.isBlank() || !(entry.getValue() instanceof String)) {
+                    throw new ToolException("synonym: ожидаются пары код языка — строка");
+                }
+            }
+            translations.forEach((key, text) -> map.put((String) key, (String) text));
+            return;
+        }
+        String text = requireString(value, "synonym");
         String langCode = "ru";
         if (project != null && projectManager != null) {
             try {
@@ -178,11 +241,50 @@ public final class PropertyAccessor {
                         langCode = lang.getLanguageCode();
                     }
                 }
+            } catch (com._1c.g5.v8.bm.core.BmDeadlockDetectedException deadlock) {
+                throw deadlock;
             } catch (Throwable t) {
                 // keep "ru" fallback
             }
         }
-        map.put(langCode, value);
+        map.put(langCode, text);
+    }
+
+    /** Версия, поставщик и представление в списке расширений относятся к самому расширению. */
+    public static boolean isOwnExtensionProperty(EObject target, String property) {
+        return "comment".equals(property) || (target instanceof Configuration
+                && EXTENSION_ROOT_PROPERTIES.contains(property));
+    }
+
+    private void setAdopted(EObject target, IProject project, String property, Object value) throws ToolException {
+        String canonical = switch (property) {
+            case "client" -> "clientManagedApplication";
+            case "serverCallsAllowed" -> "serverCall";
+            default -> property;
+        };
+        var feature = target.eClass() == null ? null : target.eClass().getEStructuralFeature(canonical);
+        boolean localized = MdScalarProperty.localized(feature);
+        Object converted = localized ? null : MdScalarProperty.convert(target, feature, canonical, value);
+        IV8Project v8 = projectManager == null ? null : projectManager.getProject(project);
+        if (adopted == null || propertyTypes == null || v8 == null) {
+            throw new ToolException("EDT не может определить состояние заимствованного свойства " + property);
+        }
+        var version = v8.getVersion();
+        var type = propertyTypes.getPropertyType(target, feature, version);
+        boolean extensible = type == MdPropertyType.EXTENSIBLE || (
+                propertyTypes.hasPropertyType(target, feature, version, MdPropertyType.EXTENSIBLE)
+                && adopted.hasPropertyState(target, feature, MdPropertyState.EXTENDED));
+        if (!extensible) {
+            throw new ToolException("Свойство " + property + " не переопределяется расширением в его текущем состоянии EDT: " + type);
+        }
+        if (localized) {
+            @SuppressWarnings("unchecked")
+            EMap<String, String> map = (EMap<String, String>) target.eGet(feature);
+            setLocalized(map, project, value);
+            adopted.setPropertyState(target, feature, MdPropertyState.EXTENDED);
+        } else {
+            adopted.setValue(target, feature, MdPropertyType.EXTENSIBLE, converted);
+        }
     }
 
     /**
@@ -205,6 +307,7 @@ public final class PropertyAccessor {
         } catch (ToolException e) {
             throw e;
         } catch (ReflectiveOperationException e) {
+            if (e.getCause() instanceof Error error) throw error;
             throw new ToolException("failed to set writeMode: " + e.getMessage());
         }
     }
@@ -235,6 +338,7 @@ public final class PropertyAccessor {
                     m.invoke(target, formObj);
                     return;
                 } catch (ReflectiveOperationException e) {
+                    if (e.getCause() instanceof Error error) throw error;
                     throw new ToolException("failed to set " + prop + ": " + e.getMessage());
                 }
             }
@@ -254,19 +358,35 @@ public final class PropertyAccessor {
     }
 
     private static boolean requireBoolean(Object v, String prop) throws ToolException {
-        if (!(v instanceof Boolean)) {
-            throw new ToolException("property '" + prop + "' expects boolean, got "
-                    + (v == null ? "null" : v.getClass().getSimpleName()));
+        if (v instanceof Boolean flag) return flag;
+        if (v instanceof String text) {
+            if ("true".equalsIgnoreCase(text)) return true;
+            if ("false".equalsIgnoreCase(text)) return false;
         }
-        return (Boolean) v;
+        throw new ToolException("property '" + prop + "' expects true or false");
     }
 
-    private static void invoke(EObject obj, String method, Class<?> paramType, Object value) {
+    /**
+     * Отсутствие метода и сбой самого сеттера разные случаи: сбой сеттера идёт наружу с настоящей причиной.
+     * {@code BmDeadlockDetectedException} (это {@link Error}) обязан дойти до контекста редактирования: он откатывает и
+     * повторяет задачу сам. Перехваченный, он превращался в отказ «setComment missing on class» при параллельной нагрузке.
+     */
+    private static void invoke(EObject obj, String method, Class<?> paramType, Object value) throws ToolException {
+        java.lang.reflect.Method setter;
         try {
-            obj.getClass().getMethod(method, paramType).invoke(obj, value);
-        } catch (ReflectiveOperationException e) {
-            throw new IllegalStateException(
-                    method + " missing on " + obj.getClass(), e);
+            setter = obj.getClass().getMethod(method, paramType);
+        } catch (NoSuchMethodException e) {
+            throw new ToolException(method + " is missing on " + obj.getClass().getSimpleName(), e);
+        }
+        try {
+            setter.invoke(obj, value);
+        } catch (java.lang.reflect.InvocationTargetException e) {
+            Throwable cause = e.getCause() == null ? e : e.getCause();
+            if (cause instanceof RuntimeException runtime) throw runtime;
+            if (cause instanceof Error error) throw error;
+            throw new ToolException(method + " failed on " + obj.getClass().getSimpleName() + ": " + cause, cause);
+        } catch (IllegalAccessException e) {
+            throw new ToolException(method + " is not accessible on " + obj.getClass().getSimpleName(), e);
         }
     }
 }

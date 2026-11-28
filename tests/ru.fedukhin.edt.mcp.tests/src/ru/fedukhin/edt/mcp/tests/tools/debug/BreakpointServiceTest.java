@@ -170,6 +170,67 @@ public class BreakpointServiceTest {
         assertEquals("201", result.get(0).id());
     }
 
+    // ---------------- T98 (A39) ----------------
+
+    @Test
+    public void sameLine_updatesExisting() throws Exception {
+        IFile file = mockFile("DemoIB", "src/M.bsl", true);
+        IBslLineBreakpoint existing = mockBreakpoint(401L, file, 42, "X > 0");
+        when(existing.isEnabled()).thenReturn(false);
+        when(manager.getBreakpoints()).thenReturn(new IBreakpoint[] { existing });
+
+        ru.fedukhin.edt.mcp.tools.debug.internal.BreakpointSetResult result =
+                service.setOrUpdate("DemoIB", "src/M.bsl", 42, "X > 5");
+
+        assertEquals("updated", result.status());
+        assertEquals("401", result.info().id());
+        verify(existing).setCondition("X > 5");
+        verify(existing).setEnabled(true);
+        verify(factory, never()).createLineBreakpoint(any(), org.mockito.ArgumentMatchers.anyInt());
+        verify(manager, never()).addBreakpoint(any());
+    }
+
+    @Test
+    public void sameLine_withoutCondition_clearsCondition() throws Exception {
+        IFile file = mockFile("DemoIB", "src/M.bsl", true);
+        IBslLineBreakpoint existing = mockBreakpoint(402L, file, 42, "X > 0");
+        when(existing.isEnabled()).thenReturn(true);
+        when(manager.getBreakpoints()).thenReturn(new IBreakpoint[] { existing });
+
+        service.setOrUpdate("DemoIB", "src/M.bsl", 42, null);
+
+        verify(existing).setCondition("");
+        verify(existing, never()).setEnabled(org.mockito.ArgumentMatchers.anyBoolean());
+    }
+
+    @Test
+    public void otherLineOrModule_createsNew() throws Exception {
+        IFile file = mockFile("DemoIB", "src/M.bsl", true);
+        IFile otherFile = mockFile("OtherIB", "src/N.bsl", true);
+        IBslLineBreakpoint sameLineOtherModule = mockBreakpoint(403L, otherFile, 42, null);
+        IBslLineBreakpoint otherLine = mockBreakpoint(404L, file, 43, null);
+        when(manager.getBreakpoints()).thenReturn(new IBreakpoint[] { sameLineOtherModule, otherLine });
+        IBslLineBreakpoint created = mockBreakpoint(405L, file, 42, null);
+        when(factory.createLineBreakpoint(file, 42)).thenReturn(created);
+
+        ru.fedukhin.edt.mcp.tools.debug.internal.BreakpointSetResult result =
+                service.setOrUpdate("DemoIB", "src/M.bsl", 42, null);
+
+        assertEquals("created", result.status());
+        assertEquals("405", result.info().id());
+        verify(manager).addBreakpoint(created);
+    }
+
+    @Test
+    public void removeKnown_returnsTrue_removeUnknown_reportsNotFound() throws Exception {
+        IFile file = mockFile("DemoIB", "src/A.bsl", true);
+        IBslLineBreakpoint bp = mockBreakpoint(406L, file, 5, null);
+        when(manager.getBreakpoints()).thenReturn(new IBreakpoint[] { bp });
+
+        assertTrue(service.remove("406"));
+        assertEquals("неизвестный id не удаляет и не изображает успех", false, service.remove("999"));
+    }
+
     // M3 — empty condition is treated as unconditional
     @Test
     public void setBreakpoint_emptyCondition_treatedAsUnconditional() throws Exception {

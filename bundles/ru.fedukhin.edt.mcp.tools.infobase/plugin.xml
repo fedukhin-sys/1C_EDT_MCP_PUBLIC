@@ -1,7 +1,35 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <?eclipse version="3.4"?>
 <plugin>
+   <extension point="ru.fedukhin.edt.mcp.core.projectReadiness">
+      <provider class="ru.fedukhin.edt.mcp.tools.infobase.di.ToolsInfobaseExecutableExtensionFactory:ru.fedukhin.edt.mcp.tools.infobase.internal.ProjectReadiness"/>
+   </extension>
+   <extension-point id="zeroByteModuleFix" name="Проверка пустых модулей проекта"/>
+   <extension-point id="eventLogProbe" name="Источник журнала регистрации расширений"/>
    <extension point="ru.fedukhin.edt.mcp.core.tool">
+      <tool class="ru.fedukhin.edt.mcp.tools.infobase.di.ToolsInfobaseExecutableExtensionFactory:ru.fedukhin.edt.mcp.tools.infobase.CheckPlatformVerdictTool"
+            name="check_platform_verdict" description="Ask the platform to check a .cfe against a .cf in a temporary file infobase."/>
+      <tool class="ru.fedukhin.edt.mcp.tools.infobase.di.ToolsInfobaseExecutableExtensionFactory:ru.fedukhin.edt.mcp.tools.infobase.SetProjectRuntimeVersionTool"
+            name="set_project_runtime_version" description="Change the EDT runtime version of the selected projects."/>
+      <tool class="ru.fedukhin.edt.mcp.tools.infobase.di.ToolsInfobaseExecutableExtensionFactory:ru.fedukhin.edt.mcp.tools.infobase.RepairInfobaseSyncStateTool"
+            name="repair_infobase_sync_state" description="Preview or repair the EDT synchronization snapshot of a project."/>
+      <tool class="ru.fedukhin.edt.mcp.tools.infobase.di.ToolsInfobaseExecutableExtensionFactory:ru.fedukhin.edt.mcp.tools.infobase.WaitProjectReadyTool"
+            name="wait_project_ready" description="Wait for EDT builds, model readiness and infobase synchronization."/>
+      <tool class="ru.fedukhin.edt.mcp.tools.infobase.di.ToolsInfobaseExecutableExtensionFactory:ru.fedukhin.edt.mcp.tools.infobase.GetAgentLogTool"
+            name="get_agent_log"
+            description="Tail the current Designer agent log by infobase name or UUID."/>
+      <tool class="ru.fedukhin.edt.mcp.tools.infobase.di.ToolsInfobaseExecutableExtensionFactory:ru.fedukhin.edt.mcp.tools.infobase.ListInfobaseExtensionsTool"
+            name="list_infobase_extensions"
+            description="Read installed extension versions, flags, hashes and matching EDT projects."/>
+      <tool class="ru.fedukhin.edt.mcp.tools.infobase.di.ToolsInfobaseExecutableExtensionFactory:ru.fedukhin.edt.mcp.tools.infobase.SetExtensionFlagsTool"
+            name="set_extension_flags"
+            description="Update and verify selected flags of one installed extension."/>
+      <tool class="ru.fedukhin.edt.mcp.tools.infobase.di.ToolsInfobaseExecutableExtensionFactory:ru.fedukhin.edt.mcp.tools.infobase.ExportExtensionFromInfobaseTool"
+            name="export_extension_from_infobase"
+            description="Export an installed configuration extension to a CFE file"/>
+      <tool class="ru.fedukhin.edt.mcp.tools.infobase.di.ToolsInfobaseExecutableExtensionFactory:ru.fedukhin.edt.mcp.tools.infobase.ReleaseDesignerAgentTool"
+            name="release_designer_agent"
+            description="Release the EDT Designer agent session for an infobase"/>
       <tool class="ru.fedukhin.edt.mcp.tools.infobase.di.ToolsInfobaseExecutableExtensionFactory:ru.fedukhin.edt.mcp.tools.infobase.AssociateInfobaseTool"
             name="associate_infobase"
             description="Associate a project with an infobase (optionally as default)"/>
@@ -11,9 +39,16 @@
       <tool class="ru.fedukhin.edt.mcp.tools.infobase.di.ToolsInfobaseExecutableExtensionFactory:ru.fedukhin.edt.mcp.tools.infobase.DeployProjectTool"
             name="deploy_project"
             description="Update infobase configuration from a project (sync project → infobase)"/>
+      <tool class="ru.fedukhin.edt.mcp.tools.infobase.di.ToolsInfobaseExecutableExtensionFactory:ru.fedukhin.edt.mcp.tools.infobase.GetInfobaseLockTool"
+            name="get_infobase_lock"
+            description="Whether the EDT_MCP lock of an infobase is held right now, and by whom"/>
       <tool class="ru.fedukhin.edt.mcp.tools.infobase.di.ToolsInfobaseExecutableExtensionFactory:ru.fedukhin.edt.mcp.tools.infobase.GetInfobaseTool"
             name="get_infobase"
             description="Get infobase details by name or uuid"/>
+      <tool class="ru.fedukhin.edt.mcp.tools.infobase.di.ToolsInfobaseExecutableExtensionFactory:ru.fedukhin.edt.mcp.tools.infobase.ReloadInfobasesTool"
+            name="reload_infobases" description="Reload the EDT infobase list from disk."/>
+      <tool class="ru.fedukhin.edt.mcp.tools.infobase.di.ToolsInfobaseExecutableExtensionFactory:ru.fedukhin.edt.mcp.tools.infobase.SetInfobaseVersionTool"
+            name="set_infobase_version" description="Set the platform branch or exact build for a registered infobase."/>
       <tool class="ru.fedukhin.edt.mcp.tools.infobase.di.ToolsInfobaseExecutableExtensionFactory:ru.fedukhin.edt.mcp.tools.infobase.ListInfobasesTool"
             name="list_infobases"
             description="List infobases registered in 1C:EDT (with optional folder/type filter)"/>
@@ -29,6 +64,9 @@
       <tool class="ru.fedukhin.edt.mcp.tools.infobase.di.ToolsInfobaseExecutableExtensionFactory:ru.fedukhin.edt.mcp.tools.infobase.CreateInfobaseFromDtTool"
             name="create_infobase_from_dt"
             description="Create a new FILE/SERVER infobase from a .dt for a new project and update the project from it (background job)"/>
+      <tool class="ru.fedukhin.edt.mcp.tools.infobase.di.ToolsInfobaseExecutableExtensionFactory:ru.fedukhin.edt.mcp.tools.infobase.SetInfobaseClusterFlagsTool"
+            name="set_infobase_cluster_flags"
+            description="Set scheduled-jobs-deny / sessions-deny of a server infobase in its 1C cluster (rac), confirmed by re-reading"/>
       <tool class="ru.fedukhin.edt.mcp.tools.infobase.di.ToolsInfobaseExecutableExtensionFactory:ru.fedukhin.edt.mcp.tools.infobase.GetInfobaseSyncStateTool"
             name="get_infobase_sync_state"
             description="Diagnose project-infobase synchronization: will EDT ask to update the infobase on client launch, and why (read-only)"/>

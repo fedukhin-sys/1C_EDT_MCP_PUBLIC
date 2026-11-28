@@ -41,7 +41,7 @@ public class RunTestsToolTest {
         Map<?,?> timeout = (Map<?,?>) properties.get("timeoutSeconds");
         assertEquals("integer", timeout.get("type"));
         assertEquals(30, timeout.get("minimum"));
-        assertEquals(3600, timeout.get("maximum"));
+        assertEquals(14400, timeout.get("maximum"));
     }
 
     @Test public void call_missingProject_throws() {

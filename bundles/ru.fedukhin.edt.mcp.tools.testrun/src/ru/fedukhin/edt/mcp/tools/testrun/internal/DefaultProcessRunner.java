@@ -29,9 +29,6 @@ import ru.fedukhin.edt.mcp.tools.testrun.internal.TestRunnerLauncher.ProcessRunn
  */
 public class DefaultProcessRunner implements ProcessRunner {
 
-    /** Сколько ждать фактической смерти процесса после destroyForcibly. */
-    private static final long KILL_WAIT_SECONDS = 5;
-
     /** Сколько ждать до-чтения хвостов stdout/stderr после завершения процесса. */
     private static final long DRAIN_WAIT_SECONDS = 5;
 
@@ -68,22 +65,34 @@ public class DefaultProcessRunner implements ProcessRunner {
         pb.redirectErrorStream(false);
 
         Process p = startProcess(pb);
-        StreamDrainer stdout = StreamDrainer.start(p.getInputStream(), "edt-mcp-proc-stdout");
-        StreamDrainer stderr = StreamDrainer.start(p.getErrorStream(), "edt-mcp-proc-stderr");
-
-        Wait wait = watch == null ? waitPlain(p, timeoutSeconds) : waitWatched(p, timeoutSeconds, watch);
-        boolean killed = false;
-        if (!wait.exited()) {
-            p.destroyForcibly();
-            p.waitFor(KILL_WAIT_SECONDS, TimeUnit.SECONDS);
-            killed = true;
+        try {
+            StreamDrainer stdout = StreamDrainer.start(p.getInputStream(), "edt-mcp-proc-stdout");
+            StreamDrainer stderr = StreamDrainer.start(p.getErrorStream(), "edt-mcp-proc-stderr");
+            Wait wait = watch == null ? waitPlain(p, timeoutSeconds) : waitWatched(p, timeoutSeconds, watch);
+            List<String> dialogs = !wait.exited() && wait.stopReason() == null ? ProcessWindows.titles(p.pid()) : List.of();
+            if (!wait.exited()) stopAndJoin(p);
+            return new RunOutcome(wait.exited() ? p.exitValue() : EXIT_CODE_KILLED,
+                stdout.await(), stderr.await(), !wait.exited(), wait.stopReason(), dialogs);
+        } finally {
+            if (p.isAlive()) stopAndJoin(p);
         }
-        return new RunOutcome(
-            killed ? EXIT_CODE_KILLED : p.exitValue(),
-            stdout.await(),
-            stderr.await(),
-            killed,
-            wait.stopReason());
+    }
+
+    /** Замок базы остаётся за заданием, пока ОС действительно не завершила запущенный им процесс. */
+    private static void stopAndJoin(Process process) {
+        process.destroyForcibly();
+        boolean interrupted = false;
+        try {
+            while (process.isAlive()) {
+                try {
+                    process.waitFor();
+                } catch (InterruptedException e) {
+                    interrupted = true;
+                }
+            }
+        } finally {
+            if (interrupted) Thread.currentThread().interrupt();
+        }
     }
 
     /** Seam для тестов: даёт перехватить запущенный процесс. */

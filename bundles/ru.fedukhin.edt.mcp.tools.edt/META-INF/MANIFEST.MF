@@ -3,6 +3,7 @@ Bundle-ManifestVersion: 2
 Bundle-Name: EDT MCP Tools — EDT
 Bundle-SymbolicName: ru.fedukhin.edt.mcp.tools.edt;singleton:=true
 Bundle-Version: 1.2.0.qualifier
+Bundle-ActivationPolicy: lazy
 Bundle-Vendor: Fedukhin
 Bundle-RequiredExecutionEnvironment: JavaSE-17
 Require-Bundle: ru.fedukhin.edt.mcp.core,
@@ -21,6 +22,7 @@ Import-Package: jakarta.inject;version="[1.0,3)",
  org.w3c.dom,
  org.xml.sax
 Export-Package: ru.fedukhin.edt.mcp.tools.edt,
+ ru.fedukhin.edt.mcp.tools.edt.di,
  ru.fedukhin.edt.mcp.tools.edt.jobs,
  ru.fedukhin.edt.mcp.tools.edt.workspace
 Automatic-Module-Name: ru.fedukhin.edt.mcp.tools.edt

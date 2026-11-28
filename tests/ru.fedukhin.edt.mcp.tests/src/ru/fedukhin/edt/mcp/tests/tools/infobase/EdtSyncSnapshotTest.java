@@ -74,6 +74,75 @@ public class EdtSyncSnapshotTest {
             delegate.calls);
     }
 
+    /** Делегат со службами, как у EDT: {@code closed}, проект и подписи ресурсов. */
+    public static final class ClosedDelegate extends SyncV2Fakes.SnapshotDelegate {
+        private final boolean closed;
+        private final Object dtProjectManager = new DtProjects();
+        private final Object resourceStoreManager;
+
+        ClosedDelegate(Object holder, boolean closed, Map<String, ?> effective) {
+            super(holder);
+            this.closed = closed;
+            this.resourceStoreManager = new Resources(effective);
+        }
+    }
+
+    public static final class DtProjects {
+        public Object getDtProject(IProject project) {
+            return "dt:" + project.getName();
+        }
+    }
+
+    public static final class Resources {
+        private final Map<String, ?> effective;
+
+        Resources(Map<String, ?> effective) {
+            this.effective = effective;
+        }
+
+        public Map<String, ?> getEffectiveResourceMetadata(Object dtProject) {
+            return effective;
+        }
+    }
+
+    /** D1: после закрытия всех проектов isProjectDirty всегда «чисто»: сравнение видит расхождение подписей. */
+    @Test
+    public void compareRecorded_seesDifferenceOfSignatures() throws Exception {
+        SyncV2Fakes.FakeState main = new SyncV2Fakes.FakeState(1L, "uuid", Map.of("src/a.bsl", meta(1)), Map.of(), "gen");
+        Object holder = SyncV2Fakes.holder(store(), main);
+
+        assertTrue(EdtSyncSnapshot.isClosed(new ClosedDelegate(holder, true, Map.of())));
+        assertFalse(EdtSyncSnapshot.isClosed(new ClosedDelegate(holder, false, Map.of())));
+        assertEquals(Boolean.TRUE, EdtSyncSnapshot.compareRecorded(
+            new ClosedDelegate(holder, true, Map.of("src/a.bsl", meta(2))), project("Demo"), ref));
+        assertEquals(Boolean.FALSE, EdtSyncSnapshot.compareRecorded(
+            new ClosedDelegate(holder, true, Map.of("src/a.bsl", meta(1))), project("Demo"), ref));
+        assertEquals("новый файл", Boolean.TRUE, EdtSyncSnapshot.compareRecorded(new ClosedDelegate(holder, true,
+            Map.of("src/a.bsl", meta(1), "src/b.bsl", meta(3))), project("Demo"), ref));
+        assertEquals("EDT: пустой набор совпадением не считается", Boolean.TRUE, EdtSyncSnapshot.compareRecorded(
+            new ClosedDelegate(holder, true, Map.of()), project("Demo"), ref));
+    }
+
+    /** У расширения записанное лежит внутри состояния конфигурации, под именем проекта. */
+    @Test
+    public void compareRecorded_extensionUsesOwnState() throws Exception {
+        SyncV2Fakes.FakeState main = new SyncV2Fakes.FakeState(1L, "uuid", Map.of("src/a.bsl", meta(1)), Map.of(), "gen");
+        main.getExtensionSyncStates().put("Demo.Склад",
+            new SyncV2Fakes.FakeState(5L, "uuid-ext", Map.of("src/x.bsl", meta(2)), Map.of(), "gen-ext"));
+        ClosedDelegate delegate = new ClosedDelegate(SyncV2Fakes.holder(store(), main), true, Map.of("src/x.bsl", meta(2)));
+        delegate.storeProject = project("Demo");
+
+        assertEquals(Boolean.FALSE, EdtSyncSnapshot.compareRecorded(delegate, project("Demo.Склад"), ref));
+    }
+
+    /** Служб нет: сказать нечего, это не «чисто». */
+    @Test
+    public void compareRecorded_noServices_null() throws Exception {
+        SyncV2Fakes.FakeState main = new SyncV2Fakes.FakeState(1L, "uuid", Map.of("src/a.bsl", meta(1)), Map.of(), "gen");
+        assertNull(EdtSyncSnapshot.compareRecorded(new SyncV2Fakes.SnapshotDelegate(SyncV2Fakes.holder(store(), main)),
+            project("Demo"), ref));
+    }
+
     /** Метаданные ресурса, которые запоминают, держится ли монитор делегата, когда у них берут подпись. */
     public static final class LockProbeMetadata {
         private final BooleanSupplier lockHeld;

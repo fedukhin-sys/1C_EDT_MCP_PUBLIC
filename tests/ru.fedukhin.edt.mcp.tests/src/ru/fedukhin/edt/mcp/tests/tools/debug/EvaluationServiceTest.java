@@ -74,6 +74,127 @@ public class EvaluationServiceTest {
         assertTrue(out.error().contains("bad expr"));
     }
 
+    // ---------------- T98 (A39) ----------------
+
+    private static IEvaluationResult okWithPresentation(String presentation) {
+        IEvaluationResult ok = mock(IEvaluationResult.class, org.mockito.Mockito.RETURNS_DEEP_STUBS);
+        when(ok.getResult().getErrorOccurred()).thenReturn(Boolean.FALSE);
+        when(ok.getResult().getResultValueInfo().getTypeName()).thenReturn("Строка");
+        when(ok.getResult().getResultValueInfo().getPres())
+            .thenReturn(presentation.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        return ok;
+    }
+
+    private static IRuntimeDebugClientTarget targetWith(IEvaluationEngine engine) {
+        IRuntimeDebugClientTarget target = mock(IRuntimeDebugClientTarget.class);
+        when(target.getEvaluationEngine()).thenReturn(engine);
+        return target;
+    }
+
+    @Test
+    public void disabledFrame_butEvaluationSucceeds_returnsSuccess() throws Exception {
+        // isEnabled()=false не отменяет вычисление: смысл признака зондом не подтверждён.
+        IEvaluationEngine engine = mock(IEvaluationEngine.class);
+        fireInline(engine, okWithPresentation("42"));
+        IBslStackFrame disabled = mock(IBslStackFrame.class);   // isEnabled() == false
+
+        EvalOutcome out = service.evaluate(targetWith(engine), disabled, "6*7", 5);
+
+        assertTrue(out.error(), out.ok());
+        assertEquals("42", out.value());
+    }
+
+    @Test
+    public void disabledFrame_timeout_keepsTimeoutTextAndAddsNote() throws Exception {
+        IEvaluationEngine engine = mock(IEvaluationEngine.class);   // молчит
+        EvalOutcome out = service.evaluate(targetWith(engine), mock(IBslStackFrame.class), "1", 1);
+
+        assertFalse(out.ok());
+        assertTrue(out.error(), out.error().contains("evaluation timed out after 1s"));
+        assertTrue(out.error(), out.error().contains("frame reports isEnabled()=false"));
+    }
+
+    @Test
+    public void enabledFrame_timeout_hasNoNote() throws Exception {
+        IBslStackFrame frame = mock(IBslStackFrame.class);
+        when(frame.isEnabled()).thenReturn(true);
+        EvalOutcome out = service.evaluate(targetWith(mock(IEvaluationEngine.class)), frame, "1", 1);
+
+        assertFalse(out.error().contains("isEnabled"));
+    }
+
+    @Test
+    public void disabledFrame_engineException_addsNote() throws Exception {
+        IEvaluationEngine engine = mock(IEvaluationEngine.class);
+        doAnswer(inv -> {
+            throw new org.eclipse.debug.core.DebugException(new org.eclipse.core.runtime.Status(
+                org.eclipse.core.runtime.IStatus.ERROR, "t", "boom"));
+        }).when(engine).evaluateExpression(any(IEvaluationRequest.class));
+
+        EvalOutcome out = service.evaluate(targetWith(engine), mock(IBslStackFrame.class), "1", 5);
+
+        assertTrue(out.error(), out.error().contains("boom"));
+        assertTrue(out.error(), out.error().contains("frame reports isEnabled()=false"));
+    }
+
+    @Test
+    public void isEnabledMissingOnBranch_noCrash() throws Exception {
+        IBslStackFrame frame = mock(IBslStackFrame.class);
+        when(frame.isEnabled()).thenThrow(new NoSuchMethodError("isEnabled"));
+        EvalOutcome out = service.evaluate(targetWith(mock(IEvaluationEngine.class)), frame, "1", 1);
+
+        assertTrue(out.error(), out.error().contains("timed out"));
+    }
+
+    @Test
+    public void truncatedByUtf8Bytes_flagged() throws Exception {
+        IEvaluationEngine engine = mock(IEvaluationEngine.class);
+        fireInline(engine, okWithPresentation("я".repeat(10)));   // 10 символов, 20 байт
+
+        EvalOutcome out = new EvaluationService(() -> 20).evaluate(targetWith(engine), mock(IBslStackFrame.class), "С", 5);
+
+        assertTrue(out.truncated());
+    }
+
+    @Test
+    public void truncatedValue_flagged() throws Exception {
+        IEvaluationEngine engine = mock(IEvaluationEngine.class);
+        fireInline(engine, okWithPresentation("x".repeat(20)));
+
+        EvalOutcome out = new EvaluationService(() -> 20).evaluate(targetWith(engine), mock(IBslStackFrame.class), "Строка", 5);
+
+        assertTrue(out.ok());
+        assertTrue("значение дошло до предела: помечено", out.truncated());
+    }
+
+    @Test
+    public void shortValue_notFlagged() throws Exception {
+        IEvaluationEngine engine = mock(IEvaluationEngine.class);
+        fireInline(engine, okWithPresentation("короткое"));
+
+        EvalOutcome out = new EvaluationService(() -> 20).evaluate(targetWith(engine), mock(IBslStackFrame.class), "Строка", 5);
+
+        assertTrue(out.ok());
+        assertFalse(out.truncated());
+    }
+
+    @Test
+    public void requestCarriesConfiguredLimit_defaultIs10240() throws Exception {
+        java.util.List<Integer> limits = new java.util.ArrayList<>();
+        IEvaluationEngine engine = mock(IEvaluationEngine.class);
+        doAnswer(inv -> {
+            IEvaluationRequest req = inv.getArgument(0);
+            limits.add(req.getMaxTextSize());
+            req.getEvaluationListener().evaluationComplete(okWithPresentation("a"));
+            return null;
+        }).when(engine).evaluateExpression(any(IEvaluationRequest.class));
+
+        service.evaluate(targetWith(engine), mock(IBslStackFrame.class), "1", 5);
+        new EvaluationService(() -> 777).evaluate(targetWith(engine), mock(IBslStackFrame.class), "1", 5);
+
+        assertEquals(java.util.List.of(10240, 777), limits);
+    }
+
     @Test
     public void evaluate_listenerNeverFires_returnsTimeoutError() throws Exception {
         IEvaluationEngine engine = mock(IEvaluationEngine.class); // evaluateExpression is a no-op

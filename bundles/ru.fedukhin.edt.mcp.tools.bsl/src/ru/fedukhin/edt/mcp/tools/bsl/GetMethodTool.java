@@ -15,6 +15,7 @@ import org.eclipse.core.resources.IProject;
 import org.eclipse.core.resources.IWorkspaceRoot;
 import org.eclipse.core.resources.ResourcesPlugin;
 import org.eclipse.core.runtime.CoreException;
+import ru.fedukhin.edt.mcp.core.api.ToolProperty;
 import ru.fedukhin.edt.mcp.core.api.IMcpTool;
 import ru.fedukhin.edt.mcp.core.api.ToolException;
 import ru.fedukhin.edt.mcp.tools.bsl.internal.BslAstReader;
@@ -22,6 +23,8 @@ import ru.fedukhin.edt.mcp.tools.bsl.internal.BslAstReader.MethodInfo;
 import ru.fedukhin.edt.mcp.tools.bsl.internal.BslParseException;
 
 public class GetMethodTool implements IMcpTool {
+
+    @Override public boolean readOnly() { return true; }
 
     private final Supplier<IWorkspaceRoot> rootSupplier;
     private final BslAstReader reader;
@@ -37,16 +40,16 @@ public class GetMethodTool implements IMcpTool {
     }
 
     @Override public String name() { return "get_method"; }
-    @Override public String description() { return "Get text and metadata of a specific procedure or function in a BSL module"; }
+    @Override public String description() { return "Get text and metadata of a specific procedure or function in a BSL module (reads the file on disk, not unsaved editor text)"; }
 
     @Override public Map<String, Object> inputSchema() {
         Map<String, Object> projectProp = new LinkedHashMap<>(); projectProp.put("type", "string");
         Map<String, Object> pathProp = new LinkedHashMap<>(); pathProp.put("type", "string");
         Map<String, Object> nameProp = new LinkedHashMap<>(); nameProp.put("type", "string");
         Map<String, Object> properties = new LinkedHashMap<>();
-        properties.put("project", projectProp);
-        properties.put("path", pathProp);
-        properties.put("name", nameProp);
+        properties.put("project", ToolProperty.described(projectProp, "EDT workspace project name"));
+        properties.put("path", ToolProperty.described(pathProp, "Project-relative BSL module path"));
+        properties.put("name", ToolProperty.described(nameProp, "Name of the BSL procedure or function"));
         Map<String, Object> schema = new LinkedHashMap<>();
         schema.put("type", "object");
         schema.put("properties", properties);

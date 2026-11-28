@@ -1,6 +1,7 @@
 package ru.fedukhin.edt.mcp.tests.tools;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.any;
@@ -135,6 +136,10 @@ public class CreateProjectToolTest {
         assertEquals("имя конфигурации — без точек проекта", "Мояконфигурация", cfg.getName());
         assertEquals("вариант встроенного языка — русский",
             com._1c.g5.v8.dt.metadata.mdclass.ScriptVariant.RUSSIAN, cfg.getScriptVariant());
+        assertEquals(7, cfg.getContainedObjects().size());
+        assertEquals(7L, cfg.getContainedObjects().stream().map(o -> o.getClassId()).distinct().count());
+        assertEquals(7L, cfg.getContainedObjects().stream().map(o -> o.getObjectId()).distinct().count());
+        assertTrue(cfg.getContainedObjects().stream().allMatch(o -> o.getObjectId() != null && o.getClassId() != null));
         assertEquals("ровно один язык", 1, cfg.getLanguages().size());
         assertTrue("язык по умолчанию — назначен", cfg.getDefaultLanguage() != null);
         assertEquals("язык по умолчанию — это единственный язык конфигурации",
@@ -309,8 +314,22 @@ public class CreateProjectToolTest {
     /** Режим родителя не прочитан — версия как запрошено (прежнее поведение). */
     @Test
     @SuppressWarnings("unchecked")
+    public void extensionCopiesAllControlledParentValues() throws Exception {
+        String parent = PARENT_CONFIG_MDO.replace("<name>Parent</name>",
+            "<name>Parent</name><defaultRunMode>OrdinaryApplication</defaultRunMode>"
+            + "<usePurposes>PersonalComputer</usePurposes><usePurposes>MobileDevice</usePurposes>");
+        String xml = (String) createExtension(parent, Version.V8_3_22)[0];
+        assertTrue(xml.contains("<defaultRunMode>OrdinaryApplication</defaultRunMode>"));
+        assertTrue(xml.contains("<usePurposes>PersonalComputer</usePurposes>"));
+        assertTrue(xml.contains("<usePurposes>MobileDevice</usePurposes>"));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
     public void call_extension_parentWithoutCompatibilityMode_keepsRequested() throws Exception {
         Object[] r = createExtension(PARENT_CONFIG_MDO, Version.V8_5_1);
+        assertFalse(((String) r[0]).contains("<defaultRunMode>"));
+        assertFalse(((String) r[0]).contains("<usePurposes>"));
         assertTrue((String) r[0], ((String) r[0]).contains(
             "<configurationExtensionCompatibilityMode>8.5.1</configurationExtensionCompatibilityMode>"));
         assertEquals(null, ((Map<String, Object>) r[1]).get("warning"));

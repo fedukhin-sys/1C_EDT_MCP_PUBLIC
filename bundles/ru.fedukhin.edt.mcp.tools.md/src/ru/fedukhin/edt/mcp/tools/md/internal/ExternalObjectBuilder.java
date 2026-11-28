@@ -6,10 +6,12 @@ import com._1c.g5.v8.dt.core.platform.IBmModelManager;
 import com._1c.g5.v8.dt.platform.services.core.dump.IExternalObjectDumper;
 import jakarta.inject.Inject;
 import java.io.IOException;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.ArrayList;
+import java.nio.file.StandardCopyOption;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -22,7 +24,9 @@ import org.eclipse.core.runtime.IProgressMonitor;
 import org.eclipse.core.runtime.IStatus;
 import org.eclipse.core.runtime.NullProgressMonitor;
 import org.eclipse.emf.ecore.EObject;
+import ru.fedukhin.edt.mcp.core.api.EdtErrorChain;
 import ru.fedukhin.edt.mcp.core.api.ToolException;
+import ru.fedukhin.edt.mcp.tools.infobase.internal.TransientRetry;
 
 /**
  * Сборка внешнего объекта в {@code .epf}/{@code .erf} штатным сервисом EDT
@@ -33,8 +37,9 @@ import ru.fedukhin.edt.mcp.core.api.ToolException;
  * нет ни строки подключения к ИБ, ни резолва {@code 1cv8.exe}, ни разбора его лога:
  * до v1.18.1 всё это делалось руками и требовало свободной служебной ИБ в аргументах.
  *
- * <p>Остаётся то, чего сервис не делает: удалить прошлый файл (иначе «dump вхолостую»
- * выглядит успехом), ограничить время и убедиться, что файл на диске непуст. Проверку
+ * <p>Остаётся то, чего сервис не делает: собрать во временный {@code .part}-файл (прежний
+ * результат цел при любом сбое, «dump вхолостую» не выглядит успехом), ограничить время,
+ * убедиться, что файл есть, непуст и свежий, и подменить цель атомарно. Проверку
  * синтаксиса BSL не делает никто — за это отвечает {@link BuildPrecheck} до вызова.
  *
  * <p>Сеймы ({@link ObjectResolver}, сам {@link IExternalObjectDumper}) позволяют тестам
@@ -47,19 +52,24 @@ public class ExternalObjectBuilder {
         EObject resolve(IProject project, String fqn) throws ToolException;
     }
 
-    /**
-     * Успех быстрее этого порога — повод предупредить: платформа умеет вернуться,
-     * не сделав ничего (класс BUG-18), а файл мог остаться от прошлой сборки.
-     */
-    private static final long SUSPICIOUS_BUILD_MS = 3_000L;
-
     /** @param outFile куда положить .epf/.erf */
     public record BuildRequest(IProject project, String fqn, Path outFile, int timeoutSeconds) { }
 
-    public record BuildOutcome(Path epfPath, long durationMs, List<String> warnings) { }
+    public record BuildOutcome(Path epfPath, long durationMs, List<String> warnings, long sizeBytes,
+                               java.time.Instant modifiedAt, String sha256, Map<String, Object> composition) { }
+
+    /** Допуск на грубую гранулярность mtime файловых систем. */
+    private static final long MTIME_TOLERANCE_MS = 2_000L;
+
+    /** Подмена цели готовым файлом; обязана быть атомарной. */
+    @FunctionalInterface
+    public interface FileMover {
+        void moveAtomically(Path source, Path target) throws IOException;
+    }
 
     private final IExternalObjectDumper dumper;
     private final ObjectResolver        resolver;
+    private final FileMover             mover;
 
     @Inject
     public ExternalObjectBuilder(IExternalObjectDumper dumper, IBmModelManager bmModelManager) {
@@ -68,51 +78,130 @@ public class ExternalObjectBuilder {
 
     /** Test seam. */
     public ExternalObjectBuilder(IExternalObjectDumper dumper, ObjectResolver resolver) {
+        this(dumper, resolver, (src, dst) -> Files.move(src, dst,
+            StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING));
+    }
+
+    /** Test seam: подмена файла. */
+    public ExternalObjectBuilder(IExternalObjectDumper dumper, ObjectResolver resolver,
+                                 FileMover mover) {
         this.dumper   = dumper;
         this.resolver = resolver;
+        this.mover    = mover;
+    }
+
+    @FunctionalInterface
+    public interface PartVerifier {
+        Map<String, Object> inspect(Path part) throws ToolException;
     }
 
     public BuildOutcome build(BuildRequest req) throws ToolException {
-        EObject object = resolver.resolve(req.project(), req.fqn());
-
-        // Файл мог остаться от прошлой сборки: без удаления «dump вхолостую» выглядит как успех.
-        try { Files.deleteIfExists(req.outFile()); }
-        catch (IOException e) { throw new ToolException("не удалось перезаписать " + req.outFile()
-                + ": " + e.getMessage(), e); }
-
-        long t0 = System.currentTimeMillis();
-        dump(req, object);
-        long durationMs = System.currentTimeMillis() - t0;
-
-        // Возврат без исключения ничего не гарантирует — верим только файлу на диске.
-        if (!Files.isRegularFile(req.outFile())) {
-            throw new ToolException("EDT завершил выгрузку без ошибки, но файл " + req.outFile()
-                + " не создан");
-        }
-        long size;
-        try { size = Files.size(req.outFile()); }
-        catch (IOException e) { throw new ToolException("не удалось прочитать " + req.outFile()
-                + ": " + e.getMessage(), e); }
-        if (size == 0) {
-            throw new ToolException("EDT завершил выгрузку без ошибки, но файл " + req.outFile()
-                + " пуст");
-        }
-
-        List<String> warnings = new ArrayList<>();
-        if (durationMs < SUSPICIOUS_BUILD_MS) {
-            warnings.add("выгрузка отработала за " + durationMs
-                + " мс — подозрительно быстро для реальной сборки (класс BUG-18): "
-                + "проверьте, что .epf действительно пересобран");
-        }
-        return new BuildOutcome(req.outFile(), durationMs, warnings);
+        return build(req, null);
     }
 
-    /** Пауза перед повтором после транзиентного «already connected». */
-    private static final long ALREADY_CONNECTED_RETRY_DELAY_MS = 1_000L;
+    public BuildOutcome build(BuildRequest req, PartVerifier verifier) throws ToolException {
+        EObject object = resolver.resolve(req.project(), req.fqn());
+
+        // EDT пишет во временный файл рядом с целью, прежний файл жив до самой подмены:
+        // неудачная сборка его не уничтожает (A7). Путь /Out не совпадает с целью.
+        Path target = req.outFile().toAbsolutePath().normalize();
+        Path part   = partPath(target);
+        var location = req.project() == null ? null : req.project().getLocation();
+        Path projectRoot = location == null || location.toFile() == null ? null : location.toFile().toPath().toAbsolutePath().normalize();
+        refuseInsideProjectBin(projectRoot, part);
+        if (Files.exists(part)) throw new ToolException("Временный файл уже существует: " + part);
+
+        long t0 = System.currentTimeMillis();
+        try {
+            dump(new BuildRequest(req.project(), req.fqn(), part, req.timeoutSeconds()), object);
+            long durationMs = System.currentTimeMillis() - t0;
+            verifyPart(part, t0);
+            List<String> warnings = projectRoot != null && target.startsWith(projectRoot)
+                    ? List.of("outPath находится в проекте EDT. Запись артефакта может запустить автосборку.")
+                    : List.of();
+            Map<String, Object> composition = verifier == null ? null : verifier.inspect(part);
+            BuildOutcome result;
+            try (var input = Files.newInputStream(part)) {
+                var digest = java.security.MessageDigest.getInstance("SHA-256");
+                try (var stream = new java.security.DigestInputStream(input, digest)) {
+                    long size = stream.transferTo(java.io.OutputStream.nullOutputStream());
+                    result = new BuildOutcome(req.outFile(), durationMs, warnings, size,
+                        Files.getLastModifiedTime(part).toInstant(), java.util.HexFormat.of().formatHex(digest.digest()), composition);
+                }
+            } catch (IOException | java.security.NoSuchAlgorithmException e) {
+                throw new ToolException("не удалось проверить результат сборки " + target + ": " + e.getMessage(), e);
+            }
+            replaceTarget(part, target);
+            return result;
+        } finally {
+            try { Files.deleteIfExists(part); } catch (IOException ignored) { /* best effort */ }
+        }
+    }
+
+    /** {@code Имя.epf} → {@code UUID.part.epf} в том же каталоге (та же ФС нужна для ATOMIC_MOVE). */
+    public static Path partPath(Path target) {
+        String name = target.getFileName().toString();
+        int dot = name.lastIndexOf('.');
+        String partName = java.util.UUID.randomUUID() + ".part" + (dot > 0 ? name.substring(dot) : "");
+        return target.resolveSibling(partName);
+    }
+
+    /**
+     * Временный файл в {@code bin/} проекта EDT принял бы за правку и запустил автосборку
+     * (в том числе зацикленную, см. заметку edt-epf-build-via-mcp), поэтому туда не пишем.
+     */
+    private static void refuseInsideProjectBin(Path projectRoot, Path part) throws ToolException {
+        if (projectRoot == null) return;
+        Path bin = projectRoot.resolve("bin");
+        if (part.toAbsolutePath().normalize().startsWith(bin)) {
+            throw new ToolException("outPath лежит в каталоге bin/ проекта (" + bin + "): временный "
+                + "файл сборки там запустил бы автосборку EDT. Укажите outPath вне проекта, "
+                + "например в каталоге _dist");
+        }
+    }
+
+    /** Возврат без исключения ничего не гарантирует — верим только файлу: есть, непуст, свежий. */
+    private static void verifyPart(Path part, long startedAtMs) throws ToolException {
+        if (!Files.isRegularFile(part)) {
+            throw new ToolException("EDT завершил выгрузку без ошибки, но файл " + part
+                + " не создан; прежний результат сохранён");
+        }
+        try {
+            if (Files.size(part) == 0) {
+                throw new ToolException("EDT завершил выгрузку без ошибки, но файл " + part
+                    + " пуст; прежний результат сохранён");
+            }
+            if (Files.getLastModifiedTime(part).toMillis() < startedAtMs - MTIME_TOLERANCE_MS) {
+                throw new ToolException("файл " + part + " старше начала сборки: EDT подсунул "
+                    + "кэш, а не результат; прежний результат сохранён");
+            }
+        } catch (IOException e) {
+            throw new ToolException("не удалось прочитать " + part + ": " + e.getMessage(), e);
+        }
+    }
+
+    private void replaceTarget(Path part, Path target) throws ToolException {
+        try {
+            mover.moveAtomically(part, target);
+        } catch (AtomicMoveNotSupportedException e) {
+            throw new ToolException("файловая система не поддерживает атомарную подмену "
+                + target + ": сборка отвергнута, прежний файл не тронут (копировать вместо "
+                + "подмены не будем)", e);
+        } catch (IOException e) {
+            throw new ToolException("не удалось заменить " + target + ": " + e.getMessage()
+                + "; прежний файл не тронут", e);
+        }
+    }
+
+    /** Сбой сервиса выгрузки, переданный как исключение, чтобы {@link TransientRetry} его оценил. */
+    private static final class DumpFailure extends Exception {
+        private static final long serialVersionUID = 1L;
+        DumpFailure(Throwable cause) { super(cause); }
+    }
 
     /**
      * Прогон {@link IExternalObjectDumper#dump} с ограничением по времени и одним повтором
-     * при транзиентном «already connected».
+     * при транзиентном сбое EDT ({@link TransientRetry}: «already connected» и гонка потоков синхронизации).
      *
      * <p>Первое обращение к ИБ проекта в свежем сеансе EDT переводит её в connected и при этом
      * падает {@code IllegalArgumentException "Infobase … is already connected"} (checkArgument в
@@ -121,14 +210,19 @@ public class ExternalObjectBuilder {
      * наружу как ошибку сборки.
      */
     private void dump(BuildRequest req, EObject object) throws ToolException {
-        Throwable cause = runDumpOnce(req, object);
-        if (cause == null) return;
-        if (isAlreadyConnected(cause)) {
-            sleepQuietly(ALREADY_CONNECTED_RETRY_DELAY_MS);
-            cause = runDumpOnce(req, object);
-            if (cause == null) return;
+        try {
+            TransientRetry.once(() -> {
+                Throwable cause = runDumpOnce(req, object);
+                if (cause != null) throw new DumpFailure(cause);
+                return null;
+            }, TransientRetry.ALREADY_CONNECTED.or(TransientRetry.FLOW_RACE));
+        } catch (DumpFailure e) {
+            throw toToolException(e.getCause());
+        } catch (ToolException | RuntimeException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new ToolException("сборка .epf не удалась: " + e, e);
         }
-        throw toToolException(cause);
     }
 
     /**
@@ -148,8 +242,12 @@ public class ExternalObjectBuilder {
         });
         try {
             Future<?> task = pool.submit(() -> {
-                dumper.dump(req.project(), object, req.outFile(), monitor);
-                return null;
+                try {
+                    dumper.dump(req.project(), object, req.outFile(), monitor);
+                    return null;
+                } finally {
+                    if (monitor.isCanceled()) Files.deleteIfExists(req.outFile());
+                }
             });
             try {
                 task.get(req.timeoutSeconds(), TimeUnit.SECONDS);
@@ -177,16 +275,17 @@ public class ExternalObjectBuilder {
             && cause.getMessage().toLowerCase(java.util.Locale.ROOT).contains("already connected");
     }
 
-    private static void sleepQuietly(long ms) {
-        try { Thread.sleep(ms); }
-        catch (InterruptedException e) { Thread.currentThread().interrupt(); }
-    }
-
     /**
      * Причина отказа сервиса → {@link ToolException} с actionable-подсказкой. Оригинальное
      * сообщение сохраняется всегда: EDT кладёт в него настоящую причину, домысливать её нельзя.
      */
     private static ToolException toToolException(Throwable cause) {
+        if (cause instanceof CoreException e && noDevelopingApplication(e)) {
+            return new ToolException("EDT не смог собрать внешний объект: " + describe(e.getStatus())
+                + "\nПредусловие сборки: у базового проекта конфигурации есть разрабатываемое приложение на "
+                + "информационной базе. Свяжите базовый проект с базой (associate_infobase) и начните на ней "
+                + "разработку приложения в EDT, затем повторите сборку", e);
+        }
         if (cause instanceof CoreException e) {
             return new ToolException("EDT не смог собрать внешний объект: " + describe(e.getStatus())
                 + "; если причина в отсутствии информационной базы у проекта — свяжите проект с ИБ "
@@ -202,6 +301,16 @@ public class ExternalObjectBuilder {
         }
         if (cause instanceof RuntimeException e) throw e;
         return new ToolException("сборка .epf не удалась: " + cause, cause);
+    }
+
+    /** Отказ {@code AbstractExternalObjectOperator}: текст сверен по messages.properties бандла platform.services.core. */
+    private static boolean noDevelopingApplication(CoreException e) {
+        for (String message : EdtErrorChain.messages(e)) {
+            if (message.contains("разрабатываемых приложений") || message.contains("no developing infobase applications")) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** Текст статуса вместе с children: EDT кладёт настоящую причину во вложенные статусы. */
@@ -227,7 +336,10 @@ public class ExternalObjectBuilder {
         BmObjectResolver(IBmModelManager bmModelManager) { this.bmModelManager = bmModelManager; }
 
         @Override public EObject resolve(IProject project, String fqn) throws ToolException {
-            bmModelManager.waitModelSynchronization(project);
+            if (!BmSyncWaiter.awaitModelOrWarnNoRefresh(bmModelManager, project)) {
+                throw new ToolException("модель проекта '" + project.getName()
+                    + "' не синхронизирована: сборка по устаревшей модели могла бы дать неверный файл");
+            }
             IBmModel model = bmModelManager.getModel(project);
             if (model == null) {
                 throw new ToolException("проект '" + project.getName()

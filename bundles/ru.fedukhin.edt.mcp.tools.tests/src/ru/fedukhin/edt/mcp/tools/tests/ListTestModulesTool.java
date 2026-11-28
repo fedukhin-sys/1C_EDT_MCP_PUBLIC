@@ -23,6 +23,7 @@ import org.eclipse.core.resources.IWorkspaceRoot;
 import org.eclipse.core.resources.ResourcesPlugin;
 import org.eclipse.core.runtime.CoreException;
 import org.eclipse.emf.ecore.EObject;
+import ru.fedukhin.edt.mcp.core.api.ToolProperty;
 import ru.fedukhin.edt.mcp.core.api.IMcpTool;
 import ru.fedukhin.edt.mcp.core.api.ToolException;
 import ru.fedukhin.edt.mcp.tools.tests.internal.TestModuleHeuristic;
@@ -35,10 +36,12 @@ import ru.fedukhin.edt.mcp.tools.tests.internal.TestModuleHeuristic;
  */
 public final class ListTestModulesTool implements IMcpTool {
 
+    @Override public boolean readOnly() { return true; }
+
     private static final Pattern RU_TEST_METHOD = Pattern.compile(
-            "(?im)^\\s*Процедура\\s+Тест_[\\w\\p{L}]+\\s*\\(");
+            "(?imU)^\\s*Процедура\\s+Тест_[\\w\\p{L}]+\\s*\\(");
     private static final Pattern EN_TEST_METHOD = Pattern.compile(
-            "(?im)^\\s*Procedure\\s+Test_[\\w\\p{L}]+\\s*\\(");
+            "(?imU)^\\s*Procedure\\s+Test_[\\w\\p{L}]+\\s*\\(");
 
     private final Supplier<IWorkspaceRoot> rootSupplier;
     private final IBmModelManager bm;
@@ -69,9 +72,9 @@ public final class ListTestModulesTool implements IMcpTool {
 
     @Override public Map<String, Object> inputSchema() {
         Map<String, Object> properties = new LinkedHashMap<>();
-        properties.put("project",  Map.of("type", "string"));
-        properties.put("language", Map.of("type", "string",
-                "enum", List.of("ru", "en", "both")));
+        properties.put("project",  Map.of("type", "string", "description", "EDT workspace project name"));
+        properties.put("language", ToolProperty.described(Map.of("type", "string",
+                "enum", List.of("ru", "en", "both")), "Filter test discovery by language"));
         Map<String, Object> schema = new LinkedHashMap<>();
         schema.put("type", "object");
         schema.put("properties", properties);

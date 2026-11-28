@@ -20,6 +20,19 @@ public final class EventLogQuery {
     public Set<String> userUuids = Collections.emptySet();
     public Set<String> applications = Collections.emptySet();
     public Set<String> events = Collections.emptySet();
+    private Set<String> excludedNames = Set.of();
+    private List<String> excludedPrefixes = List.of();
+
+    public void excludeEvents(List<String> patterns) {
+        var names = new HashSet<String>();
+        var prefixes = new java.util.ArrayList<String>();
+        if (patterns != null) for (String value : patterns) {
+            if (value.endsWith("*")) prefixes.add(value.substring(0,value.length()-1));
+            else names.add(value);
+        }
+        excludedNames = names;
+        excludedPrefixes = prefixes;
+    }
     public String eventContains;
     public String commentContains;
     public String metadataContains;
@@ -81,6 +94,7 @@ public final class EventLogQuery {
                 if (uu == null || !userUuids.contains(uu)) return false;
             }
             if (!applications.isEmpty() && (ev.application == null || !applications.contains(ev.application))) return false;
+            if (ev.event != null && (excludedNames.contains(ev.event) || excludedPrefixes.stream().anyMatch(ev.event::startsWith))) return false;
             if (!events.isEmpty() && (ev.event == null || !events.contains(ev.event))) return false;
             if (eventContains != null && !eventContains.isEmpty()) {
                 if (ev.event == null || !ev.event.toLowerCase(Locale.ROOT).contains(eventContains.toLowerCase(Locale.ROOT))) return false;

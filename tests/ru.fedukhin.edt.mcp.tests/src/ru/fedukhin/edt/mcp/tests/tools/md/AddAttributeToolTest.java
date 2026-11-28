@@ -44,6 +44,16 @@ public class AddAttributeToolTest {
                 tool.description().contains("set_md_property"));
     }
 
+    @Test
+    public void unknownArgumentHint_pointsSynonymAndCommentToSetMdProperty() {
+        AddAttributeTool tool = new AddAttributeTool(
+                () -> mock(IWorkspaceRoot.class), new MdObjectRegistry(),
+                new TypeStringParser(), mock(MdoFileEditor.class));
+        assertTrue(tool.unknownArgumentHint("synonym").contains("set_md_property"));
+        assertTrue(tool.unknownArgumentHint("comment").contains("set_md_property"));
+        assertNull(tool.unknownArgumentHint("zzz"));
+    }
+
     private final MdObjectRegistry registry = new MdObjectRegistry();
     private final TypeStringParser parser   = new TypeStringParser();
 
@@ -176,5 +186,154 @@ public class AddAttributeToolTest {
         verify(mdoEditor).addRegisterAttribute(any(), cap.capture());
         assertEquals("Resource",         cap.getValue().role());
         assertEquals(List.of("Number(15,2)"), cap.getValue().types());
+    }
+
+    // ---------------- T97: проверки имён и типов (A35) ----------------
+
+    private static final String MDO_NS = "xmlns:mdclass='http://g5.1c.ru/v8/dt/metadata/mdclass'";
+
+    /** .mdo в памяти: что записал редактор, лежит в {@code saved}. */
+    private static IFile mdoInMemory(String xml, java.util.List<byte[]> saved) throws Exception {
+        IFile file = mock(IFile.class);
+        when(file.exists()).thenReturn(true);
+        when(file.getName()).thenReturn("X.mdo");
+        when(file.getFullPath()).thenReturn(new org.eclipse.core.runtime.Path("/Demo/src/X/X.mdo"));
+        when(file.getContents()).thenAnswer(inv -> (java.io.InputStream) new java.io.ByteArrayInputStream(
+            saved.isEmpty() ? xml.getBytes(java.nio.charset.StandardCharsets.UTF_8) : saved.get(saved.size() - 1)));
+        org.mockito.Mockito.doAnswer(inv -> {
+            saved.add(((java.io.InputStream) inv.getArgument(0)).readAllBytes());
+            return null;
+        }).when(file).setContents(any(java.io.InputStream.class), org.mockito.ArgumentMatchers.anyBoolean(),
+            org.mockito.ArgumentMatchers.anyBoolean(), any());
+        return file;
+    }
+
+    private AddAttributeTool realEditorTool(IFile mdo) {
+        IProject project = mock(IProject.class);
+        when(project.exists()).thenReturn(true);
+        when(project.isOpen()).thenReturn(true);
+        when(project.getName()).thenReturn("Demo");
+        when(project.getFile(anyString())).thenAnswer(inv -> {
+            String path = inv.getArgument(0);
+            if (path.endsWith("/X/X.mdo")) return mdo;
+            IFile absent = mock(IFile.class);
+            when(absent.exists()).thenReturn(false);
+            return absent;
+        });
+        IWorkspaceRoot root = mock(IWorkspaceRoot.class);
+        when(root.getProject("Demo")).thenReturn(project);
+        return new AddAttributeTool(() -> root, registry, parser, new MdoFileEditor());
+    }
+
+    private static final String REGISTER_MDO = "<mdclass:InformationRegister " + MDO_NS + "><name>X</name>"
+        + "<resources uuid='r'><name>Сумма</name><type><types>Number</types></type></resources>"
+        + "<dimensions uuid='d'><name>Клиент</name><type><types>String</types></type></dimensions>"
+        + "</mdclass:InformationRegister>";
+
+    private static final String CATALOG_MDO = "<mdclass:Catalog " + MDO_NS + "><name>X</name>"
+        + "<attributes uuid='a'><name>Article</name><type><types>String</types></type></attributes>"
+        + "</mdclass:Catalog>";
+
+    private void refusedWithoutWrite(String fqn, String mdoXml, String name, Object type, String role,
+                                     String fragment) throws Exception {
+        java.util.List<byte[]> saved = new java.util.ArrayList<>();
+        AddAttributeTool tool = realEditorTool(mdoInMemory(mdoXml, saved));
+        java.util.Map<String, Object> args = new java.util.HashMap<>(Map.of(
+            "project", "Demo", "fqn", fqn, "name", name, "type", type));
+        if (role != null) args.put("role", role);
+        try {
+            tool.call(args);
+            fail("ожидался отказ для '" + name + "'");
+        } catch (ToolException e) {
+            assertTrue(e.getMessage(), e.getMessage().contains(fragment));
+        }
+        assertTrue("при отказе файл не пишется", saved.isEmpty());
+    }
+
+    @Test
+    public void sameNameAsResource_refused() throws Exception {
+        refusedWithoutWrite("InformationRegister.X", REGISTER_MDO, "Сумма", "Number(15,2)", "Dimension",
+            "a resource");
+    }
+
+    @Test
+    public void sameNameOtherCase_refused() throws Exception {
+        refusedWithoutWrite("Catalog.X", CATALOG_MDO, "ARTICLE", "String(10)", null, "case-insensitively");
+    }
+
+    @Test
+    public void standardAttributeName_refused() throws Exception {
+        refusedWithoutWrite("Catalog.X", CATALOG_MDO, "Code", "String(10)", null, "standard attribute");
+        refusedWithoutWrite("Catalog.X", CATALOG_MDO, "Код", "String(10)", null, "standard attribute");
+    }
+
+    @Test
+    public void invalidName_refused() throws Exception {
+        refusedWithoutWrite("Catalog.X", CATALOG_MDO, "Имя.Точка", "String(10)", null, "not a valid 1C name");
+        refusedWithoutWrite("Catalog.X", CATALOG_MDO, "1Цифра", "String(10)", null, "not a valid 1C name");
+    }
+
+    @Test
+    public void compositeStringWithoutLength_refused() throws Exception {
+        refusedWithoutWrite("Catalog.X", CATALOG_MDO, "Составной",
+            List.of("String", "CatalogRef.Партнёры"), null, "unbounded 'String'");
+    }
+
+    @Test
+    public void compositeStringWithLength_ok() throws Exception {
+        java.util.List<byte[]> saved = new java.util.ArrayList<>();
+        realEditorTool(mdoInMemory(CATALOG_MDO, saved)).call(Map.of("project", "Demo", "fqn", "Catalog.X",
+            "name", "Составной", "type", List.of("String(100)", "CatalogRef.Партнёры")));
+        assertEquals(1, saved.size());
+    }
+
+    @Test
+    public void compositeStringLength_writtenInAnyPosition() throws Exception {
+        java.util.List<byte[]> saved = new java.util.ArrayList<>();
+        realEditorTool(mdoInMemory(CATALOG_MDO, saved)).call(Map.of("project", "Demo", "fqn", "Catalog.X",
+            "name", "Составной", "type", List.of("CatalogRef.X", "String(100)", "Number(10,2)")));
+        String xml = new String(saved.get(0), java.nio.charset.StandardCharsets.UTF_8);
+        assertTrue(xml, xml.contains("<length>100</length>"));
+        assertTrue(xml, xml.contains("<precision>10</precision>"));
+        assertTrue(xml, xml.indexOf("<types>String</types>") < xml.indexOf("<stringQualifiers>"));
+    }
+
+    @Test
+    public void singleStringWithoutLength_ok() throws Exception {
+        java.util.List<byte[]> saved = new java.util.ArrayList<>();
+        realEditorTool(mdoInMemory(CATALOG_MDO, saved)).call(Map.of("project", "Demo", "fqn", "Catalog.X",
+            "name", "Описание", "type", "String"));
+        assertEquals(1, saved.size());
+    }
+
+    @Test
+    public void refToMissingObject_warns() throws Exception {
+        java.util.List<byte[]> saved = new java.util.ArrayList<>();
+        AddAttributeTool tool = realEditorTool(mdoInMemory(CATALOG_MDO, saved));
+        ru.fedukhin.edt.mcp.core.api.ToolWarnings.begin();
+        List<String> warnings;
+        try {
+            tool.call(Map.of("project", "Demo", "fqn", "Catalog.X", "name", "Партнёр", "type", "CatalogRef.Партнёры"));
+        } finally {
+            warnings = ru.fedukhin.edt.mcp.core.api.ToolWarnings.end();
+        }
+        assertEquals("запись идёт, предупреждение одно", 1, saved.size());
+        assertEquals(warnings.toString(), 1, warnings.size());
+        assertTrue(warnings.get(0), warnings.get(0).contains("Catalog.Партнёры"));
+    }
+
+    @Test
+    public void refToExistingObject_noWarning() throws Exception {
+        java.util.List<byte[]> saved = new java.util.ArrayList<>();
+        AddAttributeTool tool = realEditorTool(mdoInMemory(CATALOG_MDO, saved));
+        ru.fedukhin.edt.mcp.core.api.ToolWarnings.begin();
+        List<String> warnings;
+        try {
+            // Catalog.X лежит в проекте (mdoInMemory отвечает по пути X/X.mdo)
+            tool.call(Map.of("project", "Demo", "fqn", "Catalog.X", "name", "Сам", "type", "CatalogRef.X"));
+        } finally {
+            warnings = ru.fedukhin.edt.mcp.core.api.ToolWarnings.end();
+        }
+        assertTrue(warnings.toString(), warnings.isEmpty());
     }
 }

@@ -24,6 +24,7 @@
         <module>bundles/ru.fedukhin.edt.mcp.core</module>
         <module>bundles/ru.fedukhin.edt.mcp.tools.edt</module>
         <module>bundles/ru.fedukhin.edt.mcp.tools.bsl</module>
+        <module>bundles/ru.fedukhin.edt.mcp.tools.bslsem</module>
         <module>bundles/ru.fedukhin.edt.mcp.tools.infobase</module>
         <module>bundles/ru.fedukhin.edt.mcp.tools.eventlog</module>
         <module>bundles/ru.fedukhin.edt.mcp.tools.client</module>

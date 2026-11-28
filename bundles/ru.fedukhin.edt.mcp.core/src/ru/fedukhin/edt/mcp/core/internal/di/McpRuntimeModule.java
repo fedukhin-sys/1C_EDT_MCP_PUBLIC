@@ -39,9 +39,15 @@ public class McpRuntimeModule extends AbstractModule {
         return new ToolRegistry(tools);
     }
 
+    /**
+     * Ключ запрашивается при первом обезличивании, а не при сборке графа: сбой хранилища секретов в провайдере
+     * не давал создать {@code McpHttpService}, и весь сервер молчал (см. {@code EquinoxSecureStringStore.put}).
+     * Без ключа закрыты только инструменты с данными базы: {@code IPrivacyFilter.unavailableReason}.
+     */
     @Provides @Singleton
     Pseudonymizer pseudonymizer(SecureTokenStore tokens) {
-        return new Pseudonymizer(tokens.getOrGeneratePrivacyKey().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        return new Pseudonymizer(
+            () -> tokens.getOrGeneratePrivacyKey().getBytes(java.nio.charset.StandardCharsets.UTF_8));
     }
 
     @Provides @Singleton

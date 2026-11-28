@@ -31,16 +31,31 @@ public class BearerAuthFilter implements Filter {
         HttpServletResponse hresp = (HttpServletResponse) resp;
         String header = hreq.getHeader("Authorization");
         if (header == null || !header.startsWith(PREFIX)) {
-            hresp.sendError(401);
+            reject(hresp);
             return;
         }
         String presented = header.substring(PREFIX.length());
-        String expected = tokenSupplier.get();
+        String expected;
+        try {
+            expected = tokenSupplier.get();
+        } catch (RuntimeException e) {
+            // Токена нет — сверять не с чем: запрос не проходит, а клиент видит ответ, а не трассу Jetty.
+            org.eclipse.core.runtime.Platform.getLog(BearerAuthFilter.class).log(
+                org.eclipse.core.runtime.Status.warning("MCP: bearer-токен недоступен: " + e.getMessage(), e));
+            HttpBodies.writeError(hresp, 503, HttpBodies.rpcCodeFor(503), HttpBodies.messageFor(503));
+            return;
+        }
         if (!constantTimeEquals(presented, expected)) {
-            hresp.sendError(401);
+            reject(hresp);
             return;
         }
         chain.doFilter(req, resp);
+    }
+
+    /** 401 с читаемым JSON-RPC телом: голый sendError даёт пустой ответ без Content-Type. */
+    private static void reject(HttpServletResponse resp) throws IOException {
+        resp.setHeader("WWW-Authenticate", "Bearer");
+        HttpBodies.writeError(resp, 401, HttpBodies.rpcCodeFor(401), HttpBodies.messageFor(401));
     }
 
     private static boolean constantTimeEquals(String a, String b) {

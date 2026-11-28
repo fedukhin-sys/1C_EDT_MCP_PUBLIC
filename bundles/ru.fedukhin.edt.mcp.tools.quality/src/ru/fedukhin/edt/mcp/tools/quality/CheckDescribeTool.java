@@ -1,6 +1,7 @@
 package ru.fedukhin.edt.mcp.tools.quality;
 
 import jakarta.inject.Inject;
+import ru.fedukhin.edt.mcp.core.api.ToolProperty;
 import ru.fedukhin.edt.mcp.core.api.IMcpTool;
 import ru.fedukhin.edt.mcp.core.api.ToolException;
 import ru.fedukhin.edt.mcp.tools.quality.internal.CheckCatalog;
@@ -17,6 +18,8 @@ import java.util.Optional;
 
 /** {@code check_describe} — describe one check; surfaces standardRef when available. */
 public class CheckDescribeTool implements IMcpTool {
+
+    @Override public boolean readOnly() { return true; }
 
     private final CheckCatalog               catalog;
     private final StandardReferenceResolver  standardRef;
@@ -37,7 +40,7 @@ public class CheckDescribeTool implements IMcpTool {
     @Override public Map<String, Object> inputSchema() {
         Map<String, Object> str = new LinkedHashMap<>(); str.put("type", "string");
         Map<String, Object> properties = new LinkedHashMap<>();
-        properties.put("checkId", new LinkedHashMap<>(str));
+        properties.put("checkId", ToolProperty.described(new LinkedHashMap<>(str), "Identifier of an EDT check"));
         Map<String, Object> schema = new LinkedHashMap<>();
         schema.put("type", "object");
         schema.put("properties", properties);

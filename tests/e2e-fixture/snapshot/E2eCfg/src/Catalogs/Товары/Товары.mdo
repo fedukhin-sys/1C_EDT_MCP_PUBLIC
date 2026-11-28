@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<mdclass:Catalog xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="c15b5cd2-ec8e-4674-ae5a-782632e70d88">
+  <producedTypes>
+    <objectType typeId="e8ab17e9-4514-4f87-bb9f-8f2972816358" valueTypeId="448dd887-a30e-475e-b059-9d80bfcdf460"/>
+    <refType typeId="73cdfd9a-e9bd-47b1-8cee-f811e0deb6a7" valueTypeId="9e66bd19-dfc2-4ba2-ace4-a7e04804db05"/>
+    <selectionType typeId="fdc2ddd0-3052-4ecd-b290-a4e99f714f9e" valueTypeId="90ac80d9-f46e-41e8-b9e1-629cca6c88eb"/>
+    <listType typeId="992a40cb-42fa-4048-a874-634781ac90e1" valueTypeId="7ddc697d-d92f-469c-826e-6ca02fdc3d80"/>
+    <managerType typeId="c11c920d-793b-4187-b58f-fc138ca3cffe" valueTypeId="24ba42ec-b2b3-4a22-888d-978c820b71a1"/>
+  </producedTypes>
+  <name>Товары</name>
+  <synonym>
+    <key>ru</key>
+    <value>Товары</value>
+  </synonym>
+  <dataLockControlMode>Managed</dataLockControlMode>
+  <defaultObjectForm>Catalog.Товары.Form.ФормаЭлемента</defaultObjectForm>
+  <attributes uuid="3a676816-b00b-498c-aa86-d6967c2bc289">
+    <name>Артикул</name>
+    <type>
+      <types>String</types>
+      <stringQualifiers/>
+    </type>
+  </attributes>
+  <attributes uuid="408870af-40d9-4f20-b178-8e23a5be2edd">
+    <type>
+      <types>String</types>
+      <stringQualifiers/>
+    </type>
+    <name>SKU</name>
+  </attributes>
+  <forms uuid="612b1396-cca1-430e-b076-bb306d87c80e">
+    <name>ФормаЭлемента</name>
+  </forms>
+  <forms uuid="7f5be7c8-0a82-4d13-ae97-f152c07b69cb">
+    <name>ФормаБезРеквизита</name>
+  </forms>
+</mdclass:Catalog>

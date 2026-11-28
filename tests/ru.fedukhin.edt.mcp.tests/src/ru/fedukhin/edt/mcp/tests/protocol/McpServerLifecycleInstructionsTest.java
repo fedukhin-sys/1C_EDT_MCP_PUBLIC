@@ -47,6 +47,16 @@ public class McpServerLifecycleInstructionsTest {
         assertTrue("instructions must spell out the BLOCKER/WARN triage so clients can act on it, "
                 + "actual: " + instructions,
                 instructions.contains("BLOCKER") && instructions.contains("WARN"));
+        for (String part : new String[] {"open_project", "close_project", "waitSeconds", "jobId", "`deployed`",
+                "cancel_job"}) {
+            assertTrue("instructions must explain the job answer, missing " + part, instructions.contains(part));
+        }
+        assertFalse("severity-only blocker rule contradicts 'never skip a marker because of its severity'",
+                instructions.contains("any marker with `summary.blocker`"));
+        assertFalse("minor/trivial must not be skipped wholesale",
+                instructions.contains("any `summary.minor` or `summary.trivial`"));
+        assertTrue("HUNG means the job is still running and holds the lock",
+                instructions.contains("HUNG") && instructions.contains("still working"));
     }
 
     /**
@@ -54,8 +64,13 @@ public class McpServerLifecycleInstructionsTest {
      * нескольких портов. Инструкция обязана называть обслуживаемый workspace,
      * чтобы сессия могла обнаружить, что попала не туда, ещё до первого вызова.
      */
+    /**
+     * Список проектов в инструкции не публикуем: он фиксируется при сборке транспорта и
+     * устаревает, когда проекты открываются позже (подтверждено вживую: сервер писал
+     * «открытых проектов нет» при 27 открытых). Сверять проект — через get_workspace_info.
+     */
     @Test
-    public void instructions_nameWorkspaceAndProjects() {
+    public void buildInstructions_hasNoProjectList_andNamesWorkspace() {
         McpServerLifecycle.WorkspaceIdentity id = new McpServerLifecycle.WorkspaceIdentity(
                 "E:\\EDTProjects\\Demo", java.util.List.of("Demo", "Demo.Расширение"));
 
@@ -63,10 +78,19 @@ public class McpServerLifecycleInstructionsTest {
 
         assertTrue("инструкция должна называть путь workspace, actual: " + text,
                 text.contains("E:\\EDTProjects\\Demo"));
-        assertTrue("инструкция должна перечислять проекты, actual: " + text,
-                text.contains("Demo.Расширение"));
+        assertTrue("инструкция должна отсылать к get_workspace_info, actual: " + text,
+                text.contains("get_workspace_info"));
+        assertFalse("инструкция не должна содержать список проектов, actual: " + text,
+                text.contains("Открытые проекты") || text.contains("Demo.Расширение"));
+        assertFalse("заглушки «открытых проектов нет» быть не должно, actual: " + text,
+                text.contains("открытых проектов нет"));
+        assertTrue("запрет записи — только при ненайденном проекте, actual: " + text,
+                text.contains("не найден в ответе get_workspace_info")
+                        && text.contains("НЕ выполняйте"));
         assertTrue("политика precheck должна сохраниться", text.contains("check_list_markers"));
         assertTrue("политика precheck должна сохраниться", text.contains("BLOCKER"));
+        assertTrue("вывод мягкий: проект мог быть закрыт, actual: " + text,
+                text.contains("вероятно") && text.contains("только открытые проекты"));
     }
 
     /** Вне рабочей области (headless-тесты) политика обязана остаться, а заглушек быть не должно. */

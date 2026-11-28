@@ -9,6 +9,23 @@ public final class DebugArgs {
 
     private DebugArgs() {}
 
+    /**
+     * Ключ базы для флага ПДн: база серверной сессии, а не аргумент клиента, поэтому подложить её
+     * нельзя. Сессии нет — {@code null}: база неизвестна, значит обезличиваем.
+     */
+    public static String sessionInfobaseKey(DebugSessionRegistry registry, Map<String, Object> args) {
+        if (registry == null || args == null || !(args.get("debugSessionId") instanceof String id)) {
+            return null;
+        }
+        UUID uuid;
+        try {
+            uuid = UUID.fromString(id);
+        } catch (IllegalArgumentException e) {
+            return null; // Отказ по неверному id даст сам инструмент; ключа нет.
+        }
+        return registry.get(uuid).map(DebugSession::infobase).filter(s -> !s.isBlank()).orElse(null);
+    }
+
     /** Required string arg. */
     public static String stringArg(Map<String, Object> args, String key) throws ToolException {
         Object v = args == null ? null : args.get(key);

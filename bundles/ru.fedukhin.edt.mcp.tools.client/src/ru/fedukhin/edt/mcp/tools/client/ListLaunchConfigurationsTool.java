@@ -22,6 +22,8 @@ import ru.fedukhin.edt.mcp.tools.client.internal.LaunchConfigService;
  */
 public class ListLaunchConfigurationsTool implements IMcpTool {
 
+    @Override public boolean readOnly() { return true; }
+
     private final LaunchConfigService service;
     private final InfobaseLookup lookup;
 

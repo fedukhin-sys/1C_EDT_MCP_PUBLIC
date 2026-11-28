@@ -14,9 +14,12 @@ import org.eclipse.core.resources.IWorkspaceRoot;
 import org.eclipse.core.resources.ResourcesPlugin;
 import org.eclipse.core.runtime.IPath;
 import ru.fedukhin.edt.mcp.core.api.IMcpTool;
+import ru.fedukhin.edt.mcp.core.api.IProjectReadiness;
 import ru.fedukhin.edt.mcp.core.api.ToolException;
 
 public class GetWorkspaceInfoTool implements IMcpTool {
+
+    @Override public boolean readOnly() { return true; }
 
     private final Supplier<IWorkspaceRoot> rootSupplier;
     private final IRuntimeRegistry runtimeRegistry;
@@ -46,7 +49,7 @@ public class GetWorkspaceInfoTool implements IMcpTool {
     }
 
     @Override public String name() { return "get_workspace_info"; }
-    @Override public String description() { return "Get workspace root path, project counts, and registered 1C runtime versions"; }
+    @Override public String description() { return "Get workspace root path, project counts and readiness, active synchronization, and registered 1C runtime versions"; }
 
     @Override public Map<String, Object> inputSchema() {
         Map<String, Object> schema = new LinkedHashMap<>();
@@ -89,8 +92,46 @@ public class GetWorkspaceInfoTool implements IMcpTool {
         out.put("runtimeVersions", versions);
         out.put("defaultRuntimeVersion", maxVersion == null ? null : maxVersion.toString());
         out.put("projects", projectNames);
+        IProjectReadiness readiness = name -> IProjectReadiness.find().status(name);
+        var states = new LinkedHashMap<String, Object>();
+        Boolean active = false;
+        for (String name : projectNames) {
+            var state = readiness.describe(name);
+            states.put(name, state);
+            if (Boolean.TRUE.equals(state.get("flowActive"))) active = true;
+            else if (state.get("flowActive") == null && !Boolean.TRUE.equals(active)) active = null;
+        }
+        out.put("projectReadiness", states);
+        out.put("syncFlowActive", active);
         out.put("port", portSupplier.getAsInt());
         out.put("pid", ProcessHandle.current().pid());
+        var core = org.osgi.framework.FrameworkUtil.getBundle(IMcpTool.class);
+        out.put("serverVersion", core == null ? "0.0.0.unknown" : core.getVersion().toString());
+        var context = core == null ? null : core.getBundleContext();
+        var bundles = new ArrayList<Map<String, Object>>();
+        if (context != null) {
+            for (var bundle : context.getBundles()) {
+                String name = bundle.getSymbolicName();
+                if (name != null && name.startsWith("ru.fedukhin.edt.mcp.")) {
+                    bundles.add(Map.of("name", name, "version", bundle.getVersion().toString(),
+                        "state", bundleState(bundle.getState())));
+                }
+            }
+            bundles.sort(java.util.Comparator.comparing(row -> row.get("name").toString()));
+        }
+        out.put("bundles", bundles);
         return out;
+    }
+
+    private static String bundleState(int state) {
+        return switch (state) {
+            case org.osgi.framework.Bundle.ACTIVE -> "ACTIVE";
+            case org.osgi.framework.Bundle.STARTING -> "STARTING";
+            case org.osgi.framework.Bundle.STOPPING -> "STOPPING";
+            case org.osgi.framework.Bundle.INSTALLED -> "INSTALLED";
+            case org.osgi.framework.Bundle.RESOLVED -> "RESOLVED";
+            case org.osgi.framework.Bundle.UNINSTALLED -> "UNINSTALLED";
+            default -> "UNKNOWN";
+        };
     }
 }

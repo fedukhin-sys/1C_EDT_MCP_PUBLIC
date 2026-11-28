@@ -128,8 +128,7 @@ public class UpdateProjectFromInfobaseToolTest {
         Map<String, Object> properties = (Map<String, Object>) tool().inputSchema().get("properties");
         String infobase = String.valueOf(((Map<String, Object>) properties.get("infobase")).get("description"));
 
-        assertTrue(infobase, infobase.contains("an extension project without its own association uses its parent "
-            + "configuration's infobase"));
+        assertTrue(infobase, infobase.contains("An unbound extension uses its parent configuration's infobase"));
     }
 
     @Test
@@ -222,5 +221,45 @@ public class UpdateProjectFromInfobaseToolTest {
 
         assertEquals(JobStatus.SUCCEEDED, job.status());
         assertEquals("правки проекта Demo остались", job.result().get("warning"));
+    }
+
+    /** T104: потерянная связь проекта с базой — понятный отказ с лечением, а не внутреннее исключение EDT. */
+    @Test
+    public void connectionNotRegistered_failsJobWithAssociateHint() throws Exception {
+        UpdateProjectFromInfobaseTool tool = tool();
+        String original = "Connection is not registered for infobase DemoIB "
+            + "OnDemandSynchronizationStrategy [project=null, connections={}]";
+        when(updater.update(any(), any(), anyBoolean(), any())).thenThrow(new IllegalStateException(original));
+
+        McpJob job = job(tool.call(Map.of("project", "Demo")));
+
+        assertEquals(JobStatus.FAILED, job.status());
+        assertTrue(job.error(), job.error().contains("associate_infobase"));
+        assertTrue("подлинный текст сохранён: " + job.error(), job.error().contains(original));
+    }
+
+    @Test
+    public void connectionNotRegistered_inCauseChain_isRecognized() throws Exception {
+        UpdateProjectFromInfobaseTool tool = tool();
+        when(updater.update(any(), any(), anyBoolean(), any())).thenThrow(new RuntimeException("обёртка",
+            new IllegalStateException("Connection is not registered for infobase DemoIB")));
+
+        McpJob job = job(tool.call(Map.of("project", "Demo")));
+
+        assertTrue(job.error(), job.error().contains("associate_infobase"));
+    }
+
+    /** Другие IllegalStateException подсказку не получают: иначе чужая ошибка лечилась бы не тем лекарством. */
+    @Test
+    public void otherIllegalState_isNotRewritten() throws Exception {
+        UpdateProjectFromInfobaseTool tool = tool();
+        when(updater.update(any(), any(), anyBoolean(), any()))
+            .thenThrow(new IllegalStateException("Workspace is closed"));
+
+        McpJob job = job(tool.call(Map.of("project", "Demo")));
+
+        assertEquals(JobStatus.FAILED, job.status());
+        assertTrue(job.error(), job.error().contains("Workspace is closed"));
+        assertTrue(job.error(), !job.error().contains("associate_infobase"));
     }
 }

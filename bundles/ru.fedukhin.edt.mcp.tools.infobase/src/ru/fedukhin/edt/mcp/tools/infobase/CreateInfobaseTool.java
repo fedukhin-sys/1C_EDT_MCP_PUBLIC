@@ -12,11 +12,14 @@ import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import ru.fedukhin.edt.mcp.core.api.ToolProperty;
 import ru.fedukhin.edt.mcp.core.api.IMcpTool;
 import ru.fedukhin.edt.mcp.core.api.ToolException;
 import ru.fedukhin.edt.mcp.tools.infobase.internal.InfobaseRegistry;
 
 public class CreateInfobaseTool implements IMcpTool {
+
+    @Override public boolean readOnly() { return false; }
 
     private static final int DEFAULT_TIMEOUT_SECONDS = 60;
     private static final int MIN_TIMEOUT_SECONDS = 10;
@@ -50,12 +53,12 @@ public class CreateInfobaseTool implements IMcpTool {
         timeout.put("maximum", MAX_TIMEOUT_SECONDS);
 
         Map<String, Object> properties = new LinkedHashMap<>();
-        properties.put("name", name);
-        properties.put("type", type);
-        properties.put("location", location);
-        properties.put("version", version);
-        properties.put("folder", folder);
-        properties.put("timeoutSeconds", timeout);
+        properties.put("name", ToolProperty.described(name, "Name for the new infobase registration"));
+        properties.put("type", ToolProperty.described(type, "Connection type for the new infobase"));
+        properties.put("location", ToolProperty.described(location, "Directory for the file infobase"));
+        properties.put("version", ToolProperty.described(version, "1C platform version or full build"));
+        properties.put("folder", ToolProperty.described(folder, "Group in the EDT infobase list"));
+        properties.put("timeoutSeconds", ToolProperty.described(timeout, "Overall operation timeout in seconds"));
 
         Map<String, Object> schema = new LinkedHashMap<>();
         schema.put("type", "object");

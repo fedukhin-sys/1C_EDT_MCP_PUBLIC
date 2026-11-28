@@ -9,7 +9,9 @@ import org.eclipse.core.resources.IFile;
 import org.eclipse.core.resources.IProject;
 import org.eclipse.core.resources.IWorkspaceRoot;
 import org.eclipse.core.resources.ResourcesPlugin;
+import ru.fedukhin.edt.mcp.core.api.ToolProperty;
 import ru.fedukhin.edt.mcp.core.api.IMcpTool;
+import ru.fedukhin.edt.mcp.core.api.PostWriteMarkers;
 import ru.fedukhin.edt.mcp.core.api.ToolException;
 import ru.fedukhin.edt.mcp.tools.form.internal.FormFileEditor;
 
@@ -25,6 +27,8 @@ import ru.fedukhin.edt.mcp.tools.form.internal.FormFileEditor;
  * {@code write_module} или Stage 8c set_form_handler).
  */
 public final class AddFormCommandTool implements IMcpTool {
+
+    @Override public boolean readOnly() { return false; }
 
     private final Supplier<IWorkspaceRoot> rootSupplier;
     private final FormFileEditor           editor;
@@ -50,11 +54,12 @@ public final class AddFormCommandTool implements IMcpTool {
     public Map<String, Object> inputSchema() {
         Map<String, Object> strType = Map.of("type", "string");
         Map<String, Object> props = new LinkedHashMap<>();
-        props.put("project",     strType);
-        props.put("formFqn",     strType);
-        props.put("name",        strType);
-        props.put("title",       strType);
-        props.put("handlerName", strType);
+        props.put("waitMarkers", PostWriteMarkers.option());
+        props.put("project",     ToolProperty.described(strType, "EDT workspace project name"));
+        props.put("formFqn",     ToolProperty.described(strType, "Fully qualified form name"));
+        props.put("name",        ToolProperty.described(strType, "Name of the metadata item"));
+        props.put("title",       ToolProperty.described(strType, "Display title"));
+        props.put("handlerName", ToolProperty.described(strType, "BSL event handler name"));
         Map<String, Object> schema = new LinkedHashMap<>();
         schema.put("type", "object");
         schema.put("properties", props);
@@ -91,6 +96,8 @@ public final class AddFormCommandTool implements IMcpTool {
         result.put("name",        cmdName);
         result.put("handlerName", handlerName);
         result.put("formPath",    formPath);
+        editor.reportModelState(project, formFqn, "FormCommand", cmdName, result);
+        if (Boolean.TRUE.equals(args.get("waitMarkers"))) PostWriteMarkers.collect(formFile, result);
         return result;
     }
 

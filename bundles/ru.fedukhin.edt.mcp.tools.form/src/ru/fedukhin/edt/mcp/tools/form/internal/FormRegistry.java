@@ -27,10 +27,13 @@ public final class FormRegistry {
     public FormRegistry() {
         Map<String, String> m = new LinkedHashMap<>();
         for (String kind : new String[]{
-                "Catalog", "Document", "InformationRegister", "AccumulationRegister",
+                "Catalog", "Document", "InformationRegister", "AccumulationRegister", "AccountingRegister", "CalculationRegister",
                 "DataProcessor", "Report", "BusinessProcess", "Task",
                 "ChartOfAccounts", "ChartOfCalculationTypes", "ChartOfCharacteristicTypes",
                 "ExchangePlan", "Enum", "DocumentJournal"}) {
+            m.put(kind, "getForms");
+        }
+        for (String kind : ru.fedukhin.edt.mcp.tools.md.internal.MdFqnResolver.EXTERNAL_FOLDERS.keySet()) {
             m.put(kind, "getForms");
         }
         this.accessorByKind = Collections.unmodifiableMap(m);

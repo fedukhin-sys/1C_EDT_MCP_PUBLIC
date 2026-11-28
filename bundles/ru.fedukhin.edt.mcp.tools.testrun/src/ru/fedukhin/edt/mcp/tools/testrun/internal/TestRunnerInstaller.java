@@ -35,15 +35,34 @@ public class TestRunnerInstaller {
     /** Creates / deletes CommonModule artifacts. Real impl in Task 9. */
     public interface ModuleScaffolder {
         boolean exists(IProject project, String fqn);
+        /** Дополняет экземпляр раннера, созданный до поддержки обычного приложения. */
+        default boolean ensureClientOrdinaryApplication(IProject project, String name) throws ToolException { return false; }
         /**
          * Task #10: detects BM-side zombies (MdObject в BM при отсутствующем
          * disk-folder). Используется uninstall'ом для cleanup'а partial installs.
          * Default = exists() — переопределяется в реальной impl.
          */
         default boolean existsInBm(IProject project, String fqn) { return exists(project, fqn); }
+        /**
+         * Можно ли ставить раннер в проект: модули и врезка пишутся в корень конфигурации. Отказ обязан
+         * прийти до первой записи. Умолчание ничего не проверяет.
+         */
+        default void requireInstallable(IProject project) throws ToolException { }
         void createClientModule(IProject project, String name) throws ToolException;
         void createServerModule(IProject project, String name) throws ToolException;
         void deleteModule(IProject project, String fqn) throws ToolException;
+        /**
+         * Остатки модуля после {@link #deleteModule}: каталог на диске, объект в BM, строка в
+         * {@code Configuration.mdo}. Пусто, если модуль снят начисто. Умолчание проверяет
+         * только то, что видно через {@link #exists}.
+         */
+        default List<String> leftovers(IProject project, List<String> fqns) {
+            List<String> left = new ArrayList<>();
+            for (String fqn : fqns) {
+                if (exists(project, fqn)) left.add(fqn + ": каталог модуля остался на диске");
+            }
+            return left;
+        }
         /**
          * Текст модуля {@code src/CommonModules/<name>/Module.bsl} без BOM или {@code null},
          * если модуля нет или прочитать его нельзя (тогда модуль не обновляется).
@@ -61,6 +80,8 @@ public class TestRunnerInstaller {
         void appendConfigurationHandler(IProject project) throws ToolException;
         void appendExtensionHandler(IProject project) throws ToolException;
         void removeMarkerBlock(IProject project) throws ToolException;
+        /** Файла модуля больше нет: снять его признак из {@code Configuration.mdo}, который EDT поставила при установке. */
+        default void dropModuleMarkIfModuleGone(IProject project) throws ToolException { }
     }
 
     /**
@@ -74,6 +95,18 @@ public class TestRunnerInstaller {
                              String serverModule, String handlerLocation, boolean warningInvasive) {
             this(mode, alreadyInstalled, clientModule, serverModule, handlerLocation, warningInvasive,
                 List.of());
+        }
+    }
+
+    /**
+     * Итог снятия раннера.
+     *
+     * @param found    раннер был установлен (хоть что-то из модулей или блока обработчика)
+     * @param leftovers что осталось после снятия и перепроверки; пусто, если снято начисто
+     */
+    public record UninstallResult(boolean found, List<String> leftovers) {
+        public boolean removedCleanly() {
+            return found && leftovers.isEmpty();
         }
     }
 
@@ -116,6 +149,7 @@ public class TestRunnerInstaller {
     public InstallResult install(IV8Project project) throws ToolException {
         String mode = detectMode(project);
         IProject p = project.getProject();
+        scaffolder.requireInstallable(p);
         String client = clientModule(p.getName());
         String server = serverModule(p.getName());
 
@@ -127,6 +161,9 @@ public class TestRunnerInstaller {
         List<String> updated = new ArrayList<>();
         if (clientPresent) {
             refreshModule(p, client, BslRunnerTemplates.clientModuleBody(server), updated);
+            if (scaffolder.ensureClientOrdinaryApplication(p, client) && !updated.contains("CommonModule." + client)) {
+                updated.add("CommonModule." + client);
+            }
         }
         if (serverPresent) {
             refreshModule(p, server, BslRunnerTemplates.serverModuleBody(), updated);
@@ -184,6 +221,14 @@ public class TestRunnerInstaller {
     }
 
     public boolean uninstall(IV8Project project) throws ToolException {
+        return uninstallReport(project).found();
+    }
+
+    /**
+     * Снимает раннер и перепроверяет результат: остатки модулей и блока обработчика отдаются
+     * списком, а не замалчиваются.
+     */
+    public UninstallResult uninstallReport(IV8Project project) throws ToolException {
         IProject p = project.getProject();
         // Task #10: existsInBm() catches BM-zombies (MdObject без disk-folder),
         // которые остались от partial install'ов до Fix B.
@@ -199,17 +244,31 @@ public class TestRunnerInstaller {
             }
         }
         boolean handlerPresent = editor.hasMarker(p);
-        if (!anyModule && !handlerPresent) return false;
+        if (!anyModule && !handlerPresent) return new UninstallResult(false, List.of());
         for (String name : candidates) {
             String fqn = "CommonModule." + name;
             if (scaffolder.exists(p, fqn) || scaffolder.existsInBm(p, fqn)) {
-                scaffolder.deleteModule(p, fqn);
+                try {
+                    scaffolder.deleteModule(p, fqn);
+                } catch (ToolException e) {
+                    throw new ToolException("снятие раннера прервано на модуле " + fqn + ": " + e.getMessage()
+                        + ". Остальные модули и блок обработчика в ManagedApplicationModule.bsl могли остаться; "
+                        + "повторите uninstall_test_runner (вызов идемпотентен)", e);
+                }
             }
         }
         if (handlerPresent) {
             editor.removeMarkerBlock(p);
         }
-        return true;
+        List<String> fqns = new ArrayList<>();
+        for (String name : candidates) fqns.add("CommonModule." + name);
+        List<String> leftovers = new ArrayList<>(scaffolder.leftovers(p, fqns));
+        // После leftovers: он дождался, пока EDT допишет Configuration.mdo.
+        editor.dropModuleMarkIfModuleGone(p);
+        if (editor.hasMarker(p)) {
+            leftovers.add("src/Configuration/ManagedApplicationModule.bsl: блок EDT_MCP_TestRunner не снят");
+        }
+        return new UninstallResult(true, List.copyOf(leftovers));
     }
 
     private static String detectMode(IV8Project project) throws ToolException {

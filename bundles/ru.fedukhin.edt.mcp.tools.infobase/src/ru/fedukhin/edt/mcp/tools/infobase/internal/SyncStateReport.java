@@ -82,7 +82,7 @@ public final class SyncStateReport {
         return TIME.format(LocalDateTime.ofInstant(Instant.ofEpochMilli(millis), ZoneId.systemDefault()));
     }
 
-    private static Map<String, Object> diff(SignatureDiff.Result result, EdtSyncSnapshot.Recorded recorded) {
+    public static Map<String, Object> diff(SignatureDiff.Result result, EdtSyncSnapshot.Recorded recorded) {
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("files", result.snapshotFiles());
         if (recorded != null && recorded.timestamp() > 0) out.put("time", time(recorded.timestamp()));
@@ -105,4 +105,16 @@ public final class SyncStateReport {
         out.put("truncated", result.truncated());
         return out;
     }
+    /** Только реальные файлы проекта. У нулевого файла при этом может быть непустая подпись. */
+    public static void addZeroByteFiles(Map<String, Object> detail, java.nio.file.Path src, int limit) {
+        try (var paths = java.nio.file.Files.find(src, Integer.MAX_VALUE, (p, a) -> a.isRegularFile() && a.size() == 0)) {
+            var found = paths.limit((long) limit + 1).map(src::relativize)
+                .map(p -> "src/" + p.toString().replace('\\', '/')).sorted().toList();
+            detail.put("zeroByteFiles", found.subList(0, Math.min(limit, found.size())));
+            detail.put("zeroByteFilesTruncated", found.size() > limit);
+        } catch (java.io.IOException | java.io.UncheckedIOException e) {
+            detail.put("zeroByteScanError", e.getMessage());
+        }
+    }
+
 }

@@ -1,5 +1,6 @@
 package ru.fedukhin.edt.mcp.tests.tools;
 
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
@@ -73,5 +74,23 @@ public class DtProjectLifecycleTest {
 
         // Must give up at the drain timeout rather than blocking forever.
         fast(pm).drainAfterClose(p);
+    }
+
+    @Test
+    public void releaseTimeout_reportedAsReleasing() throws Exception {
+        IProject p = mock(IProject.class);
+        IV8ProjectManager pm = mock(IV8ProjectManager.class);
+        when(pm.getProject(p)).thenReturn(mock(IV8Project.class));
+
+        assertFalse("проект всё ещё зарегистрирован: освобождается", fast(pm).drainAfterClose(p));
+    }
+
+    @Test
+    public void releaseDone_reportedAsDrained() throws Exception {
+        IProject p = mock(IProject.class);
+        IV8ProjectManager pm = mock(IV8ProjectManager.class);
+        when(pm.getProject(p)).thenReturn(mock(IV8Project.class), (IV8Project) null);
+
+        assertTrue(fast(pm).drainAfterClose(p));
     }
 }

@@ -50,6 +50,17 @@ public class GetJobStatusToolTest {
     }
 
     @Test
+    public void reportsWorkbenchModalForRunningJobs() throws Exception {
+        var jobs = new McpJobs((name, work, skipped) -> () -> {}, Clock.systemUTC());
+        var pending = jobs.start("deploy_project", "проба", null, ctx -> {}, null);
+        var dialogs = List.of(Map.<String, Object>of("dialogId", "id", "title", "Обновление приложения"));
+        var tool = new GetJobStatusTool(() -> jobs, () -> dialogs);
+        var out = tool.call(Map.of("jobId", pending.id(), "waitSeconds", 0));
+        assertEquals(dialogs, out.get("openWorkbenchDialogs"));
+        assertFalse(out.containsKey("blockedByDialog"));
+    }
+
+    @Test
     public void unknownJob_explainsThatJobsLiveInMemory() {
         McpJobs jobs = new McpJobs(JobLauncher.synchronous(), Clock.systemUTC());
         try {
@@ -85,7 +96,7 @@ public class GetJobStatusToolTest {
     @Test
     public void errorTexts_passPrivacyLayer_andAreMasked() throws Exception {
         McpJobs jobs = new McpJobs(JobLauncher.synchronous(), Clock.systemUTC());
-        String dbmsError = "ERROR: duplicate key value violates unique constraint \"_reference12_byfield\" "
+        String dbmsError = "ERROR: ivanov@example.com duplicate key value violates unique constraint \"_reference12_byfield\" "
             + "DETAIL: Key (_fld34, _fld35)=(ivanov@example.com, 7707083893) already exists.";
         McpJob job = jobs.start("restore_infobase_from_dt", "проба", null, ctx -> {
             ctx.put("projects", List.of(Map.of("project", "Demo", "status", "FAILED", "message", dbmsError)));
@@ -105,8 +116,10 @@ public class GetJobStatusToolTest {
 
         assertFalse(masked, masked.contains("ivanov@example.com"));
         assertFalse(masked, masked.contains("7707083893"));
+        // Вне ключа работают шаблоны.
         assertTrue(masked, masked.contains("[скрыто:email]"));
-        assertTrue(masked, masked.contains("[скрыто:инн]"));
+        // Значения ключа СУБД скрыты целиком, а не по шаблонам: ФИО шаблон не опознал бы.
+        assertTrue(masked, masked.contains("Key (_fld34, _fld35)=([скрыто:значение ключа])"));
         assertTrue(tool.returnsInfobaseData());
         assertNull("база задания неизвестна слою — обезличивается всегда", tool.privacyInfobaseKey(args));
     }

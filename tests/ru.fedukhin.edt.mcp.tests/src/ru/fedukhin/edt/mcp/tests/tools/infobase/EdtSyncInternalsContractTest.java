@@ -48,6 +48,13 @@ public class EdtSyncInternalsContractTest {
         assertNotNull(delegate.getDeclaredField("lock"));
     }
 
+    /** B5: {@code SyncV2.ensureFlowCounterShifted} сдвигает счётчик номеров потоков этим полем. */
+    @Test
+    public void delegate_hasFlowIdCounter() throws Exception {
+        Field counter = edt("InfobaseSynchronizationStateManagerDelegate").getDeclaredField("flowIdCounter");
+        assertEquals(java.util.concurrent.atomic.AtomicInteger.class, counter.getType());
+    }
+
     @Test
     public void stateManager_exposesDelegate() throws Exception {
         assertNotNull(edt("InfobaseSynchronizationStateManager").getMethod("getDelegate"));

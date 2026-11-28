@@ -962,4 +962,42 @@ public class SyncV2Test {
             delegate.calls);
         verify(sm, never()).hasSynchronizationInfo(any(IProject.class), any());
     }
+
+    /** Делегат с тем же полем, что у EDT: {@code private final AtomicInteger flowIdCounter}. */
+    private static final class CounterDelegate {
+        @SuppressWarnings("unused")
+        private final AtomicInteger flowIdCounter = new AtomicInteger();
+    }
+
+    @Test
+    public void ensureFlowCounterShifted_setsBaseFromPid_andIsIdempotent() throws Exception {
+        CounterDelegate delegate = new CounterDelegate();
+        SyncV2 v2 = new SyncV2(() -> SyncV2Fakes.stateManager(delegate));
+
+        assertTrue(v2.ensureFlowCounterShifted(123_456L).isEmpty());
+        java.lang.reflect.Field f = CounterDelegate.class.getDeclaredField("flowIdCounter");
+        f.setAccessible(true);
+        AtomicInteger counter = (AtomicInteger) f.get(delegate);
+        assertEquals(23_456 * 10_000, counter.get());
+
+        counter.incrementAndGet();
+        assertTrue(v2.ensureFlowCounterShifted(999L).isEmpty());
+        assertEquals("повторный вызов счётчик не трогает", 23_456 * 10_000 + 1, counter.get());
+    }
+
+    @Test
+    public void ensureFlowCounterShifted_missingField_reportsReason() {
+        SyncV2 v2 = new SyncV2(() -> SyncV2Fakes.stateManager(new Object()));
+
+        java.util.Optional<String> reason = v2.ensureFlowCounterShifted(1L);
+        assertTrue(reason.isPresent());
+        assertTrue(reason.get(), reason.get().contains("flowIdCounter"));
+    }
+
+    @Test
+    public void ensureFlowCounterShifted_noService_reportsReason() {
+        SyncV2 v2 = new SyncV2(() -> null);
+
+        assertTrue(v2.ensureFlowCounterShifted(1L).isPresent());
+    }
 }

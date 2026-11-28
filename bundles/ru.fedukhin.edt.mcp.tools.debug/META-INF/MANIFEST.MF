@@ -17,9 +17,11 @@ Require-Bundle: ru.fedukhin.edt.mcp.core,
  com._1c.g5.v8.dt.platform.services.model,
  com._1c.g5.wiring,
  com.google.inject;bundle-version="[5.0,8)",
- ru.fedukhin.edt.mcp.tools.client
+ ru.fedukhin.edt.mcp.tools.client,
+ ru.fedukhin.edt.mcp.tools.infobase
 Import-Package: jakarta.inject;version="[1.0,3)",
  org.osgi.framework;version="[1.10,2)"
 Export-Package: ru.fedukhin.edt.mcp.tools.debug,
+ ru.fedukhin.edt.mcp.tools.debug.di,
  ru.fedukhin.edt.mcp.tools.debug.internal
 Automatic-Module-Name: ru.fedukhin.edt.mcp.tools.debug

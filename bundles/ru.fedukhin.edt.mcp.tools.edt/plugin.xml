@@ -2,6 +2,12 @@
 <?eclipse version="3.4"?>
 <plugin>
    <extension point="ru.fedukhin.edt.mcp.core.tool">
+      <tool class="ru.fedukhin.edt.mcp.tools.edt.di.ToolsEdtExecutableExtensionFactory:ru.fedukhin.edt.mcp.tools.edt.workspace.GetEdtLogTool"
+            name="get_edt_log"
+            description="Tail this EDT workspace log. sinceMs is Unix time in milliseconds."/>
+      <tool class="ru.fedukhin.edt.mcp.tools.edt.di.ToolsEdtExecutableExtensionFactory:ru.fedukhin.edt.mcp.tools.edt.jobs.AnswerEdtDialogTool"
+            name="answer_edt_dialog"
+            description="List modal dialogs or answer a supported button."/>
       <tool class="ru.fedukhin.edt.mcp.tools.edt.di.ToolsEdtExecutableExtensionFactory:ru.fedukhin.edt.mcp.tools.edt.workspace.GetProjectTool"
             name="get_project"
             description="Get details of a project by name (type, location, version, open flag)"/>
@@ -32,5 +38,8 @@
       <tool class="ru.fedukhin.edt.mcp.tools.edt.di.ToolsEdtExecutableExtensionFactory:ru.fedukhin.edt.mcp.tools.edt.jobs.ListJobsTool"
             name="list_jobs"
             description="Background jobs of this 1C:EDT instance, newest first"/>
+      <tool class="ru.fedukhin.edt.mcp.tools.edt.di.ToolsEdtExecutableExtensionFactory:ru.fedukhin.edt.mcp.tools.edt.jobs.CancelJobTool"
+            name="cancel_job"
+            description="Ask a background job to stop; cancellation is cooperative"/>
    </extension>
 </plugin>

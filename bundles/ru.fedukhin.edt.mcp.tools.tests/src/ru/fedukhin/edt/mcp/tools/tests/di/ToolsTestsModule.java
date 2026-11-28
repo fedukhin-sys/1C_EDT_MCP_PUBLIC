@@ -34,6 +34,8 @@ public final class ToolsTestsModule extends AbstractServiceAwareModule {
         bind(IBmModelManager.class).toService();
         bind(IConfigurationProvider.class).toService();
         bind(IV8ProjectManager.class).toService();
+        bind(com._1c.g5.v8.dt.md.extension.IMdAdoptedPropertyAccess.class).toService();
+        bind(com._1c.g5.v8.dt.md.extension.IMdPropertyTypeProvider.class).toService();
 
         // Internal singletons
         bind(TestModuleHeuristic.class).in(Singleton.class);

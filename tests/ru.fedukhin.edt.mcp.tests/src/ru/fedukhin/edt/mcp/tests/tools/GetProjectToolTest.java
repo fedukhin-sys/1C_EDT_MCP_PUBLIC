@@ -31,6 +31,21 @@ public class GetProjectToolTest {
     }
 
     @Test
+    public void reportsReady() throws ToolException {
+        IProject project = mock(IProject.class);
+        when(project.exists()).thenReturn(true);
+        when(project.isOpen()).thenReturn(true);
+        IWorkspaceRoot root = mock(IWorkspaceRoot.class);
+        when(root.getProject("Demo")).thenReturn(project);
+        var tool = new GetProjectTool(() -> root, mock(IV8ProjectManager.class), mock(IRuntimeVersionSupport.class),
+            mock(IConfigurationProvider.class), name -> new ru.fedukhin.edt.mcp.core.api.IProjectReadiness.Readiness(
+                java.util.List.of(), true, false));
+        var result = tool.call(Map.of("name", "Demo"));
+        assertEquals(true, result.get("ready"));
+        assertEquals(false, result.get("flowActive"));
+    }
+
+    @Test
     public void call_returnsConfigurationProjectDetails() throws Exception {
         IProject project = mock(IProject.class);
         when(project.exists()).thenReturn(true);
@@ -143,5 +158,45 @@ public class GetProjectToolTest {
         @SuppressWarnings("unchecked")
         Map<String, Object> props = (Map<String, Object>) schema.get("properties");
         assertTrue(props.containsKey("name"));
+    }
+
+    /** Живой факт: файлы проекта удалены, EDT бросает ProjectManifestException; это отказ, а не ERROR в журнале. */
+    @Test
+    public void projectWithoutFiles_understandableRefusal() throws Exception {
+        IProject project = mock(IProject.class);
+        when(project.exists()).thenReturn(true);
+        when(project.isOpen()).thenReturn(true);
+        IWorkspaceRoot root = mock(IWorkspaceRoot.class);
+        when(root.getProject("Gone")).thenReturn(project);
+        IRuntimeVersionSupport vs = mock(IRuntimeVersionSupport.class);
+        when(vs.getRuntimeVersion(project)).thenThrow(new IllegalStateException("E:/ws/Gone/DT-INF/PROJECT.PMF (нет файла)"));
+        try {
+            newTool(root, mock(IV8ProjectManager.class), vs, mock(IConfigurationProvider.class))
+                .call(Map.of("name", "Gone"));
+            org.junit.Assert.fail("ожидался отказ");
+        } catch (ToolException e) {
+            assertTrue(e.getMessage(), e.getMessage().contains("'Gone'"));
+            assertTrue(e.getMessage(), e.getMessage().contains("PROJECT.PMF"));
+        }
+    }
+
+    /** Причина сбоя неизвестна: текст не утверждает, что дело в файлах. */
+    @Test
+    public void projectReadFailure_neutralText() throws Exception {
+        IProject project = mock(IProject.class);
+        when(project.exists()).thenReturn(true);
+        when(project.isOpen()).thenReturn(true);
+        IWorkspaceRoot root = mock(IWorkspaceRoot.class);
+        when(root.getProject("Busy")).thenReturn(project);
+        IRuntimeVersionSupport vs = mock(IRuntimeVersionSupport.class);
+        when(vs.getRuntimeVersion(project)).thenThrow(new IllegalStateException("сервис занят"));
+        try {
+            newTool(root, mock(IV8ProjectManager.class), vs, mock(IConfigurationProvider.class))
+                .call(Map.of("name", "Busy"));
+            org.junit.Assert.fail("ожидался отказ");
+        } catch (ToolException e) {
+            assertTrue(e.getMessage(), e.getMessage().contains("сервис занят"));
+            assertFalse(e.getMessage(), e.getMessage().contains("его файлы"));
+        }
     }
 }

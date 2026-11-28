@@ -29,10 +29,15 @@ public final class EventLogReader {
         public final boolean truncated;
         /** Хотя бы одна партиция оборвалась посреди записи (штатно для активной партиции). */
         public final boolean partial;
+        public final String lastRecordAt;
         public Page(List<EventRecord> r, long total, long scanned, boolean truncated) {
             this(r, total, scanned, truncated, false);
         }
         public Page(List<EventRecord> r, long total, long scanned, boolean truncated, boolean partial) {
+            this(r, total, scanned, truncated, partial, 0);
+        }
+        Page(List<EventRecord> r, long total, long scanned, boolean truncated, boolean partial, long latestDate) {
+            this.lastRecordAt = latestDate == 0 ? null : LgpParser.toIso(latestDate);
             this.records = r; this.matchedTotal = total; this.scanned = scanned;
             this.truncated = truncated; this.partial = partial;
         }
@@ -53,6 +58,9 @@ public final class EventLogReader {
         }
         Path lgf = logDir.resolve("1Cv8.lgf");
         if (!Files.isRegularFile(lgf)) {
+            if (Files.isRegularFile(logDir.resolve("1Cv8.lgd"))) {
+                throw new ToolException("Журнал в формате SQLite (.lgd). Для чтения нужен текстовый журнал 1Cv8.lgf/.lgp.");
+            }
             throw new ToolException("references file missing: " + lgf);
         }
         EventLogReferences refs;
@@ -69,6 +77,7 @@ public final class EventLogReader {
         long[] matchedCounter = { 0 };
         long stopMatchedAt = (long) q.offset + (long) q.limit;
         long scanned = 0;
+        long latestDate = 0;
         boolean truncated = false;
         boolean partial = false;
 
@@ -91,6 +100,7 @@ public final class EventLogReader {
                     return true;
                 });
                 scanned += outcome.total();
+                latestDate = Math.max(latestDate, outcome.latestDate());
                 partial |= outcome.partial();
             } catch (IOException e) {
                 throw new ToolException("failed to read " + part + ": " + e.getMessage(), e);
@@ -112,7 +122,37 @@ public final class EventLogReader {
             int to   = (int) Math.min((long) from + q.limit, matches.size());
             page = new ArrayList<>(matches.subList(from, to));
         }
-        return new Page(page, matchedCounter[0], scanned, truncated, partial);
+        return new Page(page, matchedCounter[0], scanned, truncated, partial, latestDate);
+    }
+
+    /** Ожидание появления записи по текущим фильтрам. Подписка ставится до первого чтения. */
+    public Page readUntilMatch(Path dir, EventLogQuery query, int seconds) throws ToolException {
+        if (seconds == 0) return read(dir, query);
+        long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(seconds);
+        try (var watcher = dir.getFileSystem().newWatchService()) {
+            dir.register(watcher, java.nio.file.StandardWatchEventKinds.ENTRY_CREATE,
+                java.nio.file.StandardWatchEventKinds.ENTRY_MODIFY);
+            Page page = read(dir, query);
+            while (page.records.isEmpty()) {
+                long remaining = deadline - System.nanoTime();
+                if (remaining <= 0) break;
+                var key = watcher.poll(remaining, java.util.concurrent.TimeUnit.NANOSECONDS);
+                if (key == null) break;
+                boolean changed = key.pollEvents().stream().anyMatch(e -> {
+                    if (e.kind() == java.nio.file.StandardWatchEventKinds.OVERFLOW) return true;
+                    String name = e.context().toString().toLowerCase(java.util.Locale.ROOT);
+                    return name.endsWith(".lgp") || name.endsWith(".lgf");
+                });
+                if (!key.reset()) throw new ToolException("каталог журнала больше недоступен");
+                if (changed) page = read(dir, query);
+            }
+            return page;
+        } catch (IOException e) {
+            throw new ToolException("ошибка ожидания журнала: " + e.getMessage(), e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new ToolException("ожидание записи журнала прервано", e);
+        }
     }
 
     public static List<Path> listPartitionsInRange(Path logDir, long fromRaw, long toRaw, boolean descending) throws ToolException {

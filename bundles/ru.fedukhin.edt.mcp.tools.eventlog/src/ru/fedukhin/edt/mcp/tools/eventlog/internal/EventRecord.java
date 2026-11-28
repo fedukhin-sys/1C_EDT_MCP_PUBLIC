@@ -40,6 +40,11 @@ public final class EventRecord {
     public String dataValue;     // raw value (UUID, bool, number, string)
     public String dataPresentation;
 
+    // Поле структуры отказа аутентификации используется только для сопоставления внутри EDT.
+    private String attemptedLogin;
+    void attemptedLogin(String value) { attemptedLogin = value; }
+    public boolean loginMatches(String value) { return value != null && value.equalsIgnoreCase(attemptedLogin); }
+
     public int serverSeq;
     public String server;
 

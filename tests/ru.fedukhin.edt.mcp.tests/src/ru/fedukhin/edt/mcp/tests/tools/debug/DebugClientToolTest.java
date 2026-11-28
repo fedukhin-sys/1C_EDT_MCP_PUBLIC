@@ -9,13 +9,25 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import java.nio.file.Files;
+import java.time.Clock;
+import java.time.Duration;
 import java.util.LinkedHashMap;
+import java.util.Optional;
 import java.util.Map;
 import org.eclipse.debug.core.ILaunch;
 import org.eclipse.debug.core.model.IBreakpoint;
+import org.junit.After;
+import org.junit.Before;
 import org.junit.Test;
 import com._1c.g5.v8.dt.debug.core.model.IRuntimeDebugClientTarget;
+import com._1c.g5.v8.dt.platform.services.model.InfobaseReference;
 import ru.fedukhin.edt.mcp.core.api.ToolException;
+import ru.fedukhin.edt.mcp.core.ipc.InterProcessLock;
+import ru.fedukhin.edt.mcp.core.ipc.McpHome;
+import ru.fedukhin.edt.mcp.core.jobs.McpJobs;
+import ru.fedukhin.edt.mcp.tools.client.internal.InfobaseLookup;
+import ru.fedukhin.edt.mcp.tools.infobase.internal.InfobaseLockKey;
 import ru.fedukhin.edt.mcp.tools.debug.DebugClientTool;
 import ru.fedukhin.edt.mcp.tools.debug.internal.DebugEventSource;
 import ru.fedukhin.edt.mcp.tools.debug.internal.DebugLaunchResult;
@@ -28,6 +40,67 @@ public class DebugClientToolTest {
     private final DebugLauncher launcher = mock(DebugLauncher.class);
     private final DebugSessionRegistry registry = new DebugSessionRegistry();
     private final DebugClientTool tool = new DebugClientTool(launcher, registry);
+
+    private String savedHome;
+
+    @Before
+    public void up() throws Exception {
+        savedHome = System.getProperty(McpHome.SYS_PROP);
+        System.setProperty(McpHome.SYS_PROP, Files.createTempDirectory("edt-mcp-debugclient-").toString());
+    }
+
+    @After
+    public void down() {
+        if (savedHome == null) System.clearProperty(McpHome.SYS_PROP);
+        else System.setProperty(McpHome.SYS_PROP, savedHome);
+    }
+
+    @Test
+    public void infobaseBusy_refused() throws Exception {
+        InfobaseReference ref = mock(InfobaseReference.class);
+        when(ref.getName()).thenReturn("DemoIB");
+        InfobaseLookup lookup = mock(InfobaseLookup.class);
+        when(lookup.findByName("DemoIB")).thenReturn(Optional.of(ref));
+        DebugClientTool busyTool = new DebugClientTool(launcher, registry, lookup,
+            () -> new McpJobs((t, w, n) -> () -> { }, Clock.systemUTC()));
+        Map<String, Object> args = new LinkedHashMap<>();
+        args.put("infobase", "DemoIB");
+        try (InterProcessLock held = InterProcessLock.acquire(InfobaseLockKey.of(ref), "deploy_project pid=1",
+                Duration.ofSeconds(1))) {
+            try {
+                busyTool.call(args);
+                fail("занятая база обязана отказывать");
+            } catch (ToolException e) {
+                assertTrue(e.getMessage(), e.getMessage().contains("allowBusyInfobase"));
+            }
+        }
+        org.mockito.Mockito.verify(launcher, org.mockito.Mockito.never()).launch(any(), any(), any(), any());
+        assertEquals(0, registry.list().size());
+    }
+
+    @Test
+    public void allowBusyInfobase_launchesWithWarning() throws Exception {
+        InfobaseReference ref = mock(InfobaseReference.class);
+        when(ref.getName()).thenReturn("DemoIB");
+        InfobaseLookup lookup = mock(InfobaseLookup.class);
+        when(lookup.findByName("DemoIB")).thenReturn(Optional.of(ref));
+        Process clientProc = mock(Process.class);
+        when(clientProc.pid()).thenReturn(5L);
+        when(launcher.launch(eq("DemoIB"), eq("thin"), any(), any())).thenReturn(new DebugLaunchResult(
+            mock(IRuntimeDebugClientTarget.class), mock(ILaunch.class), clientProc, "DemoIB", "thin"));
+        DebugClientTool busyTool = new DebugClientTool(launcher, registry, lookup,
+            () -> new McpJobs((t, w, n) -> () -> { }, Clock.systemUTC()));
+        Map<String, Object> args = new LinkedHashMap<>();
+        args.put("infobase", "DemoIB");
+        args.put("allowBusyInfobase", true);
+        try (InterProcessLock held = InterProcessLock.acquire(InfobaseLockKey.of(ref), "deploy_project pid=1",
+                Duration.ofSeconds(1))) {
+            @SuppressWarnings("unchecked")
+            Map<String, Object> out = (Map<String, Object>) busyTool.call(args);
+            assertEquals(5L, out.get("pid"));
+            assertTrue(String.valueOf(out.get("warning")).contains("занята"));
+        }
+    }
 
     @Test
     public void metadata_isCorrect() {

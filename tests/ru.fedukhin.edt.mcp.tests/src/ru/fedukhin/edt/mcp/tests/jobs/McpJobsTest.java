@@ -25,6 +25,7 @@ import org.eclipse.core.runtime.NullProgressMonitor;
 import org.eclipse.core.runtime.OperationCanceledException;
 import org.eclipse.core.runtime.Platform;
 import org.junit.Test;
+import ru.fedukhin.edt.mcp.core.api.ToolException;
 import ru.fedukhin.edt.mcp.core.jobs.JobLauncher;
 import ru.fedukhin.edt.mcp.core.jobs.JobStatus;
 import ru.fedukhin.edt.mcp.core.jobs.JobStep;
@@ -182,7 +183,8 @@ public class McpJobsTest {
         assertTrue(job.await(Duration.ofSeconds(10)));
         assertEquals(JobStatus.FAILED, job.status());
         assertTrue(job.error(), job.error().contains("лимит времени"));
-        assertEquals("timeout", job.toMap().get("cancelRequested"));
+        assertEquals(Boolean.TRUE, job.toMap().get("cancelRequested"));
+        assertEquals("timeout", job.toMap().get("cancelReason"));
         assertEquals(1, finished.get());
     }
 
@@ -361,6 +363,8 @@ public class McpJobsTest {
         assertEquals("операция отменена: ждали замок базы",
             McpJobs.describe(new OperationCanceledException("ждали замок базы")));
         assertEquals("база занята", McpJobs.describe(new IllegalStateException("база занята")));
+        assertEquals("обёртка (rootCause: корень)",
+            McpJobs.describe(new IllegalStateException("обёртка", new RuntimeException("корень"))));
     }
 
     /** Отмена — штатный исход: в лог EDT уровнем INFO и без стека; настоящий сбой — ERROR со стеком. */
@@ -379,6 +383,12 @@ public class McpJobsTest {
             McpJob failed = jobs.start("tool_x", "сбой", null, ctx -> {
                 throw new IllegalStateException("база занята");
             }, null);
+
+            McpJob refused = jobs.start("tool_x", "подтверждение", null, ctx -> {
+                throw new ToolException.ConfirmationRequired("Нужно согласие");
+            }, null);
+            assertEquals(JobStatus.FAILED, refused.status());
+            assertEquals(IStatus.INFO, onlyEntry(logged, refused.id()).getSeverity());
 
             IStatus c = onlyEntry(logged, cancelled.id());
             assertEquals(c.toString(), IStatus.INFO, c.getSeverity());
@@ -409,5 +419,170 @@ public class McpJobsTest {
         assertEquals(JobStatus.FAILED, job.status());
         assertTrue(job.error(), job.error().contains("нет платформы"));
         assertEquals(1, finished.get());
+    }
+
+    // ---- T76: зависшее задание ----
+
+    @Test
+    public void hungBody_keepsLock_reportsHung() throws Exception {
+        TestClock clock = new TestClock();
+        LatchMonitor monitor = new LatchMonitor();
+        McpJobs jobs = new McpJobs(threadLauncher(monitor), clock);
+        CountDownLatch inside = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicInteger finished = new AtomicInteger();
+
+        McpJob job = jobs.start("tool_x", "проба", Duration.ofMillis(50), ctx -> {
+            ctx.step("глухой-шаг", () -> {
+                inside.countDown();
+                release.await(); // тело не слушает монитор
+                return null;
+            });
+        }, finished::incrementAndGet, "lock-1");
+
+        assertTrue(inside.await(10, TimeUnit.SECONDS));
+        assertTrue("лимит должен сработать", monitor.canceled.await(10, TimeUnit.SECONDS));
+        assertEquals("до 60 с после лимита задание просто RUNNING", JobStatus.RUNNING, job.status());
+        clock.advance(Duration.ofSeconds(61));
+
+        assertEquals(JobStatus.HUNG, job.status());
+        assertFalse(job.isFinished());
+        assertTrue("замок держит", jobs.liveHolder("lock-1").isPresent());
+        assertEquals(0, finished.get());
+        Map<String, Object> m = job.toMap();
+        assertEquals("HUNG", m.get("status"));
+        assertEquals("глухой-шаг", m.get("stage"));
+        assertTrue(((Number) m.get("hungFor")).longValue() >= 61);
+        assertFalse("стек потока тела не пуст", ((List<?>) m.get("stack")).isEmpty());
+
+        release.countDown();
+        assertTrue(job.await(Duration.ofSeconds(10)));
+    }
+
+    @Test
+    public void lateFinish_afterHung_recordsRealResult() throws Exception {
+        TestClock clock = new TestClock();
+        LatchMonitor monitor = new LatchMonitor();
+        McpJobs jobs = new McpJobs(threadLauncher(monitor), clock);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicInteger finished = new AtomicInteger();
+
+        McpJob job = jobs.start("tool_x", "проба", Duration.ofMillis(50), ctx -> {
+            release.await();
+            ctx.put("done", true);
+        }, finished::incrementAndGet, "lock-2");
+        assertTrue(monitor.canceled.await(10, TimeUnit.SECONDS));
+        clock.advance(Duration.ofSeconds(90));
+        assertEquals(JobStatus.HUNG, job.status());
+
+        release.countDown();
+        assertTrue(job.await(Duration.ofSeconds(10)));
+
+        assertEquals("тело отработало до конца: итог настоящий, а не FAILED по лимиту", JobStatus.SUCCEEDED,
+            job.status());
+        assertNull(job.error());
+        assertEquals(Boolean.TRUE, job.result().get("done"));
+        assertTrue(String.valueOf(job.toMap().get("lateNote")), job.toMap().get("lateNote").toString().contains("HUNG"));
+        assertTrue("замок снят после возврата", jobs.liveHolder("lock-2").isEmpty());
+        assertEquals(1, finished.get());
+    }
+
+    @Test
+    public void lateFailure_afterHung_recordsRealError() throws Exception {
+        TestClock clock = new TestClock();
+        LatchMonitor monitor = new LatchMonitor();
+        McpJobs jobs = new McpJobs(threadLauncher(monitor), clock);
+        CountDownLatch release = new CountDownLatch(1);
+
+        McpJob job = jobs.start("tool_x", "проба", Duration.ofMillis(50), ctx -> {
+            release.await();
+            throw new IllegalStateException("настоящий сбой");
+        }, null);
+        assertTrue(monitor.canceled.await(10, TimeUnit.SECONDS));
+        clock.advance(Duration.ofSeconds(90));
+        release.countDown();
+        assertTrue(job.await(Duration.ofSeconds(10)));
+
+        assertEquals(JobStatus.FAILED, job.status());
+        assertTrue(job.error(), job.error().contains("настоящий сбой"));
+        assertFalse(job.error(), job.error().contains("лимит времени"));
+    }
+
+    @Test
+    public void cooperativeBody_cancelsAsBefore() {
+        LatchMonitor monitor = new LatchMonitor();
+        McpJobs jobs = new McpJobs(threadLauncher(monitor), Clock.systemUTC());
+
+        McpJob job = jobs.start("tool_x", "проба", Duration.ofMillis(50), ctx -> {
+            assertTrue(monitor.canceled.await(10, TimeUnit.SECONDS));
+            throw new OperationCanceledException();
+        }, null);
+
+        assertTrue(job.await(Duration.ofSeconds(10)));
+        assertEquals(JobStatus.FAILED, job.status());
+        assertTrue(job.error(), job.error().contains("лимит времени"));
+        assertNull(job.toMap().get("hungFor"));
+    }
+
+    @Test
+    public void timeoutText_saysNotCancelled() throws Exception {
+        LatchMonitor monitor = new LatchMonitor();
+        McpJobs jobs = new McpJobs(threadLauncher(monitor), Clock.systemUTC());
+        CountDownLatch release = new CountDownLatch(1);
+
+        McpJob job = jobs.start("tool_x", "проба", Duration.ofMillis(50), ctx -> release.await(), null);
+        assertTrue(monitor.canceled.await(10, TimeUnit.SECONDS));
+
+        String note = String.valueOf(job.toMap().get("timeoutNote"));
+        assertTrue(note, note.contains("принудительно задание не прерывается"));
+        release.countDown();
+        assertTrue(job.await(Duration.ofSeconds(10)));
+        assertTrue(job.error(), job.error().contains("принудительно задание не прерывается"));
+    }
+
+    /** Тело деплоя при ok=false в момент отмены бросает OperationCanceledException: возврат после HUNG не SUCCEEDED. */
+    @Test
+    public void lateReturnAfterHung_withCancelledStop_isNotSucceeded() throws Exception {
+        TestClock clock = new TestClock();
+        LatchMonitor monitor = new LatchMonitor();
+        McpJobs jobs = new McpJobs(threadLauncher(monitor), clock);
+        CountDownLatch release = new CountDownLatch(1);
+
+        McpJob job = jobs.start("deploy_project", "проба", Duration.ofMillis(50), ctx -> {
+            release.await();
+            boolean ok = false; // платформа отменила обновление
+            if (!ok && ctx.monitor().isCanceled()) throw new OperationCanceledException("не выполнено");
+        }, null);
+        assertTrue(monitor.canceled.await(10, TimeUnit.SECONDS));
+        clock.advance(Duration.ofSeconds(90));
+        assertEquals(JobStatus.HUNG, job.status());
+        release.countDown();
+        assertTrue(job.await(Duration.ofSeconds(10)));
+
+        assertNotEquals(JobStatus.SUCCEEDED, job.status());
+        assertNotNull(job.error());
+    }
+
+    /** cancel_job, затем лимит и HUNG: тело, вернувшееся отменой, не превращается в успех. */
+    @Test
+    public void cancelJob_thenHung_isNotSucceeded() throws Exception {
+        TestClock clock = new TestClock();
+        LatchMonitor monitor = new LatchMonitor();
+        McpJobs jobs = new McpJobs(threadLauncher(monitor), clock);
+        CountDownLatch release = new CountDownLatch(1);
+
+        McpJob job = jobs.start("tool_x", "проба", null, ctx -> {
+            release.await();
+            if (ctx.monitor().isCanceled()) throw new OperationCanceledException();
+        }, null);
+        jobs.cancel(job.id(), "cancel_job");
+        assertTrue(monitor.canceled.await(10, TimeUnit.SECONDS));
+        jobs.cancel(job.id(), "timeout"); // затем лимит: тот же путь, что у watchdog
+        clock.advance(Duration.ofSeconds(90));
+        assertEquals(JobStatus.HUNG, job.status());
+        release.countDown();
+        assertTrue(job.await(Duration.ofSeconds(10)));
+
+        assertNotEquals(JobStatus.SUCCEEDED, job.status());
     }
 }

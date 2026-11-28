@@ -1,7 +1,16 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <?eclipse version="3.4"?>
 <plugin>
+   <extension point="ru.fedukhin.edt.mcp.tools.infobase.zeroByteModuleFix">
+      <provider class="ru.fedukhin.edt.mcp.tools.md.internal.ZeroByteModuleQuarantine"/>
+   </extension>
    <extension point="ru.fedukhin.edt.mcp.core.tool">
+      <tool class="ru.fedukhin.edt.mcp.tools.md.di.ToolsMdExecutableExtensionFactory:ru.fedukhin.edt.mcp.tools.md.CheckReleaseFitnessTool"
+            name="check_release_fitness"
+            description="Compare adopted metadata UUIDs and checked types with a base project."/>
+      <tool class="ru.fedukhin.edt.mcp.tools.md.di.ToolsMdExecutableExtensionFactory:ru.fedukhin.edt.mcp.tools.md.ListInterceptorsTool"
+            name="list_interceptors"
+            description="List BSL extension interceptors and check signatures and controlled text against a base project."/>
       <tool class="ru.fedukhin.edt.mcp.tools.md.di.ToolsMdExecutableExtensionFactory:ru.fedukhin.edt.mcp.tools.md.ListMdObjectsTool"
             name="list_md_objects"
             description="List MdObjects in a project, optionally filtered by kind. External-object projects are listed by file scan of src/ExternalDataProcessors|ExternalReports."/>
@@ -10,13 +19,22 @@
             description="Get details of a single MdObject by FQN, including its tabularSections with their columns and — for an Enum — its values"/>
       <tool class="ru.fedukhin.edt.mcp.tools.md.di.ToolsMdExecutableExtensionFactory:ru.fedukhin.edt.mcp.tools.md.CreateMdObjectTool"
             name="create_md_object"
-            description="Create a new top-level MdObject in a project"/>
+            description="Create metadata with EDT defaults. Borrow CommonForm/CommonPicture. Role validates grants and RLS."/>
+      <tool class="ru.fedukhin.edt.mcp.tools.md.di.ToolsMdExecutableExtensionFactory:ru.fedukhin.edt.mcp.tools.md.SetDefaultRolesTool"
+            name="set_default_roles"
+            description="Replace configuration default roles."/>
+      <tool class="ru.fedukhin.edt.mcp.tools.md.di.ToolsMdExecutableExtensionFactory:ru.fedukhin.edt.mcp.tools.md.SetRoleRightsTool"
+            name="set_role_rights"
+            description="Set named rights on a role object. Omitted rights and RLS stay in place."/>
       <tool class="ru.fedukhin.edt.mcp.tools.md.di.ToolsMdExecutableExtensionFactory:ru.fedukhin.edt.mcp.tools.md.RenameMdObjectTool"
             name="rename_md_object"
-            description="Rename a top-level MdObject (BM-only, α)"/>
+            description="Rename metadata via EDT. First call with dryRun=true, then pass previewToken."/>
+      <tool class="ru.fedukhin.edt.mcp.tools.md.di.ToolsMdExecutableExtensionFactory:ru.fedukhin.edt.mcp.tools.md.DeleteMdObjectTool"
+            name="delete_md_object"
+            description="Delete metadata via EDT. First call with dryRun=true, then pass previewToken."/>
       <tool class="ru.fedukhin.edt.mcp.tools.md.di.ToolsMdExecutableExtensionFactory:ru.fedukhin.edt.mcp.tools.md.SetMdPropertyTool"
             name="set_md_property"
-            description="Set a property on an MdObject or its attribute"/>
+            description="Set metadata scalar or enum properties (also Configuration), synonym, defaultForm or BusinessProcess.task by FQN."/>
       <tool class="ru.fedukhin.edt.mcp.tools.md.di.ToolsMdExecutableExtensionFactory:ru.fedukhin.edt.mcp.tools.md.ListAttributesTool"
             name="list_attributes"
             description="List top-level attributes/dimensions/resources of an MdObject, its tabularSections with their columns, and — for an Enum — its values"/>
@@ -32,6 +50,12 @@
       <tool class="ru.fedukhin.edt.mcp.tools.md.di.ToolsMdExecutableExtensionFactory:ru.fedukhin.edt.mcp.tools.md.BorrowFormTool"
             name="borrow_form"
             description="Sub-borrow a Form from base parent MdObject into extension. parentFqn = already-borrowed parent in extension."/>
+      <tool class="ru.fedukhin.edt.mcp.tools.md.di.ToolsMdExecutableExtensionFactory:ru.fedukhin.edt.mcp.tools.md.CheckBorrowedFormFreshnessTool"
+            name="check_borrowed_form_freshness"
+            description="Compare the borrowed baseline to its parent form."/>
+      <tool class="ru.fedukhin.edt.mcp.tools.md.di.ToolsMdExecutableExtensionFactory:ru.fedukhin.edt.mcp.tools.md.UpdateBorrowedFormTool"
+            name="update_borrowed_form"
+            description="Merge parent changes into a borrowed form using EDT."/>
       <tool class="ru.fedukhin.edt.mcp.tools.md.di.ToolsMdExecutableExtensionFactory:ru.fedukhin.edt.mcp.tools.md.AddTabularSectionTool"
             name="add_tabular_section"
             description="Add a TabularSection to a parent MdObject (Catalog/Document/BusinessProcess/Task/ChartOfX). Columns are added via add_tabular_section_attribute."/>
@@ -64,22 +88,22 @@
             description="Stage 10: auto-discover CommonPicture refs in an adopted Form's Form.form and borrow each missing CommonPicture (skeleton .mdo + &lt;commonPictures&gt; entry in extension Configuration.mdo). parentFqn = 'CommonForm.X' or 'Kind.Owner.Form.Y'. Idempotent."/>
       <tool class="ru.fedukhin.edt.mcp.tools.md.di.ToolsMdExecutableExtensionFactory:ru.fedukhin.edt.mcp.tools.md.AddDcsDataSetQueryTool"
             name="add_dcs_data_set_query"
-            description="Stage 8f: append a &lt;dataSet xsi:type=&quot;DataSetQuery&quot;&gt; to an existing Template.dcs. Args: reportFqn='Report.X', templateName (default 'ОсновнаяСхема'), dataSetName, query (text of 1C query, may be empty), dataSource (default: first &lt;dataSource&gt; in .dcs). Idempotent."/>
+            description="Append a &lt;dataSet xsi:type=&quot;DataSetQuery&quot;&gt; to an existing Template.dcs. Args: reportFqn (Report/ExternalReport), templateName (default 'ОсновнаяСхема'), dataSetName, query (text of 1C query, may be empty), dataSource (default: first &lt;dataSource&gt; in .dcs). Idempotent."/>
       <tool class="ru.fedukhin.edt.mcp.tools.md.di.ToolsMdExecutableExtensionFactory:ru.fedukhin.edt.mcp.tools.md.AddDcsFieldTool"
             name="add_dcs_field"
-            description="Stage 8f: append a &lt;field xsi:type=&quot;DataSetFieldField&quot;&gt; into an existing dataSet inside Template.dcs. Args: reportFqn, templateName?, dataSetName, fieldName, title?. Idempotent on (dataSetName, fieldName)."/>
+            description="Append a &lt;field xsi:type=&quot;DataSetFieldField&quot;&gt; into an existing dataSet inside Template.dcs. Args: reportFqn, templateName?, dataSetName, fieldName, title?. Idempotent on (dataSetName, fieldName)."/>
       <tool class="ru.fedukhin.edt.mcp.tools.md.di.ToolsMdExecutableExtensionFactory:ru.fedukhin.edt.mcp.tools.md.AddDcsParameterTool"
             name="add_dcs_parameter"
-            description="Stage 8f: append a &lt;parameter&gt; to Template.dcs. Args: reportFqn, templateName?, parameterName, valueType (XSD/v8 type, optional), title (optional). Idempotent on parameterName."/>
+            description="Append a &lt;parameter&gt; to Template.dcs. Args: reportFqn, templateName?, parameterName, valueType (XSD/v8 type, optional), title (optional). Idempotent on parameterName."/>
       <tool class="ru.fedukhin.edt.mcp.tools.md.di.ToolsMdExecutableExtensionFactory:ru.fedukhin.edt.mcp.tools.md.AddDcsCalculatedFieldTool"
             name="add_dcs_calculated_field"
-            description="Stage 8f: append a &lt;calculatedField&gt; to Template.dcs root. Args: reportFqn, templateName?, dataPath, expression (1C calc formula), title (optional). Idempotent on dataPath."/>
+            description="Append a &lt;calculatedField&gt; to Template.dcs root. Args: reportFqn, templateName?, dataPath, expression (1C calc formula), title (optional). Idempotent on dataPath."/>
       <tool class="ru.fedukhin.edt.mcp.tools.md.di.ToolsMdExecutableExtensionFactory:ru.fedukhin.edt.mcp.tools.md.AddDcsTotalFieldTool"
             name="add_dcs_total_field"
-            description="Stage 8f: append a &lt;totalField&gt; (aggregation) to Template.dcs root. Args: reportFqn, templateName?, dataPath, expression (e.g. 'Сумма(X)'), groupKeys (array). Idempotent on dataPath."/>
+            description="Append a &lt;totalField&gt; (aggregation) to Template.dcs root. Args: reportFqn, templateName?, dataPath, expression (e.g. 'Сумма(X)'), groupKeys (array). Idempotent on dataPath."/>
       <tool class="ru.fedukhin.edt.mcp.tools.md.di.ToolsMdExecutableExtensionFactory:ru.fedukhin.edt.mcp.tools.md.AddDcsDataSetLinkTool"
             name="add_dcs_dataset_link"
-            description="Stage 8f: append a &lt;dataSetLink&gt; (master-detail) between two DataSets in Template.dcs. Args: reportFqn, templateName?, source, destination, sourceExpression, destinationExpression, parameter (optional). Both DataSets must already exist. Idempotent on (source,dest,srcExpr,destExpr)."/>
+            description="Append a &lt;dataSetLink&gt; (master-detail) between two DataSets in Template.dcs. Args: reportFqn, templateName?, source, destination, sourceExpression, destinationExpression, parameter (optional). Both DataSets must already exist. Idempotent on (source,dest,srcExpr,destExpr)."/>
       <tool class="ru.fedukhin.edt.mcp.tools.md.di.ToolsMdExecutableExtensionFactory:ru.fedukhin.edt.mcp.tools.md.SetDcsQueryTextTool"
             name="set_dcs_query_text"
             description="Stage 8f: replace the &lt;query&gt; text on an existing &lt;dataSet xsi:type=&quot;DataSetQuery&quot;&gt; in Template.dcs. Args: reportFqn, templateName?, dataSetName, query. Throws if dataSet not found or not DataSetQuery."/>
@@ -97,7 +121,7 @@
             description="Phase B: create an external object (ExternalDataProcessor/ExternalReport) in an external-object project. File-based: writes src/&lt;Folder&gt;/&lt;Name&gt;/&lt;Name&gt;.mdo (producedTypes + containedObjects skeleton) and an empty ObjectModule.bsl. Args: project, kind, name, synonym?, comment?."/>
       <tool class="ru.fedukhin.edt.mcp.tools.md.di.ToolsMdExecutableExtensionFactory:ru.fedukhin.edt.mcp.tools.md.BuildExternalObjectTool"
             name="build_external_object"
-            description="Build an external object into an .epf/.erf with EDT's own export service (IExternalObjectDumper — the same one behind 'Export' in the IDE): infobase, credentials and platform version come from the application associated with the project. Refuses to build while the project has BSL compile errors (same markers as check_list_markers) — nothing else validates BSL syntax. Args: project, fqn ('ExternalDataProcessor.X'|'ExternalReport.X'), outPath, timeoutSeconds?."/>
+            description="Export an external object to .epf/.erf using the parent EDT application. Checks source forms and markers. verify=true unpacks the result before replacing outPath. force=true bypasses blocking markers."/>
       <tool class="ru.fedukhin.edt.mcp.tools.md.di.ToolsMdExecutableExtensionFactory:ru.fedukhin.edt.mcp.tools.md.ImportExternalObjectTool"
             name="import_external_object"
             description="Import an existing .epf/.erf into an external-object project — the same path as the IDE's 'Import external data processors or reports' wizard (EDT unpacks the file into Designer XML via IExternalObjectRestorer, then imports it as EDT sources). Platform version and base configuration project come from the project itself; the associated infobase is used for unpacking and locked for the duration. Object name comes from the file content, not the file name. Args: project, file, overwrite? (default false), timeoutSeconds?."/>

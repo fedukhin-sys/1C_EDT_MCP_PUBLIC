@@ -34,11 +34,54 @@ import ru.fedukhin.edt.mcp.core.api.ToolException;
  */
 public class EvaluationService {
 
-    /** Max value-presentation size; name matches EvaluationRequestBuilder#setMaxTestSize. */
-    private static final int MAX_TEST_SIZE = 1000;
+    /** Узел настроек плагина отладки; ключ предела представления значения и его умолчание. */
+    static final String PREFERENCES_NODE = "ru.fedukhin.edt.mcp.tools.debug";
+    static final String KEY_MAX_TEXT_SIZE = "maxValueTextSize";
+    static final int DEFAULT_MAX_TEXT_SIZE = 10240;
+
+    private final java.util.function.IntSupplier maxTextSize;
 
     @Inject
     public EvaluationService() {
+        this(EvaluationService::preferredMaxTextSize);
+    }
+
+    /** Test seam: свой предел длины представления значения. */
+    public EvaluationService(java.util.function.IntSupplier maxTextSize) {
+        this.maxTextSize = maxTextSize;
+    }
+
+    /**
+     * Предел длины представления значения ({@code setMaxTestSize} запроса): настройка
+     * {@value #KEY_MAX_TEXT_SIZE} узла {@value #PREFERENCES_NODE}, по умолчанию {@value #DEFAULT_MAX_TEXT_SIZE}.
+     * Прежние 1000 символов обрезали длинные строки и запросы молча.
+     */
+    private static int preferredMaxTextSize() {
+        try {
+            int value = org.eclipse.core.runtime.preferences.InstanceScope.INSTANCE.getNode(PREFERENCES_NODE)
+                    .getInt(KEY_MAX_TEXT_SIZE, DEFAULT_MAX_TEXT_SIZE);
+            return value > 0 ? value : DEFAULT_MAX_TEXT_SIZE;
+        } catch (IllegalStateException e) {
+            // реестр настроек недоступен (рантайм остановлен): умолчание, без отказа вычисления
+            return DEFAULT_MAX_TEXT_SIZE;
+        }
+    }
+
+    /**
+     * Подсказка к неудаче: кадр сообщает {@code isEnabled()==false}. Вычисление при этом НЕ отменяется: смысл признака
+     * зондом не подтверждён, поэтому он лишь объясняет таймаут или ошибку движка. Метода может не быть на ветке
+     * ({@link LinkageError}): подсказки тогда нет, вызов не падает.
+     */
+    private static String disabledFrameNote(IBslStackFrame frame) {
+        try {
+            if (frame != null && !frame.isEnabled()) {
+                return " (frame reports isEnabled()=false: the debug engine may not evaluate on it, for example a "
+                        + "frame without debuggable BSL source; pick another frame from get_stack)";
+            }
+        } catch (LinkageError e) {
+            return "";
+        }
+        return "";
     }
 
     /** Evaluate a BSL {@code expression} in {@code frame}; blocks up to {@code timeoutSeconds}. */
@@ -48,12 +91,13 @@ public class EvaluationService {
         CountDownLatch latch = new CountDownLatch(1);
         AtomicReference<IEvaluationResult> box = new AtomicReference<>();
         IEvaluationListener listener = result -> { box.set(result); latch.countDown(); };
+        int limit = maxTextSize.getAsInt();
 
         IEvaluationRequest request = EvaluationRequest.builder(new BslValuePath(expression))
                 .setStackFrame(frame)
                 .setExpressionUuid(UUID.randomUUID())
                 .setInterface(ViewInterface.NONE)
-                .setMaxTestSize(MAX_TEST_SIZE)
+                .setMaxTestSize(limit)
                 .setMultiLine(false)
                 .setEvaluationListener(listener)
                 .build();
@@ -62,13 +106,14 @@ public class EvaluationService {
             engine.evaluateExpression(request);   // listener may already have fired inline by now
         } catch (DebugException e) {
             // DebugException is a CoreException — its IStatus carries the server-side detail.
-            return EvalOutcome.failure("evaluation failed: " + e.getStatus().getMessage());
+            return EvalOutcome.failure("evaluation failed: " + e.getStatus().getMessage() + disabledFrameNote(frame));
         }
         boolean done = awaitQuietly(latch, timeoutSeconds);
         if (!done) {
-            return EvalOutcome.failure("evaluation timed out after " + timeoutSeconds + "s");
+            return EvalOutcome.failure("evaluation timed out after " + timeoutSeconds + "s" + disabledFrameNote(frame));
         }
-        return toEvalOutcome(box.get());
+        EvalOutcome outcome = toEvalOutcome(box.get(), limit);
+        return outcome.ok() ? outcome : EvalOutcome.failure(outcome.error() + disabledFrameNote(frame));
     }
 
     /**
@@ -89,11 +134,11 @@ public class EvaluationService {
         try {
             engine.evaluateVariables(frame, listener);   // listener may already have fired inline
         } catch (DebugException e) {
-            throw new ToolException("reading variables failed: " + e.getStatus().getMessage(), e);
+            throw new ToolException("reading variables failed: " + e.getStatus().getMessage() + disabledFrameNote(frame), e);
         }
         boolean done = awaitQuietly(latch, timeoutSeconds);
         if (!done) {
-            throw new ToolException("reading variables timed out after " + timeoutSeconds + "s");
+            throw new ToolException("reading variables timed out after " + timeoutSeconds + "s" + disabledFrameNote(frame));
         }
 
         DebugStateReader reader = new DebugStateReader();
@@ -137,11 +182,11 @@ public class EvaluationService {
         try {
             engine.modifyExpression(request);
         } catch (DebugException e) {
-            return EvalOutcome.failure("modify failed: " + e.getStatus().getMessage());
+            return EvalOutcome.failure("modify failed: " + e.getStatus().getMessage() + disabledFrameNote(frame));
         }
         boolean done = awaitQuietly(latch, timeoutSeconds);
         if (!done) {
-            return EvalOutcome.failure("modify timed out after " + timeoutSeconds + "s");
+            return EvalOutcome.failure("modify timed out after " + timeoutSeconds + "s" + disabledFrameNote(frame));
         }
         IEvaluationResult result = box.get();
         if (result == null || result.getResult() == null) {
@@ -156,7 +201,7 @@ public class EvaluationService {
         return EvalOutcome.success("", "");
     }
 
-    private static EvalOutcome toEvalOutcome(IEvaluationResult result) {
+    private static EvalOutcome toEvalOutcome(IEvaluationResult result, int limit) {
         if (result == null || result.getResult() == null) {
             return EvalOutcome.failure("evaluation returned no result");
         }
@@ -175,7 +220,10 @@ public class EvaluationService {
         if (value == null) {
             value = decode(info.getValueString(), "");
         }
-        return EvalOutcome.success(value, type);
+        // Сервер не сообщает об усечении: значение, дошедшее до предела длины, считаем возможно обрезанным.
+        // Предел задан в размере представления: меряем байтами UTF-8, не символами (кириллица занимает по два байта).
+        return EvalOutcome.success(value, type, value != null
+                && value.getBytes(StandardCharsets.UTF_8).length >= limit);
     }
 
     private static String decode(byte[] bytes, String dflt) {

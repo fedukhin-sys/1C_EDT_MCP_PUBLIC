@@ -46,7 +46,7 @@ public class PropertyAccessorTaskTest {
             accessor().set(cat, "Catalog", mock(IProject.class), "task", mock(Task.class));
             fail("task на Catalog обязан отбиваться whitelist'ом");
         } catch (ToolException e) {
-            assertTrue(e.getMessage(), e.getMessage().contains("not whitelisted"));
+            assertTrue(e.getMessage(), e.getMessage().contains("task"));
         }
     }
 }

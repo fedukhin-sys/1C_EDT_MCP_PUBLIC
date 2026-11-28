@@ -3,6 +3,8 @@ package ru.fedukhin.edt.mcp.tools.form;
 import com._1c.g5.v8.bm.core.IBmObject;
 import com._1c.g5.v8.bm.integration.IBmSingleNamespaceTask;
 import com._1c.g5.v8.dt.core.platform.IBmModelManager;
+import com._1c.g5.v8.dt.core.platform.IV8ProjectManager;
+import com._1c.g5.v8.dt.platform.version.Version;
 import com._1c.g5.v8.dt.metadata.mdclass.FormType;
 import com._1c.g5.v8.dt.metadata.mdclass.MdClassFactory;
 import jakarta.inject.Inject;
@@ -11,7 +13,6 @@ import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.function.Supplier;
 import org.eclipse.core.resources.IFile;
 import org.eclipse.core.resources.IFolder;
@@ -21,10 +22,15 @@ import org.eclipse.core.resources.ResourcesPlugin;
 import org.eclipse.core.runtime.CoreException;
 import org.eclipse.core.runtime.NullProgressMonitor;
 import org.eclipse.emf.ecore.EObject;
+import ru.fedukhin.edt.mcp.core.api.ToolProperty;
 import ru.fedukhin.edt.mcp.core.api.IMcpTool;
 import ru.fedukhin.edt.mcp.core.api.ToolException;
+import ru.fedukhin.edt.mcp.tools.md.internal.FileEditLocks;
+import ru.fedukhin.edt.mcp.tools.md.internal.MdFqnResolver;
+import ru.fedukhin.edt.mcp.tools.form.internal.CommonFormCreator;
 import ru.fedukhin.edt.mcp.tools.form.internal.MdObjectLocator;
 import ru.fedukhin.edt.mcp.tools.md.internal.BmPersistentExecutor;
+import ru.fedukhin.edt.mcp.tools.md.internal.BmSyncWaiter;
 
 /**
  * {@code create_form} — создаёт пустую форму под parent MdObject (Stage 8a).
@@ -32,34 +38,12 @@ import ru.fedukhin.edt.mcp.tools.md.internal.BmPersistentExecutor;
  * <p>Args: {@code { project, parentFqn, name, formType? }}
  * <p>Result: {@code { fqn, parentFqn, name, formType }}
  *
- * <p>Stage 8a v1: создаётся только BasicForm-metadata (.mdo). Inner UI
- * {@link com._1c.g5.v8.dt.form.model.Form} (с item-tree, attributes, commands,
- * handlers) живёт в отдельном EMF Resource (.form) — это не containment,
- * а cross-reference. Создание Form через {@code FormFactory.createForm()} +
- * {@code basicForm.setForm(form)} в одной BM-транзакции падает с
- * «Failed to persist reference value FormImpl» — orphan EObject не может
- * быть сериализован как cross-ref. Stage 8a оставляет {@code basicForm.form}
- * пустым; EDT-редактор формы лениво создаёт inner Form при первом открытии.
- *
- * <p>Layout EDT автогенерирует на основе attributes родительского MdObject
- * (для управляемой формы). Дальнейшие add_form_attribute / add_form_item /
- * add_form_command — Stages 8b/c (нужен отдельный mechanism для записи
- * в .form Resource).
- *
- * <p>Mech: {@code MdClassFactory.create<Kind>Form()} → kind-specific
- * {@link com._1c.g5.v8.dt.metadata.mdclass.BasicForm};
- * {@code parent.getForms().add(basicForm)} вкладывает в parent;
- * {@code txn.attachTopObject(basicForm, fqn)} регистрирует top-object.
- * {@code BmPersistentExecutor} обеспечивает persistence в .mdo через
- * global editing context auto-save.
+ * <p>В глобальном контексте редактирования добавляет BasicForm в коллекцию владельца.
+ * Ресурсы Form.form и Module.bsl хранятся отдельно в папке формы.
  */
 public final class CreateFormTool implements IMcpTool {
 
-    /** Parent kinds для которых поддерживается create_form в Stage 8a. */
-    private static final Set<String> SUPPORTED_KINDS = Set.of(
-            "Catalog", "Document", "DataProcessor", "Report",
-            "InformationRegister", "AccumulationRegister"
-    );
+    @Override public boolean readOnly() { return false; }
 
     /**
      * Mapping parent-kind → form extInfo type (used in Form.form root XML).
@@ -71,40 +55,45 @@ public final class CreateFormTool implements IMcpTool {
             "Catalog",              "form:CatalogFormExtInfo",
             "Document",             "form:DocumentFormExtInfo",
             "Report",               "form:ReportFormExtInfo",
+            "ExternalReport",       "form:ReportFormExtInfo",
+            "ExternalDataProcessor","form:ObjectFormExtInfo",
             "DataProcessor",        "form:ObjectFormExtInfo",
             "InformationRegister",  "form:InformationRegisterManagerFormExtInfo",
             "AccumulationRegister", "form:RecordSetFormExtInfo"
     );
 
-    /**
-     * Mapping parent-kind → main "Объект" attribute type, без которого форма не привязана
-     * к редактируемому объекту. На любой форме (кроме общих CommonForm) должен быть атрибут
-     * с именем "Объект" и type-выражением соответствующим parent kind.
-     */
+    /** Тип главного реквизита формы объекта или набора записей. */
     private static final Map<String, String> OBJECT_TYPE = Map.of(
             "Catalog",              "CatalogObject",
             "Document",             "DocumentObject",
             "Report",               "ReportObject",
+            "ExternalReport",       "ExternalReport",
+            "ExternalDataProcessor","ExternalDataProcessor",
             "DataProcessor",        "DataProcessorObject",
-            "InformationRegister",  "InformationRegisterRecord",
-            "AccumulationRegister", "AccumulationRegisterRecord"
+            "InformationRegister",  "InformationRegisterRecordManager",
+            "AccumulationRegister", "AccumulationRegisterRecordSet"
     );
 
+    private static final List<String> WINDOW_MODES = List.of("Independent", "LockOwnerWindow",
+            "LockWholeInterface", "Auto", "DontBlock", "LockOwner");
+
     private final Supplier<IWorkspaceRoot> rootSupplier;
+    private final IV8ProjectManager projectManager;
     private final BmPersistentExecutor     executor;
     private final MdObjectLocator          locator;
     private final IBmModelManager          bmModelManager;
 
     @Inject
     public CreateFormTool(BmPersistentExecutor executor, MdObjectLocator locator,
-                          IBmModelManager bmModelManager) {
-        this(() -> ResourcesPlugin.getWorkspace().getRoot(), executor, locator, bmModelManager);
+                          IBmModelManager bmModelManager, IV8ProjectManager projectManager) {
+        this(() -> ResourcesPlugin.getWorkspace().getRoot(), executor, locator, bmModelManager, projectManager);
     }
 
     /** Test seam. */
     public CreateFormTool(Supplier<IWorkspaceRoot> rootSupplier,
                           BmPersistentExecutor executor, MdObjectLocator locator,
-                          IBmModelManager bmModelManager) {
+                          IBmModelManager bmModelManager, IV8ProjectManager projectManager) {
+        this.projectManager = projectManager;
         this.rootSupplier   = rootSupplier;
         this.executor       = executor;
         this.locator        = locator;
@@ -113,18 +102,20 @@ public final class CreateFormTool implements IMcpTool {
 
     @Override public String name()        { return "create_form"; }
     @Override public String description() {
-        return "Create an empty managed form under a parent MdObject (Catalog/Document/Report/DataProcessor/...). "
-             + "Layout autogenerates on first open in EDT editor.";
+        return "Create a form under an MdObject, or a managed common form with parentFqn=Configuration.";
     }
 
     @Override
     public Map<String, Object> inputSchema() {
         Map<String, Object> strType = Map.of("type", "string");
         Map<String, Object> props = new LinkedHashMap<>();
-        props.put("project",   strType);
-        props.put("parentFqn", strType);
-        props.put("name",      strType);
-        props.put("formType",  Map.of("type", "string", "enum", List.of("MANAGED", "ORDINARY")));
+        props.put("project",   ToolProperty.described(strType, "EDT workspace project name"));
+        props.put("parentFqn", ToolProperty.described(strType, "Fully qualified name of the parent metadata object"));
+        props.put("windowOpeningMode", ToolProperty.described(Map.of("type", "string", "enum", WINDOW_MODES),
+            "Managed form window opening mode"));
+        props.put("name",      ToolProperty.described(strType, "Name of the metadata item"));
+        props.put("formType",  ToolProperty.described(Map.of("type", "string", "enum", List.of("MANAGED", "ORDINARY")),
+            "Type of managed form"));
         Map<String, Object> schema = new LinkedHashMap<>();
         schema.put("type", "object");
         schema.put("properties", props);
@@ -140,15 +131,25 @@ public final class CreateFormTool implements IMcpTool {
         String name        = requireString(args, "name");
         String formTypeArg = args.get("formType") instanceof String s ? s : "MANAGED";
 
+        if ("Configuration".equals(parentFqn) || parentFqn.startsWith("CommonForm.")) {
+            String fqn = "CommonForm." + name;
+            if (!"Configuration".equals(parentFqn) && !fqn.equals(parentFqn)) {
+                throw new ToolException("В parentFqn и name должно совпадать имя общей формы");
+            }
+            if (!"MANAGED".equalsIgnoreCase(formTypeArg)) throw new ToolException("Общая форма должна быть управляемой");
+            return createCommonForm(projectName, parentFqn, MdFqnResolver.parse(fqn), args.get("windowOpeningMode"));
+        }
         int dot = parentFqn.indexOf('.');
         if (dot <= 0 || dot == parentFqn.length() - 1) {
             throw new ToolException("parentFqn '" + parentFqn + "' must be in form Kind.Name");
         }
         String parentKind = parentFqn.substring(0, dot);
-        if (!SUPPORTED_KINDS.contains(parentKind)) {
+        if (!OBJECT_TYPE.containsKey(parentKind)) {
             throw new ToolException("parent kind '" + parentKind
-                    + "' is not supported for create_form (Stage 8a); supported: " + SUPPORTED_KINDS);
+                    + "' is not supported for create_form (Stage 8a); supported: " + OBJECT_TYPE.keySet());
         }
+        String fqn = parentFqn + ".Form." + name;
+        var path = MdFqnResolver.parse(fqn);
         FormType formType = "ORDINARY".equalsIgnoreCase(formTypeArg) ? FormType.ORDINARY : FormType.MANAGED;
 
         IProject project = rootSupplier.get().getProject(projectName);
@@ -156,18 +157,32 @@ public final class CreateFormTool implements IMcpTool {
             throw new ToolException("project '" + projectName + "' not found or not open");
         }
 
+        if (path.external()) {
+            if (formType != FormType.MANAGED) {
+                throw new ToolException("Для внешних объектов create_form поддерживает только управляемую форму");
+            }
+            var folder = project.getFolder(MdFqnResolver.portable(path.formPath().getParent()));
+            BmSyncWaiter.refresh(folder);
+            for (String resource : List.of("Form.form", "Form.oform", "Module.bsl")) {
+                if (folder.getFile(resource).exists()) {
+                    throw new ToolException("Ресурс формы уже существует: " + folder.getFile(resource).getFullPath());
+                }
+            }
+        }
         // Task #11/race-fix: дождаться, чтобы все предыдущие BM-задачи (например
         // только что закончившийся add_attribute) полностью попали в BM-индекс.
         // Без этого create_form сразу после add_attribute падает «failed: null»
         // (NPE из FormFactory) из-за того, что Configuration.catalogs ещё не
         // содержит свежесозданный/обновлённый MdObject (Stage 8c smoke 2026-05-18).
-        if (bmModelManager != null) {
-            try {
-                bmModelManager.waitModelSynchronization(project);
-            } catch (Throwable ignored) { /* best-effort */ }
-        }
+        BmSyncWaiter.awaitModelOrWarnNoRefresh(bmModelManager, project);
 
-        String fqn = parentFqn + ".Form." + name;
+        var v8Project = projectManager.getProject(project);
+        if (v8Project == null || v8Project.getVersion() == null) {
+            throw new ToolException("не удалось определить версию платформы проекта " + projectName);
+        }
+        String mode = openingMode(parentKind, v8Project.getVersion(), args.get("windowOpeningMode"));
+        executor.requireEditable(project, parentFqn);
+
         Throwable[] err = new Throwable[1];
 
         executor.execute(project, "MCP create_form " + fqn,
@@ -186,7 +201,7 @@ public final class CreateFormTool implements IMcpTool {
                 // и {@code txn.attachTopObject(...)} падает с «already attached» т.к.
                 // BasicForm уже в parent EContainer'е после parentForms.add.
                 for (EObject existing : parentForms) {
-                    if (name.equals(invokeGetName(existing))) {
+                    if (name.equalsIgnoreCase(invokeGetName(existing))) {
                         throw new ToolException("form '" + name + "' already exists under '"
                                 + parentFqn + "'");
                     }
@@ -216,6 +231,8 @@ public final class CreateFormTool implements IMcpTool {
                 setDefaultFormIfUnset(parentObj, parentKind, basicForm);
             } catch (ToolException te) {
                 err[0] = te;
+            } catch (com._1c.g5.v8.bm.core.BmDeadlockDetectedException deadlock) {
+                throw deadlock;     // откат и повтор задачи делает контекст редактирования
             } catch (Throwable t) {
                 err[0] = new ToolException("create_form '" + fqn + "' failed: " + t.getMessage());
             }
@@ -228,11 +245,9 @@ public final class CreateFormTool implements IMcpTool {
         // на «Загрузка...» (live smoke 2026-05-17 на v1.4.2 показал). Layout
         // здесь содержит обязательный "Объект"-атрибут (kind-specific type)
         // плюс form-level properties + extInfo.
-        String parentN = parentName(parentFqn);
-        String formDir    = "src/" + parentKind + "s/" + parentN + "/Forms/" + name + "/";
-        String formPath   = formDir + "Form.form";
-        String modulePath = formDir + "Module.bsl";
-        writeMinimalFormFile(project, formPath, parentKind, parentN);
+        String formPath = MdFqnResolver.portable(path.formPath());
+        String modulePath = MdFqnResolver.portable(path.formModulePath());
+        writeMinimalFormFile(project, formPath, parentKind, path.name(), mode, path.external());
         // BUG-05 fix: also create the form Module.bsl — EDT does not reliably
         // auto-create it for MCP-driven forms, and a bound handler needs a module
         // file to live in. Empty module is valid; body is written via write_module.
@@ -246,6 +261,45 @@ public final class CreateFormTool implements IMcpTool {
         result.put("formPath",   formPath);
         result.put("modulePath", modulePath);
         return result;
+    }
+
+    private Object createCommonForm(String projectName, String parentFqn, MdFqnResolver.Resolved path, Object requested)
+            throws ToolException {
+        IProject project = rootSupplier.get().getProject(projectName);
+        if (project == null || !project.isAccessible()) throw new ToolException("Проект недоступен: " + projectName);
+        var v8 = projectManager.getProject(project);
+        if (v8 == null || v8.getVersion() == null) throw new ToolException("Не удалось определить версию проекта");
+        String mode = openingMode("CommonForm", v8.getVersion(), requested);
+        String fqn = "CommonForm." + path.name();
+        String mdo = MdFqnResolver.portable(path.mdoPath());
+        String form = MdFqnResolver.portable(path.formPath());
+        String module = MdFqnResolver.portable(path.formModulePath());
+        var target = project.getFile(mdo);
+        return FileEditLocks.withLock(target, () -> {
+            executor.requireEditable(project, "Configuration");
+            BmSyncWaiter.refresh(project.getFolder(MdFqnResolver.portable(path.mdoPath().getParent())));
+            for (String resource : List.of(mdo, form, module)) {
+                if (project.getFile(resource).exists()) throw new ToolException("Ресурс уже существует: " + resource);
+            }
+            var creator = CommonFormCreator.forProject();
+            ToolException failure = executor.execute(project, "MCP create_form " + fqn, txn -> {
+                try {
+                    creator.create(txn, v8, path.name(), mode);
+                    return null;
+                } catch (ToolException e) {
+                    return e;
+                }
+            });
+            if (failure != null) throw failure;
+            for (String resource : List.of(mdo, form)) {
+                if (!BmSyncWaiter.awaitStableFile(project, resource, BmSyncWaiter.DEFAULT_MAX_MILLIS)) {
+                    throw new ToolException("Форма создана в модели, но EDT ещё не сохранила " + resource);
+                }
+            }
+            writeEmptyModuleFile(project, module);
+            return Map.of("fqn", fqn, "parentFqn", parentFqn, "name", path.name(), "formType", "Managed",
+                    "formPath", form, "modulePath", module);
+        });
     }
 
     /** Creates an empty form Module.bsl if it does not already exist (BUG-05). */
@@ -262,27 +316,64 @@ public final class CreateFormTool implements IMcpTool {
         }
     }
 
-    private static String parentName(String parentFqn) {
-        int dot = parentFqn.indexOf('.');
-        return parentFqn.substring(dot + 1);
+    static String openingMode(String kind, Version version, Object requested) throws ToolException {
+        boolean modern = version.isGreaterThanOrEquals(Version.create("8.5.1"));
+        if (requested == null) {
+            if ("Catalog".equals(kind)) return modern ? "LockOwner" : "LockOwnerWindow";
+            return modern ? "DontBlock" : null;
+        }
+        if (!(requested instanceof String mode) || !WINDOW_MODES.contains(mode)) {
+            throw new ToolException("недопустимый windowOpeningMode: " + requested);
+        }
+        return switch (mode) {
+            case "Independent", "DontBlock" -> modern ? "DontBlock" : "Independent";
+            case "LockOwner", "LockOwnerWindow" -> modern ? "LockOwner" : "LockOwnerWindow";
+            case "Auto" -> {
+                if (!modern) throw new ToolException("режим Auto требует платформы 8.5.1 или новее");
+                yield mode;
+            }
+            default -> mode;
+        };
     }
 
-    /**
-     * Записывает минимальный Form.form с обязательным «Объект»-атрибутом и
-     * правильным extInfo для kind. Без extInfo EDT-редактор зависает на
-     * «Загрузка...» (Stage 8a v2). Без «Объекта» форма не привязана к
-     * редактируемому объекту и для Catalog/Document/etc. не имеет смысла
-     * (Stage 8a v4 feedback — «Объект должен быть на всех формах»).
-     */
     private static void writeMinimalFormFile(IProject project, String relPath,
-                                              String parentKind, String parentName)
+                                              String parentKind, String parentName, String mode, boolean external)
                                               throws ToolException {
+        String content = renderForm(parentKind, parentName, mode);
+        IFile target = project.getFile(relPath);
+        IFolder folder = (IFolder) target.getParent();
+        FileEditLocks.withLock(target, () -> {
+            try {
+                ensureFolder(folder);
+                if (target.exists()) {
+                    if (external) return null; // EDT мог уже создать ресурс после регистрации формы.
+                    target.setContents(new ByteArrayInputStream(content.getBytes(StandardCharsets.UTF_8)),
+                            true, true, new NullProgressMonitor());
+                } else {
+                    target.create(new ByteArrayInputStream(content.getBytes(StandardCharsets.UTF_8)),
+                            true, new NullProgressMonitor());
+                }
+                return null;
+            } catch (CoreException e) {
+                throw new ToolException("failed to write " + relPath + ": " + e.getMessage());
+            }
+        });
+    }
+
+    static String renderForm(String parentKind, String parentName, String mode) throws ToolException {
         String extInfo   = EXT_INFO_TYPE.get(parentKind);
         String objType   = OBJECT_TYPE.get(parentKind);
         if (extInfo == null || objType == null) {
             throw new ToolException("no FormExtInfo/ObjectType mapped for kind " + parentKind);
         }
-        String content = """
+        String mainName = switch (parentKind) {
+            case "Report", "ExternalReport" -> "Отчет";
+            case "InformationRegister" -> "Запись";
+            case "AccumulationRegister" -> "НаборЗаписей";
+            default -> "Объект";
+        };
+        String window = mode == null ? "" : "  <windowOpeningMode>" + mode + "</windowOpeningMode>\n";
+        return """
                 <?xml version="1.0" encoding="UTF-8"?>
                 <form:Form xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:form="http://g5.1c.ru/v8/dt/form">
                   <autoCommandBar>
@@ -291,15 +382,14 @@ public final class CreateFormTool implements IMcpTool {
                     <horizontalAlign>Left</horizontalAlign>
                     <autoFill>true</autoFill>
                   </autoCommandBar>
-                  <windowOpeningMode>LockOwnerWindow</windowOpeningMode>
-                  <autoTitle>true</autoTitle>
+                %s  <autoTitle>true</autoTitle>
                   <autoUrl>true</autoUrl>
                   <group>Vertical</group>
                   <enabled>true</enabled>
                   <showTitle>true</showTitle>
                   <showCloseButton>true</showCloseButton>
                   <attributes>
-                    <name>Объект</name>
+                    <name>%s</name>
                     <id>1</id>
                     <valueType>
                       <types>%s.%s</types>
@@ -319,21 +409,7 @@ public final class CreateFormTool implements IMcpTool {
                   </commandInterface>
                   <extInfo xsi:type="%s"/>
                 </form:Form>
-                """.formatted(objType, parentName, extInfo);
-        IFile target = project.getFile(relPath);
-        IFolder folder = (IFolder) target.getParent();
-        try {
-            ensureFolder(folder);
-            if (target.exists()) {
-                target.setContents(new ByteArrayInputStream(content.getBytes(StandardCharsets.UTF_8)),
-                        true, true, new NullProgressMonitor());
-            } else {
-                target.create(new ByteArrayInputStream(content.getBytes(StandardCharsets.UTF_8)),
-                        true, new NullProgressMonitor());
-            }
-        } catch (CoreException e) {
-            throw new ToolException("failed to write " + relPath + ": " + e.getMessage());
-        }
+                """.formatted(window, mainName, objType, parentName, extInfo);
     }
 
     private static void ensureFolder(IFolder folder) throws CoreException {
@@ -353,7 +429,7 @@ public final class CreateFormTool implements IMcpTool {
     private static void setDefaultFormIfUnset(Object parentObj, String parentKind, EObject basicForm) {
         String prop = switch (parentKind) {
             case "Catalog", "Document"     -> "DefaultObjectForm";
-            case "DataProcessor", "Report" -> "DefaultForm";
+            case "DataProcessor", "Report", "ExternalDataProcessor", "ExternalReport" -> "DefaultForm";
             case "InformationRegister"     -> "DefaultRecordForm";
             case "AccumulationRegister"    -> "DefaultListForm";
             default                        -> null;
@@ -383,7 +459,12 @@ public final class CreateFormTool implements IMcpTool {
     }
 
     private static EObject createBasicForm(String parentKind) throws ToolException {
-        String methodName = "create" + parentKind + "Form";
+        String kind = switch (parentKind) {
+            case "ExternalDataProcessor" -> "DataProcessor";
+            case "ExternalReport" -> "Report";
+            default -> parentKind;
+        };
+        String methodName = "create" + kind + "Form";
         try {
             return (EObject) MdClassFactory.eINSTANCE.getClass()
                     .getMethod(methodName).invoke(MdClassFactory.eINSTANCE);

@@ -19,6 +19,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.stream.Stream;
+import ru.fedukhin.edt.mcp.core.api.InfobaseTextToolException;
 import ru.fedukhin.edt.mcp.core.api.ToolException;
 
 /**
@@ -43,6 +44,7 @@ import ru.fedukhin.edt.mcp.core.api.ToolException;
 public class TestRunnerLauncher {
 
     public static final int MIN_TIMEOUT_SECONDS = 30;
+    public static final int MAX_BACKGROUND_SECONDS = 4 * 60 * 60;
     public static final int MAX_TIMEOUT_SECONDS = 3600;
     private static final long SHUTDOWN_WAIT_SEC = 5;
 
@@ -80,7 +82,10 @@ public class TestRunnerLauncher {
          * @param stopReason что ответил наблюдатель, остановивший процесс, или {@code null}
          *                   (вышел сам или убит по таймауту)
          */
-        record RunOutcome(int exitCode, String stdout, String stderr, boolean killed, String stopReason) {
+        record RunOutcome(int exitCode, String stdout, String stderr, boolean killed, String stopReason, List<String> dialogs) {
+            public RunOutcome(int exitCode, String stdout, String stderr, boolean killed, String stopReason) {
+                this(exitCode, stdout, stderr, killed, stopReason, List.of());
+            }
             public RunOutcome(int exitCode, String stdout, String stderr, boolean killed) {
                 this(exitCode, stdout, stderr, killed, null);
             }
@@ -122,6 +127,22 @@ public class TestRunnerLauncher {
          *         недоступен, прогон идёт как без него
          */
         String unhandledError() throws Exception;
+
+        /** Номер первого сеанса журнала, совпавшего с параметрами прогона, если такой наблюдался. */
+        default boolean authenticationFailed() { return false; }
+
+        default Long matchedSession() { return null; }
+
+        /** null — журнал недоступен или просмотр прерван, false — полный просмотр без Start. */
+        default Boolean sessionStarted() { return matchedSession() == null ? null : Boolean.TRUE; }
+
+        /**
+         * Ошибки других сеансов базы, замеченные за прогон: прогон не снимают, идут в
+         * {@code warning} ответа. По умолчанию — нет.
+         */
+        default String foreignErrorNote() {
+            return null;
+        }
     }
 
     private final ProcessRunner runner;
@@ -170,21 +191,125 @@ public class TestRunnerLauncher {
                                          String startupParam, int timeoutSeconds,
                                          String user, String password,
                                          FailureProbe probe) throws ToolException {
-        if (timeoutSeconds < MIN_TIMEOUT_SECONDS || timeoutSeconds > MAX_TIMEOUT_SECONDS) {
+        return run(exe1cv8, ibConnection, startupParam, timeoutSeconds, user, password, probe, null);
+    }
+
+    /** В фоне процесс принадлежит потоку задания до остановки, включая отмену. */
+    public TestRunResult run(String exe1cv8, String ibConnection, String startupParam, int timeoutSeconds,
+            String user, String password, FailureProbe probe, org.eclipse.core.runtime.IProgressMonitor monitor)
+            throws ToolException {
+        return run(exe1cv8, ibConnection, startupParam, timeoutSeconds, user, password, probe, monitor, null);
+    }
+
+    TestRunResult run(String exe1cv8, String ibConnection, String startupParam, int timeoutSeconds,
+            String user, String password, FailureProbe probe, org.eclipse.core.runtime.IProgressMonitor monitor,
+            ProfileTestClient profile) throws ToolException {
+        int maximum = monitor == null ? MAX_TIMEOUT_SECONDS : MAX_BACKGROUND_SECONDS;
+        if (timeoutSeconds < MIN_TIMEOUT_SECONDS || timeoutSeconds > maximum) {
             throw new ToolException("timeoutSeconds must be in ["
-                + MIN_TIMEOUT_SECONDS + ", " + MAX_TIMEOUT_SECONDS + "], got " + timeoutSeconds);
+                + MIN_TIMEOUT_SECONDS + ", " + maximum + "], got " + timeoutSeconds);
         }
         Path resultFile = resolveResultFile(startupParam);
         Path outLog = resultFile.resolveSibling(resultFile.getFileName().toString().replace(".json", ".1cv8.log"));
-        List<String> cmd = buildCommand(exe1cv8, ibConnection, startupParam, outLog, user, password);
+        List<String> cmd = profile == null ? buildCommand(exe1cv8, ibConnection, startupParam, outLog, user, password) : List.of();
         RunWatch watch = new RunWatch(resultFile, probe);
+        ProcessRunner.RunOutcome outcome;
+        if (monitor == null) {
+            outcome = runSynchronous(cmd, timeoutSeconds, watch, probe);
+        } else {
+            if (monitor.isCanceled()) throw new org.eclipse.core.runtime.OperationCanceledException();
+            try {
+                ProcessRunner.Watch stop = () -> monitor.isCanceled() ? "cancelled" : watch.stopReason();
+                outcome = profile == null ? runner.run(cmd, Map.of(), timeoutSeconds, stop)
+                    : profile.run(monitor, timeoutSeconds, stop, probe);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new org.eclipse.core.runtime.OperationCanceledException();
+            } catch (Exception e) {
+                throw new ToolException("test run failed: " + withoutPassword(e.getMessage(), password));
+            }
+            if (monitor.isCanceled()) {
+                var written = readResult(resultFile);
+                if (written != null) return withForeignNote(written.withWarning(
+                    "Результат тестов записан до отмены задания" + sessionNote(probe)), probe);
+                throw new org.eclipse.core.runtime.OperationCanceledException("Прогон отменён" + sessionNote(probe));
+            }
+        }
+        if (outcome.killed()) {
+            // Результат мог успеть записаться: клиент держало окно теста, или таймаут пришёлся
+            // на его закрытие. Тесты тогда выполнены — отдаём их, а не «timeout».
+            TestRunResult written = readResult(resultFile);
+            if (written != null) {
+                return withForeignNote(written.withWarning(STOP_RESULT_WRITTEN.equals(outcome.stopReason())
+                    ? "клиент 1С не закрылся сам за " + resultGraceMillis / 1000 + " с после записи"
+                        + " результата (обычно его держит модальное окно теста — ПоказатьПредупреждение,"
+                        + " вопрос) и завершён принудительно; сеанс на сервере 1С живёт до засыпания"
+                        + " и держит лицензию"
+                    : "результат записан, но клиент 1С не закрылся и завершён принудительно"
+                        + " по таймауту " + timeoutSeconds + " с"), probe);
+            }
+            if (STOP_UNHANDLED_ERROR.equals(outcome.stopReason())) {
+                throw new InfobaseTextToolException("test run failed: сеанс прогона показал необработанную ошибку"
+                    + " (журнал регистрации, событие _$PerformError$_): ", withoutPassword(watch.error(), password),
+                    "; результата нет — раннер до тестов не дошёл или тест прерван ошибкой,"
+                    + " процесс 1cv8 остановлен. Частая причина — модуль не компилируется в рантайме"
+                    + " (EDT такие ошибки не показывает); строка и позиция — в тексте ошибки")
+                    .withDiagnosis(TestRunDiagnosis.from(false, probe, watch.error()));
+            }
+            String fromLog = withoutPassword(watch.error() != null ? watch.error() : probeQuietly(probe), password);
+            var diagnosis = TestRunDiagnosis.from(true, probe, fromLog, outcome.stderr(), outcome.stdout());
+            if (!outcome.dialogs().isEmpty() && (diagnosis == null || diagnosis == TestRunDiagnosis.NO_SESSION)) {
+                diagnosis = TestRunDiagnosis.MODAL_DIALOG;
+            }
+            throw new InfobaseTextToolException("test run timeout after " + timeoutSeconds
+                + "s" + sessionNote(probe) + "; процесс 1cv8 принудительно завершён"
+                + (fromLog == null ? "" : "; журнал регистрации сеанса прогона: "), fromLog,
+                (outcome.dialogs().isEmpty() ? "" : "; окно процесса: "), dialogSummary(outcome.dialogs()),
+                "; partial results may have been written but are not loaded").withDiagnosis(diagnosis);
+        }
+        if (!Files.exists(resultFile)) {
+            // Пароль вырезается до обрезки хвоста: иначе граница разрежет его и остаток не опознать.
+            String stderr = outcome.stderr() == null ? "" : withoutPassword(outcome.stderr(), password);
+            String stderrTail = stderr.length() > 500 ? stderr.substring(stderr.length() - 500) : stderr;
+            String stdout = outcome.stdout() == null ? "" : withoutPassword(outcome.stdout(), password);
+            String stdoutTail = stdout.length() > 500 ? stdout.substring(stdout.length() - 500) : stdout;
+            String outLogContent = "";
+            try {
+                if (Files.exists(outLog)) {
+                    String log = withoutPassword(Files.readString(outLog), password);
+                    outLogContent = log.length() > 1000 ? log.substring(log.length() - 1000) : log;
+                }
+            } catch (IOException ignored) { /* best effort */ }
+            // Толстый клиент с ошибкой компиляции на старте выходит сам (exit=1), причина — в журнале.
+            String fromLog = withoutPassword(watch.error() != null ? watch.error() : probeQuietly(probe), password);
+            var diagnosis = TestRunDiagnosis.from(false, probe, fromLog, stderrTail, stdoutTail, outLogContent);
+            // Вывод 1cv8 и журнал — текст базы: обезличивается отдельно от диагностики плагина.
+            throw new InfobaseTextToolException("test run failed: no result file produced "
+                + "(exit=" + outcome.exitCode()
+                + (profile == null ? ", cmd=" + maskSecrets(cmd) : ", запуск из профиля EDT")
+                + ", stderr tail: ", stderrTail,
+                ", stdout tail: ", stdoutTail,
+                ", 1cv8 /Out tail: ", outLogContent,
+                fromLog == null ? "" : ", журнал регистрации сеанса прогона: ", fromLog,
+                ")").withDiagnosis(diagnosis);
+        }
+        String json;
+        try {
+            json = Files.readString(resultFile);
+        } catch (IOException e) {
+            throw new ToolException("test run result file unreadable: " + e.getMessage(), e);
+        }
+        return withForeignNote(TestResultParser.parse(json), probe);
+    }
+
+    private ProcessRunner.RunOutcome runSynchronous(List<String> cmd, int timeoutSeconds, RunWatch watch,
+            FailureProbe probe) throws ToolException {
         ExecutorService exec = ensureExecutor();
         Future<ProcessRunner.RunOutcome> f = exec.submit(() -> runner.run(cmd, Map.of(), timeoutSeconds, watch));
-        ProcessRunner.RunOutcome outcome;
         try {
             // Таймаут отрабатывает сам раннер (он убивает процесс), поэтому внешнее ожидание —
             // с запасом: иначе оно сработает первым и мы потеряем честный результат с killed.
-            outcome = f.get(timeoutSeconds + WATCHDOG_GRACE_SECONDS, TimeUnit.SECONDS);
+            return f.get(timeoutSeconds + WATCHDOG_GRACE_SECONDS, TimeUnit.SECONDS);
         } catch (TimeoutException e) {
             // Сюда попадаем, только если раннер не уложился даже в запас, т.е. поток занят
             // неизвестно чем. Отменять мало: cancel(true) не прерывает блокирующий ввод-вывод,
@@ -192,7 +317,7 @@ public class TestRunnerLauncher {
             f.cancel(true);
             discardExecutor();
             throw new ToolException("test run timeout after " + timeoutSeconds
-                + "s; раннер не отозвался и за отведённый запас — процесс 1cv8 мог остаться живым"
+                + "s" + sessionNote(probe) + "; раннер не отозвался и за отведённый запас — процесс 1cv8 мог остаться живым"
                 + " и держать ИБ, проверьте диспетчер задач;"
                 + " partial results may have been written but are not loaded");
         } catch (ExecutionException e) {
@@ -204,61 +329,47 @@ public class TestRunnerLauncher {
             f.cancel(true);
             throw new ToolException("test run interrupted");
         }
-        if (outcome.killed()) {
-            // Результат мог успеть записаться: клиент держало окно теста, или таймаут пришёлся
-            // на его закрытие. Тесты тогда выполнены — отдаём их, а не «timeout».
-            TestRunResult written = readResult(resultFile);
-            if (written != null) {
-                return written.withWarning(STOP_RESULT_WRITTEN.equals(outcome.stopReason())
-                    ? "клиент 1С не закрылся сам за " + resultGraceMillis / 1000 + " с после записи"
-                        + " результата (обычно его держит модальное окно теста — ПоказатьПредупреждение,"
-                        + " вопрос) и завершён принудительно; сеанс на сервере 1С живёт до засыпания"
-                        + " и держит лицензию"
-                    : "результат записан, но клиент 1С не закрылся и завершён принудительно"
-                        + " по таймауту " + timeoutSeconds + " с");
-            }
-            if (STOP_UNHANDLED_ERROR.equals(outcome.stopReason())) {
-                throw new ToolException("test run failed: сеанс прогона показал необработанную ошибку"
-                    + " (журнал регистрации, событие _$PerformError$_): " + watch.error()
-                    + "; результата нет — раннер до тестов не дошёл или тест прерван ошибкой,"
-                    + " процесс 1cv8 остановлен. Частая причина — модуль не компилируется в рантайме"
-                    + " (EDT такие ошибки не показывает); строка и позиция — в тексте ошибки");
-            }
-            String fromLog = watch.error() != null ? watch.error() : probeQuietly(probe);
-            throw new ToolException("test run timeout after " + timeoutSeconds
-                + "s; процесс 1cv8 принудительно завершён;"
-                + (fromLog == null ? "" : " журнал регистрации сеанса прогона: " + fromLog + ";")
-                + " partial results may have been written but are not loaded");
+    }
+
+    /** Заголовок бизнес-формы может содержать свободное ФИО и другие данные базы. */
+    static String dialogSummary(List<String> dialogs) {
+        if (dialogs.isEmpty()) return "";
+        for (String title : dialogs) {
+            String text = title.toLowerCase(java.util.Locale.ROOT);
+            if (text.contains("информационная база перемещена") || text.contains("иб перемещена")
+                    || text.contains("infobase has been moved")) return "Информационная база перемещена";
         }
-        if (!Files.exists(resultFile)) {
-            String stderr = outcome.stderr() == null ? "" : outcome.stderr();
-            String stderrTail = stderr.length() > 500 ? stderr.substring(stderr.length() - 500) : stderr;
-            String stdout = outcome.stdout() == null ? "" : outcome.stdout();
-            String stdoutTail = stdout.length() > 500 ? stdout.substring(stdout.length() - 500) : stdout;
-            String outLogContent = "";
+        return "Обнаружено диалоговых окон: " + dialogs.size();
+    }
+
+    private static String sessionNote(FailureProbe probe) {
+        Long session = probe == null ? null : probe.matchedSession();
+        return session == null ? "" : "; подходящий сеанс в журнале: " + session;
+    }
+
+    /** Как в {@code RuntimeCli}: пароль короче совпал бы с кусками обычного текста и изуродовал его. */
+    private static final int MIN_LITERAL_SECRET_LENGTH = 4;
+
+    /** 1cv8 может повторить пароль в выводе и журнале, в том числе вне формы {@code /P значение}. */
+    private static String withoutPassword(String text, String password) {
+        if (text == null || password == null || password.length() < MIN_LITERAL_SECRET_LENGTH) return text;
+        return text.replace(password, "***");
+    }
+
+    /** Дописывает к предупреждению ошибки чужих сеансов: свой результат получен, их не снимаем. */
+    private static TestRunResult withForeignNote(TestRunResult res, FailureProbe probe) {
+        String note = null;
+        if (probe != null) {
             try {
-                if (Files.exists(outLog)) {
-                    String log = Files.readString(outLog);
-                    outLogContent = log.length() > 1000 ? log.substring(log.length() - 1000) : log;
-                }
-            } catch (IOException ignored) { /* best effort */ }
-            // Толстый клиент с ошибкой компиляции на старте выходит сам (exit=1), причина — в журнале.
-            String fromLog = watch.error() != null ? watch.error() : probeQuietly(probe);
-            throw new ToolException("test run failed: no result file produced "
-                + "(exit=" + outcome.exitCode()
-                + ", cmd=" + maskSecrets(cmd)
-                + ", stderr tail: " + stderrTail
-                + ", stdout tail: " + stdoutTail
-                + ", 1cv8 /Out tail: " + outLogContent
-                + (fromLog == null ? "" : ", журнал регистрации сеанса прогона: " + fromLog) + ")");
+                note = probe.foreignErrorNote();
+            } catch (RuntimeException | LinkageError ignored) {
+                // Примечание — справочное, прогон из-за него не роняем.
+            }
         }
-        String json;
-        try {
-            json = Files.readString(resultFile);
-        } catch (IOException e) {
-            throw new ToolException("test run result file unreadable: " + e.getMessage(), e);
-        }
-        return TestResultParser.parse(json);
+        if (note == null) return res;
+        String text = "в журнале регистрации ошибка другого сеанса этой базы (прогон её не снимает),"
+            + " текст в foreignSessionErrors";
+        return res.withForeignErrors(note).withWarning(res.warning() == null ? text : res.warning() + "; " + text);
     }
 
     /**
@@ -286,11 +397,12 @@ public class TestRunnerLauncher {
                 if (resultSeenAt < 0) resultSeenAt = now;
                 return now - resultSeenAt >= resultGraceMillis ? STOP_RESULT_WRITTEN : null;
             }
-            if (probe != null && error == null
-                && (lastProbeAt < 0 || now - lastProbeAt >= probeIntervalMillis)) {
+            if (probe != null && (lastProbeAt < 0 || now - lastProbeAt >= probeIntervalMillis)) {
                 lastProbeAt = now;
-                error = probeQuietly(probe);
-                if (error != null) errorSeenAt = now;
+                String current = probeQuietly(probe);
+                if (current == null) errorSeenAt = -1;
+                else if (!current.equals(error)) errorSeenAt = now;
+                error = current;
             }
             if (error != null && now - errorSeenAt >= errorGraceMillis) {
                 return STOP_UNHANDLED_ERROR;
@@ -357,15 +469,14 @@ public class TestRunnerLauncher {
     }
 
     /**
-     * Маскирует значение {@code /P} в командной строке для вывода в сообщениях об ошибках.
+     * Маскирует значения {@code /N} и {@code /P} в командной строке для вывода в сообщениях об ошибках.
      * Команда печатается целиком при провале запуска — пароль в логи и в ответ клиенту
      * (то есть в LLM/облако) попадать не должен.
      */
     static List<String> maskSecrets(List<String> cmd) {
         List<String> out = new ArrayList<>(cmd);
-        int p = out.indexOf("/P");
-        if (p >= 0 && p + 1 < out.size()) {
-            out.set(p + 1, "***");
+        for (int i = 0; i + 1 < out.size(); i++) {
+            if ("/N".equals(cmd.get(i)) || "/P".equals(cmd.get(i))) out.set(++i, "***");
         }
         return out;
     }

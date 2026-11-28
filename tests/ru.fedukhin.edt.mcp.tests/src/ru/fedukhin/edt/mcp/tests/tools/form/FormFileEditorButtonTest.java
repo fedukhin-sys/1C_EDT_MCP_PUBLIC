@@ -62,11 +62,13 @@ public class FormFileEditorButtonTest {
         + "    <horizontalAlign>Left</horizontalAlign>\n"
         + "    <autoFill>false</autoFill>\n"
         + "  </autoCommandBar>\n"
+        + "  <formCommands><name>Выполнить</name><id>6</id></formCommands>\n"
         + "</form:Form>\n";
 
     /** Form.form в памяти: что записал редактор — последний элемент {@code saved}. */
     private static IFile formFile(List<byte[]> saved) throws Exception {
         IFile file = mock(IFile.class);
+        when(file.getFullPath()).thenReturn(new org.eclipse.core.runtime.Path("/P/src/Catalogs/X/Forms/Y/Form.form"));
         when(file.getContents()).thenAnswer(inv -> (InputStream) new ByteArrayInputStream(
             (saved.isEmpty() ? FORM.getBytes(StandardCharsets.UTF_8) : saved.get(saved.size() - 1))));
         doAnswer(inv -> {
@@ -118,11 +120,28 @@ public class FormFileEditorButtonTest {
         assertEquals("autoCommandBar", ((Element) button.getParentNode()).getTagName());
         assertEquals("CommonCommand.ПротоколОбмена", child(button, "commandName"));
         assertNull("в командной панели тип не пишется (CommandBarButton по умолчанию)", child(button, "type"));
+        assertEquals("true", child(button, "autoMaxWidth"));
+        assertEquals("true", child(button, "autoMaxHeight"));
+        assertEquals("UserCmds", child(button, "placementArea"));
         assertEquals("CommandBarButton", res.type());
         assertEquals("CommonCommand.ПротоколОбмена", res.commandName());
         assertEquals("кнопка — сразу после id панели, до её свойств",
             List.of("name", "id", "items", "horizontalAlign", "autoFill"),
             childTags((Element) button.getParentNode()));
+    }
+
+    @Test
+    public void borrowedFormAllocatesButtonAndTooltipAboveBaseRange() throws Exception {
+        List<byte[]> saved = new ArrayList<>();
+        IFile target = formFile(saved);
+        var folder = mock(org.eclipse.core.resources.IFolder.class);
+        when(target.getParent()).thenReturn(folder);
+        when(folder.findMember("BaseForm/Form.form")).thenReturn(mock(IFile.class));
+        new FormFileEditor().addButton(target, new FormFileEditor.ButtonSpec(
+            "КнопкаСписка", "CommonCommand.ПротоколОбмена", null, null));
+        Element button = itemByName(parse(saved.get(0)), "КнопкаСписка");
+        assertEquals("1000001", child(button, "id"));
+        assertEquals("1000002", child((Element) button.getElementsByTagName("extendedTooltip").item(0), "id"));
     }
 
     @Test

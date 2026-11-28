@@ -44,14 +44,51 @@ public class ExceptionBreakpointService {
     }
 
     /**
-     * Create a catch-all exception breakpoint and register it with the workspace breakpoint
-     * manager. Idempotent: if a catch-all breakpoint already exists it is returned as-is.
+     * Точки, созданные этим сервисом, и число сессий, держащих каждую (счётчик владельцев). Общая точка
+     * на ошибке одна на все сессии: удалять её может только последняя из них. Точка пользователя,
+     * существовавшая до сессии, сюда не попадает и никогда не удаляется.
      */
-    public IBreakpoint installCatchAll() throws ToolException {
+    private final java.util.Map<IBreakpoint, Integer> owned = new java.util.IdentityHashMap<>();
+
+    /**
+     * Install (or join) a catch-all exception breakpoint. A breakpoint created here is shared by all
+     * sessions that call this and counted: it goes away when the last owner calls {@link #remove}.
+     * A catch-all breakpoint that already exists and was not created here (the user's own) is returned
+     * as-is, is not counted and is never removed by this service.
+     */
+    public synchronized IBreakpoint installCatchAll() throws ToolException {
+        for (java.util.Iterator<IBreakpoint> it = owned.keySet().iterator(); it.hasNext(); ) {
+            IBreakpoint mine = it.next();
+            if (isRegistered(mine)) {
+                owned.merge(mine, 1, Integer::sum);
+                return mine;
+            }
+            it.remove(); // удалена снаружи (пользователем): владение кончилось
+        }
         IBreakpoint existing = findCatchAll();
         if (existing != null) {
             return existing;
         }
+        IBreakpoint created = createCatchAll();
+        owned.put(created, 1);
+        return created;
+    }
+
+    private boolean isRegistered(IBreakpoint bp) {
+        IBreakpoint[] all = manager.getBreakpoints();
+        if (all == null) {
+            return false;
+        }
+        for (IBreakpoint candidate : all) {
+            if (candidate == bp) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Создаёт и регистрирует точку. Вынесено ради теста: настоящее создание идёт через закрытый класс EDT. */
+    protected IBreakpoint createCatchAll() throws ToolException {
         IResource resource = rootSupplier.get();
         try {
             Class<?> clazz = Class.forName(IMPL_CLASS, true,
@@ -75,9 +112,22 @@ public class ExceptionBreakpointService {
         }
     }
 
-    /** Remove a previously-installed exception breakpoint (idempotent). */
-    public void remove(IBreakpoint bp) {
+    /**
+     * Release a breakpoint obtained from {@link #installCatchAll()}. The shared breakpoint is deleted only
+     * when the last owning session releases it; a breakpoint this service did not create (the user's) is
+     * left alone. Best-effort: a failed marker delete does not mask the caller's own error.
+     */
+    public synchronized void remove(IBreakpoint bp) {
         if (bp == null) return;
+        Integer holders = owned.get(bp);
+        if (holders == null) {
+            return; // не наша: пользовательскую точку сессия не удаляет
+        }
+        if (holders > 1) {
+            owned.put(bp, holders - 1);
+            return;
+        }
+        owned.remove(bp);
         try {
             manager.removeBreakpoint(bp, /*delete marker*/ true);
         } catch (CoreException e) {

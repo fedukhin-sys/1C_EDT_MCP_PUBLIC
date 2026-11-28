@@ -11,7 +11,7 @@ package ru.fedukhin.edt.mcp.tools.md.internal;
  *    (Module.bsl для CommonModule, ObjectModule.bsl для Document/Catalog/DataProcessor/Report,
  *    RecordSetModule.bsl для регистров).
  *  - {@code requireEmptyModuleFile} — создавать ли при {@code create_md_object} пустой .bsl физически
- *    на диске. {@code true} только для CommonModule (без него EDT не распознаёт модуль).
+ *    на диске. {@code true} для CommonModule и CommonCommand. Модуль команды получает обработчик.
  *    Для остальных — {@code false}: {@code create_md_object} вернёт путь, но файл создаст
  *    модель агента (например, через {@code add_extension_method_override}) при первом write'е.
  *  - {@code creatable} — можно ли создать объект этого kind'а с нуля через {@code create_md_object}.

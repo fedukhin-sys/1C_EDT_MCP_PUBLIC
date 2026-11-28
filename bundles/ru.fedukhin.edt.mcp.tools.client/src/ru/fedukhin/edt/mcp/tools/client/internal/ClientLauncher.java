@@ -2,7 +2,6 @@ package ru.fedukhin.edt.mcp.tools.client.internal;
 
 import com._1c.g5.v8.dt.platform.services.core.infobases.IInfobaseAccessManager;
 import com._1c.g5.v8.dt.platform.services.core.infobases.IInfobaseAccessSettings;
-import com._1c.g5.v8.dt.platform.services.core.infobases.InfobaseAccessType;
 import com._1c.g5.v8.dt.platform.services.core.runtimes.environments.IResolvableRuntimeInstallation;
 import com._1c.g5.v8.dt.platform.services.core.runtimes.environments.IResolvableRuntimeInstallationManager;
 import com._1c.g5.v8.dt.platform.services.core.runtimes.environments.MatchingRuntimeNotFound;
@@ -68,8 +67,15 @@ public class ClientLauncher {
 
     public Process launch(InfobaseReference infobase, String clientType,
                           String user, String password) throws ToolException {
+        return launch(infobase, clientType, user, password, null, null);
+    }
+
+    public Process launch(InfobaseReference infobase, String clientType, String user, String password,
+                          java.nio.file.Path executeFile, String startupParam) throws ToolException {
         RuntimeExecutionArguments args = new RuntimeExecutionArguments();
         applyCredentials(args, user, password, infobase);
+        if (executeFile != null) args.setExternalObjectDumpPath(executeFile);
+        if (startupParam != null) args.setStartupOption(startupParam);
         return doLaunch(infobase, clientType, args);
     }
 
@@ -134,7 +140,6 @@ public class ClientLauncher {
 
     private Process doLaunch(InfobaseReference infobase, String clientType,
                              RuntimeExecutionArguments args) throws ToolException {
-        Version version = parseVersion(infobase.getVersion());
         String componentTypeId;
         Class<? extends IRuntimeClientLauncher> executorClass;
         switch (clientType) {
@@ -156,9 +161,7 @@ public class ClientLauncher {
         List<String> requiredComponents = List.of(componentTypeId);
         IResolvableRuntimeInstallation resolvable;
         try {
-            resolvable = installationManager.resolveByVersionAndInfobase(
-                RUNTIME_TYPE_ID, version, infobase,
-                InfobaseAccessType.CLIENT_LAUNCH, requiredComponents);
+            resolvable = InfobaseVersions.resolve(infobase, installationManager, requiredComponents);
         } catch (MatchingRuntimeNotFound e) {
             throw new ToolException("no '" + clientType + "' installation for infobase '"
                 + infobase.getName() + "' v" + infobase.getVersion() + ": " + e.getMessage(), e);
@@ -214,16 +217,5 @@ public class ClientLauncher {
             throw new ToolException("failed to resolve thick-client executor: " + e.getMessage(), e);
         }
         return info.getComponent().getFile();
-    }
-
-    private static Version parseVersion(String s) throws ToolException {
-        if (s == null || s.isEmpty()) {
-            throw new ToolException("infobase has no platform version set");
-        }
-        try {
-            return Version.parseVersion(s);
-        } catch (RuntimeException e) {
-            throw new ToolException("invalid infobase version: '" + s + "'", e);
-        }
     }
 }

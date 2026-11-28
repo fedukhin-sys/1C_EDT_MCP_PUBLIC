@@ -3,6 +3,7 @@ package ru.fedukhin.edt.mcp.tests.tools.infobase;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
@@ -30,6 +31,7 @@ import ru.fedukhin.edt.mcp.core.jobs.StepStatus;
 import ru.fedukhin.edt.mcp.tools.infobase.internal.AfterLoad;
 import ru.fedukhin.edt.mcp.tools.infobase.internal.EdtSyncStateJobs;
 import ru.fedukhin.edt.mcp.tools.infobase.internal.InfobaseJobs;
+import ru.fedukhin.edt.mcp.tools.infobase.internal.InfobaseLockKey;
 import ru.fedukhin.edt.mcp.tools.infobase.internal.ProjectFromInfobaseUpdater;
 import ru.fedukhin.edt.mcp.tools.infobase.internal.SyncV2;
 
@@ -61,6 +63,54 @@ public class InfobaseJobsTest {
         try (InterProcessLock again = InterProcessLock.acquire(key, "test", Duration.ofMillis(300))) {
             assertNotNull("замок снимает само задание", again);
         }
+    }
+
+    // ---- T11: startAndWait ----
+
+    private static InfobaseReference namedRef() {
+        InfobaseReference ref = mock(InfobaseReference.class);
+        when(ref.getName()).thenReturn("t-" + UUID.randomUUID());
+        return ref;
+    }
+
+    @Test
+    public void startAndWait_finishedInTime_returnsResultAndJobId() throws Exception {
+        Map<String, Object> out = infobaseJobs.startAndWait("deploy_project", "проба", namedRef(), "project=Demo", null,
+            ctx -> ctx.put("deployed", true), Map.of("project", "Demo"), Duration.ofSeconds(5));
+
+        assertEquals(Boolean.TRUE, out.get("deployed"));
+        assertEquals("SUCCEEDED", out.get("status"));
+        assertNotNull(jobs.find((String) out.get("jobId")).orElse(null));
+        assertEquals("итог не требует опроса", null, out.get("poll"));
+    }
+
+    @Test
+    public void startAndWait_stillRunning_returnsJobIdEchoAndPoll() throws Exception {
+        // Запуск, который не исполняет работу: задание навсегда RUNNING, замок держится.
+        McpJobs idle = new McpJobs((title, work, notStarted) -> () -> { }, Clock.systemUTC());
+        InfobaseReference ref = namedRef();
+        Map<String, Object> out = new InfobaseJobs(() -> idle, Duration.ofMillis(300)).startAndWait("deploy_project",
+            "проба", ref, "project=Demo", null, ctx -> { }, Map.of("project", "Demo"), Duration.ZERO);
+
+        assertEquals("RUNNING", out.get("status"));
+        assertEquals("get_job_status", out.get("poll"));
+        assertEquals("Demo", out.get("project"));
+        assertEquals("deploy_project", out.get("tool"));
+        assertTrue(InterProcessLock.inspect(InfobaseLockKey.of(ref)).locked());
+        idle.cancel((String) out.get("jobId"), "проба");
+    }
+
+    @Test
+    public void startAndWait_failedInTime_throwsReason_andReleasesLock() throws Exception {
+        InfobaseReference ref = namedRef();
+        try {
+            infobaseJobs.startAndWait("deploy_project", "проба", ref, "project=Demo", null,
+                ctx -> { throw new ToolException("deploy failed: конфликт"); }, Map.of(), Duration.ofSeconds(5));
+            fail("expected ToolException");
+        } catch (ToolException e) {
+            assertTrue(e.getMessage(), e.getMessage().contains("deploy failed: конфликт"));
+        }
+        assertEquals(false, InterProcessLock.inspect(InfobaseLockKey.of(ref)).locked());
     }
 
     @Test
@@ -219,6 +269,37 @@ public class InfobaseJobsTest {
         assertTrue(text, text.contains("«base.dt» уже загружен в базу DemoIB"));
         assertTrue(text, text.contains("Не вызывайте сейчас deploy_project"));
         assertTrue(text, text.contains("Demo.Склад"));
+    }
+
+    /**
+     * T104, путь «после загрузки»: потерянная связь даёт лечение associate_infobase, но не «повторите вызов»:
+     * загрузка уже прошла, дальше действует указание AfterLoad (не deploy_project, забрать базу с discardProjectChanges).
+     */
+    @Test
+    public void updateProject_afterLoad_lostAssociation_noRetryAdvice() throws Exception {
+        ProjectFromInfobaseUpdater updater = mock(ProjectFromInfobaseUpdater.class);
+        IProject project = mock(IProject.class);
+        when(project.getName()).thenReturn("Demo");
+        InfobaseReference ib = mock(InfobaseReference.class);
+        when(updater.update(eq(project), eq(ib), eq(false), any())).thenThrow(
+            new IllegalStateException("Connection is not registered for infobase DemoIB"));
+
+        Map<String, Object> out = infobaseJobs.start("restore_infobase_from_dt", "проба", key(), "Demo", null, ctx -> {
+            try {
+                InfobaseJobs.updateProject(ctx, updater, project, ib, false,
+                    new AfterLoad("файл .dt «base.dt» уже загружен в базу DemoIB", List.of()));
+                fail("expected ToolException");
+            } catch (ToolException e) {
+                ctx.put("failure", e.getMessage());
+            }
+        }, Map.of());
+
+        McpJob job = jobs.find((String) out.get("jobId")).orElseThrow();
+        String text = String.valueOf(job.result().get("failure"));
+        assertTrue(text, text.contains("associate_infobase"));
+        assertTrue(text, text.contains("Connection is not registered"));
+        assertTrue(text, text.contains("Не вызывайте сейчас deploy_project"));
+        assertFalse("загрузка уже прошла, повторять вызов нельзя: " + text, text.contains("повторите вызов"));
     }
 
     private List<JobStep> updateProjectSteps(ProjectFromInfobaseUpdater.Outcome outcome) throws Exception {

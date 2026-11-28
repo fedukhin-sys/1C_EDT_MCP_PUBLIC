@@ -48,6 +48,15 @@ public class BreakpointService {
     /** Create a line breakpoint; {@code condition} may be null or empty for an unconditional one. */
     public BreakpointInfo setBreakpoint(String project, String path, int line, String condition)
             throws ToolException {
+        return setOrUpdate(project, path, line, condition).info();
+    }
+
+    /**
+     * Точка на строке: создаётся, а если на этой строке модуля уже стоит, обновляется (условие, включённость):
+     * дубль даёт двойной останов и две записи на одну строку. Итог говорит, что произошло.
+     */
+    public BreakpointSetResult setOrUpdate(String project, String path, int line, String condition)
+            throws ToolException {
         IProject projectHandle = rootSupplier.get().getProject(project);
         if (!projectHandle.exists()) {
             throw new ToolException("project '" + project + "' not found");
@@ -55,6 +64,23 @@ public class BreakpointService {
         IFile file = projectHandle.getFile(path);
         if (!file.exists()) {
             throw new ToolException("module not found: '" + project + "/" + path + "'");
+        }
+        IBslLineBreakpoint existing = findAt(file, line);
+        if (existing != null) {
+            try {
+                String wanted = condition == null ? "" : condition;
+                String current = existing.getCondition() == null ? "" : existing.getCondition();
+                if (!wanted.equals(current)) {
+                    existing.setCondition(wanted);
+                }
+                if (!existing.isEnabled()) {
+                    existing.setEnabled(true);
+                }
+            } catch (CoreException e) {
+                throw new ToolException("failed to update breakpoint at " + project + "/" + path
+                        + ":" + line + ": " + e.getMessage(), e);
+            }
+            return new BreakpointSetResult(toInfo(existing), false);
         }
         IBslLineBreakpoint bp;
         try {
@@ -70,7 +96,27 @@ public class BreakpointService {
             throw new ToolException("failed to set breakpoint at " + project + "/" + path
                     + ":" + line + ": " + e.getMessage(), e);
         }
-        return toInfo(bp);
+        return new BreakpointSetResult(toInfo(bp), true);
+    }
+
+    /** Точка, уже стоящая на этой строке этого модуля; {@code null}, если нет (нечитаемые пропускаются). */
+    private IBslLineBreakpoint findAt(IFile file, int line) {
+        IBreakpoint[] all = manager.getBreakpoints();
+        if (all == null) {
+            return null;
+        }
+        for (IBreakpoint bp : all) {
+            if (bp instanceof IBslLineBreakpoint lineBp) {
+                try {
+                    if (lineBp.getLineNumber() == line && file.equals(lineBp.getMarker().getResource())) {
+                        return lineBp;
+                    }
+                } catch (CoreException e) {
+                    // маркер нечитаем: такая точка не может быть «этой», ищем дальше (как list())
+                }
+            }
+        }
+        return null;
     }
 
     /** All BSL line breakpoints currently registered in the workspace. */
@@ -90,8 +136,11 @@ public class BreakpointService {
         return result;
     }
 
-    /** Remove a breakpoint by its marker id; unknown id is a no-op success (idempotent). */
-    public void remove(String breakpointId) throws ToolException {
+    /**
+     * Remove a breakpoint by its marker id. Unknown id is not an error (the call stays idempotent), but the
+     * result says so: {@code false} means nothing was removed, because no such breakpoint exists.
+     */
+    public boolean remove(String breakpointId) throws ToolException {
         for (IBreakpoint bp : manager.getBreakpoints()) {
             if (bp instanceof IBslLineBreakpoint line && breakpointId.equals(markerId(line))) {
                 try {
@@ -100,10 +149,10 @@ public class BreakpointService {
                     throw new ToolException("failed to remove breakpoint '" + breakpointId
                             + "': " + e.getMessage(), e);
                 }
-                return;
+                return true;
             }
         }
-        // unknown id — no-op success
+        return false;
     }
 
     private BreakpointInfo toInfo(IBslLineBreakpoint bp) throws ToolException {

@@ -10,19 +10,12 @@ import ru.fedukhin.edt.mcp.core.McpCorePlugin;
 public class ToolsInfobaseExecutableExtensionFactory extends AbstractGuiceAwareExecutableExtensionFactory {
 
     /**
-     * Cached statically so all infobase tools share the SAME
-     * {@link ru.fedukhin.edt.mcp.tools.infobase.internal.InfobaseDeployer} singleton
-     * (which owns the deploy executor). Without this, Eclipse's executable
-     * extension factory creates a fresh injector per {@code <tool>} declaration
-     * and {@code @Singleton} only scopes within one injector — the executor
-     * would be created per-tool, defeating its lifecycle.
+     * Cached statically so all infobase tools share the SAME singletons
+     * ({@link ru.fedukhin.edt.mcp.tools.infobase.internal.SyncV2} and others). Without this, Eclipse's
+     * executable extension factory creates a fresh injector per {@code <tool>} declaration
+     * and {@code @Singleton} only scopes within one injector.
      */
     private static volatile Injector injector;
-
-    /** Returns the cached injector, or {@code null} if {@link #getInjector()} was never called. */
-    public static Injector peekInjector() {
-        return injector;
-    }
 
     @Override protected Bundle getBundle() {
         return FrameworkUtil.getBundle(ToolsInfobaseExecutableExtensionFactory.class);

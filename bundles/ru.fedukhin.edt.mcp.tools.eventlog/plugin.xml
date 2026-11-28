@@ -1,6 +1,9 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <?eclipse version="3.4"?>
 <plugin>
+   <extension point="ru.fedukhin.edt.mcp.tools.infobase.eventLogProbe">
+      <probe class="ru.fedukhin.edt.mcp.tools.eventlog.internal.ExtensionEventLogProbe"/>
+   </extension>
    <extension point="ru.fedukhin.edt.mcp.core.tool">
       <tool class="ru.fedukhin.edt.mcp.tools.eventlog.di.ToolsEventLogExecutableExtensionFactory:ru.fedukhin.edt.mcp.tools.eventlog.GetEventLogPathTool"
             name="get_event_log_path"

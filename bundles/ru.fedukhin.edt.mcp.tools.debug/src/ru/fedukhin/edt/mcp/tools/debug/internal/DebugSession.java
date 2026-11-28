@@ -49,6 +49,14 @@ public class DebugSession {
     // generous headroom before pause() gives up and reports the target still running.
     private static final int PAUSE_TIMEOUT_SECONDS = 10;
 
+    /** Предел ожидания паузы; поле, а не константа, ради теста (повторная пауза после истёкшего ожидания). */
+    private volatile int pauseTimeoutSeconds = PAUSE_TIMEOUT_SECONDS;
+
+    /** Test seam: предел ожидания паузы в секундах. */
+    public void setPauseTimeoutSeconds(int seconds) {
+        this.pauseTimeoutSeconds = seconds;
+    }
+
     private final UUID id;
     private final UUID clientSessionId;
     private final IRuntimeDebugClientTarget target;
@@ -125,8 +133,39 @@ public class DebugSession {
 
     /** Resume the target; block until the next stop or {@code timeoutSeconds} elapses. */
     public DebugStateDto resume(int timeoutSeconds) throws ToolException {
-        return doControl(timeoutSeconds, target::resume);
+        return doControl(timeoutSeconds, this::resumeTarget);
     }
+
+    /**
+     * Цель 1С при остановленном потоке может отвечать {@code canResume() == false}: возобновление цели тогда
+     * тупиковое. Возобновляем остановленные потоки цели; нет ни одного, кому можно, прежний путь
+     * ({@code target.resume()}, он сам даст ответ).
+     */
+    private void resumeTarget() throws DebugException {
+        if (target.canResume()) {
+            target.resume();
+            return;
+        }
+        boolean resumed = false;
+        IRuntimeDebugTargetThread[] threads = target.getThreads();
+        if (threads != null) {
+            for (IRuntimeDebugTargetThread thread : threads) {
+                if (thread.isSuspended() && thread.canResume()) {
+                    thread.resume();
+                    resumed = true;
+                }
+            }
+        }
+        if (!resumed) {
+            target.resume();
+        }
+    }
+
+    /**
+     * Запрос на паузу взведён, но SUSPEND не пришёл (вызов вышел по пределу ожидания): запрос остаётся в силе.
+     * Повторная пауза его не дублирует, а ждёт.
+     */
+    private volatile boolean pauseRequested;
 
     /** Suspend the target; block (briefly) until it reports suspended. */
     public DebugStateDto pause() throws ToolException {
@@ -134,9 +173,33 @@ public class DebugSession {
         // doControl would block until timeout and wrongly report running. Just
         // return the current state.
         if (target.isSuspended()) {
+            pauseRequested = false;
             return reader.toDebugState(id, target);
         }
-        return doControl(PAUSE_TIMEOUT_SECONDS, target::suspend);
+        if (pauseRequested) {
+            // Прежний запрос ещё не исполнен: новый suspend() не нужен и мог бы отказать, ждём событие.
+            // Остановка могла прийти между проверкой выше и взводом ожидания: проверка внутри действия.
+            DebugStateDto waited = doControl(pauseTimeoutSeconds, () -> {
+                CountDownLatch waiter = stopWaiter;
+                if (waiter != null && (target.isSuspended() || target.isTerminated())) {
+                    waiter.countDown();
+                }
+            });
+            if (waited.timedOut()) {
+                // Запрос потерян (сервер его не исполнил за два предела): следующий вызов шлёт его заново.
+                pauseRequested = false;
+            }
+            return waited;
+        }
+        return doControl(pauseTimeoutSeconds, () -> {
+            pauseRequested = true;
+            try {
+                target.suspend();
+            } catch (DebugException e) {
+                pauseRequested = false;   // запрос не ушёл: нечего ждать
+                throw e;
+            }
+        });
     }
 
     /** Step the given thread; block until the step completes or {@code timeoutSeconds} elapses. */
@@ -260,6 +323,7 @@ public class DebugSession {
             if (!isOurEvent(e)) {
                 continue;
             }
+            pauseRequested = false;
             CountDownLatch waiter = stopWaiter;
             if (waiter != null) {
                 waiter.countDown();

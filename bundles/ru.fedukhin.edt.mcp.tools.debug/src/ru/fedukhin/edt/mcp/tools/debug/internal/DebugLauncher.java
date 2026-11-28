@@ -2,7 +2,6 @@ package ru.fedukhin.edt.mcp.tools.debug.internal;
 
 import com._1c.g5.v8.dt.debug.core.model.IRuntimeDebugClientTarget;
 import com._1c.g5.v8.dt.debug.core.model.IRuntimeDebugClientTargetManager;
-import com._1c.g5.v8.dt.platform.services.core.infobases.InfobaseAccessType;
 import com._1c.g5.v8.dt.platform.services.core.runtimes.environments.IResolvableRuntimeInstallation;
 import com._1c.g5.v8.dt.platform.services.core.runtimes.environments.IResolvableRuntimeInstallationManager;
 import com._1c.g5.v8.dt.platform.services.core.runtimes.environments.MatchingRuntimeNotFound;
@@ -10,7 +9,7 @@ import com._1c.g5.v8.dt.platform.services.core.runtimes.execution.IRuntimeCompon
 import com._1c.g5.v8.dt.platform.services.model.AppArch;
 import com._1c.g5.v8.dt.platform.services.model.InfobaseReference;
 import com._1c.g5.v8.dt.platform.services.model.RuntimeInstallation;
-import com._1c.g5.v8.dt.platform.version.Version;
+import ru.fedukhin.edt.mcp.tools.client.internal.InfobaseVersions;
 import jakarta.inject.Inject;
 import java.io.IOException;
 import java.net.InetAddress;
@@ -208,13 +207,10 @@ public class DebugLauncher {
 
     private RuntimeInstallation resolveDebugServerInstallation(InfobaseReference infobase)
             throws ToolException {
-        Version version = parseVersion(infobase.getVersion());
         List<String> required = List.of(IRuntimeComponentTypes.DEBUG_SERVER);
         IResolvableRuntimeInstallation resolvable;
         try {
-            resolvable = installationManager.resolveByVersionAndInfobase(
-                    ClientLauncher.RUNTIME_TYPE_ID, version, infobase,
-                    InfobaseAccessType.CLIENT_LAUNCH, required);
+            resolvable = InfobaseVersions.resolve(infobase, installationManager, required);
         } catch (MatchingRuntimeNotFound e) {
             throw new ToolException("no debug-server installation for infobase '"
                     + infobase.getName() + "' v" + infobase.getVersion() + ": " + e.getMessage(), e);
@@ -272,17 +268,6 @@ public class DebugLauncher {
         } catch (IOException e) {
             throw new ToolException("debug launch failed: cannot find a free port: "
                     + e.getMessage(), e);
-        }
-    }
-
-    private static Version parseVersion(String s) throws ToolException {
-        if (s == null || s.isEmpty()) {
-            throw new ToolException("infobase has no platform version set");
-        }
-        try {
-            return Version.parseVersion(s);
-        } catch (RuntimeException e) {
-            throw new ToolException("invalid infobase version: '" + s + "'", e);
         }
     }
 }
