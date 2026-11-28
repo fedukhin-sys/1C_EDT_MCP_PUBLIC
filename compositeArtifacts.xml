@@ -2,9 +2,9 @@
 <?compositeArtifactRepository version='1.0.0'?>
 <repository name='EDT MCP - p2 (composite)' type='org.eclipse.equinox.internal.p2.artifact.repository.CompositeArtifactRepository' version='1.0.0'>
   <properties size='1'>
-    <property name='p2.timestamp' value='1791828719067'/>
+    <property name='p2.timestamp' value='1795899023032'/>
   </properties>
-  <children size='22'>
+  <children size='23'>
     <child location='releases/1.15.5'/>
     <child location='releases/1.15.6'/>
     <child location='releases/1.16.0'/>
@@ -27,5 +27,6 @@
     <child location='releases/1.24.0'/>
     <child location='releases/1.25.0'/>
     <child location='releases/1.26.0'/>
+    <child location='releases/1.38.0'/>
   </children>
 </repository>
