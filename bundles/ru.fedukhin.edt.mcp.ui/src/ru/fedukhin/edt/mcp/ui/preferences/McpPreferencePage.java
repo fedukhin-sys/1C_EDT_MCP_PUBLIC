@@ -1,5 +1,6 @@
 package ru.fedukhin.edt.mcp.ui.preferences;
 
+import java.io.IOException;
 import org.eclipse.core.commands.Command;
 import org.eclipse.core.commands.ExecutionException;
 import org.eclipse.core.runtime.IStatus;
@@ -28,6 +29,7 @@ import org.eclipse.ui.preferences.ScopedPreferenceStore;
 import ru.fedukhin.edt.mcp.core.internal.preferences.McpPreferences;
 import ru.fedukhin.edt.mcp.core.internal.security.EquinoxSecureStringStore;
 import ru.fedukhin.edt.mcp.core.internal.security.SecureTokenStore;
+import ru.fedukhin.edt.mcp.core.privacy.AlwaysHidePersonalData;
 import ru.fedukhin.edt.mcp.ui.McpUiPlugin;
 
 public class McpPreferencePage extends FieldEditorPreferencePage implements IWorkbenchPreferencePage {
@@ -36,6 +38,8 @@ public class McpPreferencePage extends FieldEditorPreferencePage implements IWor
     private Text tokenField;
     private boolean tokenVisible;
     private char defaultEchoChar;
+    private Button alwaysHide;
+    private boolean initialAlwaysHide;
 
     public McpPreferencePage() {
         super(GRID);
@@ -57,6 +61,19 @@ public class McpPreferencePage extends FieldEditorPreferencePage implements IWor
                 getFieldEditorParent()));
 
         Composite parent = getFieldEditorParent();
+        // Остальные настройки хранятся в InstanceScope, эта действует во всех рабочих областях.
+        alwaysHide = new Button(parent, SWT.CHECK);
+        alwaysHide.setText("Всегда скрывать персональные данные");
+        alwaysHide.setLayoutData(new GridData(SWT.FILL, SWT.CENTER, true, false, 3, 1));
+        initialAlwaysHide = AlwaysHidePersonalData.isEnabled();
+        alwaysHide.setSelection(initialAlwaysHide);
+        Label explanation = new Label(parent, SWT.WRAP);
+        explanation.setText("Во всех рабочих областях MCP обезличивает сведения о людях, организациях "
+            + "и контрагентах в ответах, включая отладку и журналы. Чтение и изменение данных доступны.");
+        GridData hint = new GridData(SWT.FILL, SWT.CENTER, true, false, 3, 1);
+        hint.widthHint = 400;
+        explanation.setLayoutData(hint);
+
         new Label(parent, SWT.NONE).setText("Bearer token:");
 
         // Token field — read-only password by default; Show toggles visibility.
@@ -125,6 +142,30 @@ public class McpPreferencePage extends FieldEditorPreferencePage implements IWor
         restartBtn.setText("Restart");
         restartBtn.addListener(SWT.Selection, e ->
                 runCommand("ru.fedukhin.edt.mcp.ui.commands.restart"));
+    }
+
+    @Override protected void performDefaults() {
+        super.performDefaults();
+        alwaysHide.setSelection(true);
+    }
+
+    @Override public boolean performOk() {
+        // Открытое окно в соседней EDT не должно снять чужую галку при сохранении порта.
+        boolean selected = alwaysHide.getSelection();
+        if (selected != initialAlwaysHide) {
+            try {
+                AlwaysHidePersonalData.setEnabled(selected);
+                initialAlwaysHide = selected;
+                setErrorMessage(null);
+            } catch (IOException | RuntimeException e) {
+                setErrorMessage("Не удалось сохранить общую настройку защиты персональных данных.");
+                return false;
+            }
+        } else {
+            initialAlwaysHide = AlwaysHidePersonalData.isEnabled();
+            alwaysHide.setSelection(initialAlwaysHide);
+        }
+        return super.performOk();
     }
 
     /**

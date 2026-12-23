@@ -4,6 +4,11 @@ import java.util.Map;
 
 /** Обезличивает результат инструмента перед отправкой клиенту. */
 public interface IPrivacyFilter {
+    /** Отдельный проход для общей настройки, без исключений по флагу конкретной ИБ. */
+    default ProtectedResult newProtectedResult() {
+        return new ProtectedResult();
+    }
+
     /**
      * Возвращает обезличенную копию (или исходный объект, если обезличивание не требуется).
      *

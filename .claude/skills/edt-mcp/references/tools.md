@@ -1,4 +1,4 @@
-# Инструменты EDT_MCP (138 в версии 1.38.0)
+# Инструменты EDT_MCP (138 в версии 1.39.5)
 
 Локальная сборка ветки `fix/grabli-1.27`. Снимок `check_list_markers(saveBaseline=true)` охватывает весь проект. При `deploy_project` проверьте `dataLossCheck` и `dataLoss`. Известное удаление требует отдельного `acceptDataLoss:true`. Имена аргументов сверены с `inputSchema()` в коде.
 Если параметра нет в списке — он будет отвергнут (`additionalProperties: false`).
@@ -20,7 +20,7 @@ Required помечены `*`.
 | Tool | Args |
 |---|---|
 | `get_edt_log` | Строки из последнего МиБ журнала текущего workspace. Фильтры `sinceMs` (Unix-время в мс), `severity` (ok/info/warning/error/cancel) относятся к записи Eclipse, `grep` ищет подстроку в обезличенной строке без учёта регистра. Возвращает до `maxLines` последних совпадений (по умолчанию 50, максимум 200) в исходном порядке. |
-| `get_workspace_info` | — В ответе `serverVersion` и `bundles` с именем, версией и состоянием каждого бандла MCP. |
+| `get_workspace_info` | — В ответе `serverVersion` и `bundles` с именем, версией и состоянием каждого бандла MCP. Общий режим защиты указан в `alwaysHidePersonalData`. |
 | `list_projects` | Открытые проекты 1С. registered показывает регистрацию проекта в EDT. У открытого проекта с природой 1С вне реестра version равна null. |
 | `list_runtime_versions` | — |
 | `get_project` | `name*` |
@@ -174,22 +174,24 @@ Required помечены `*`.
 |---|---|
 | `build_pii_catalog` | `project*` — авто-посев каталога `.mcp/pii-catalog.json` по метаданным проекта |
 | `get_pii_catalog` | — |
-| `set_infobase_pii_flag` | `infobase*`, `containsRealPersonalData*` (default для всех ИБ = `true`, fail-closed) |
+| `set_infobase_pii_flag` | Параметры `infobase` и `containsRealPersonalData` задают флаг базы. `redactionEnabled` в ответе показывает, действует ли маскирование с учётом общей настройки. |
 | `get_privacy_audit` | `limit` — журнал фактов обезличивания (без самих ПДн) |
 
-Фильтр обезличивания подключён к 17 инструментам, помеченным `IMcpTool.returnsInfobaseData()`.
+При включённой настройке «Всегда скрывать персональные данные» проверяются копии ответов всех 138 инструментов. Проверьте `alwaysHidePersonalData` в `get_workspace_info`. Значение `true` действует и для баз с `containsRealPersonalData=false`. Обычные права и условия выполнения операций сохраняются.
+
+- Значения полей с идентифицирующими данными заменяются псевдонимами или масками. Псевдонимы подходят для сопоставления записей. Не записывайте их обратно в базу.
+- В `query_event_log` счётчик `maskedCount` показывает число изменённых полей. Составной комментарий с реквизитами доставки может быть скрыт целиком.
+- Если в копии BSL изменены строки или комментарии, ответ содержит `sourceRedacted=true` и предупреждение. Для записи выбирайте точечные правки по исходному тексту.
+- Произвольный текст может содержать нераспознанные реквизиты. По возможности исключайте идентифицирующие поля при подготовке вывода.
+
+При выключенной общей настройке действуют флаги отдельных баз и штатный фильтр 17 инструментов, помеченных `IMcpTool.returnsInfobaseData()`.
 
 - Отладка — `get_variables`, `evaluate`, `get_stack`, `get_debug_state`, `debug_step`, `debug_resume`, `debug_pause`, `set_variable`.
 - Деплой, задания и диалоги — `deploy_project`, `check_platform_verdict`, `get_job_status`, `answer_edt_dialog`.
 - Журналы — `query_event_log`, `get_edt_log`, `get_agent_log`.
 - Тесты — `run_tests`, `run_test_method`.
 
-ПДн физлиц → HMAC-псевдонимы `Физлицо#…`, спец-категории/биометрия — полное
-сокрытие. Маскируются **и тексты ошибок** этих инструментов. Пока ИБ явно не помечена
-`containsRealPersonalData=false`, данные маскируются. Значение незнакомого типа и строка из `evaluate` и `get_variables` без
-классификации тоже приходит токеном с полем `maskedBecause`. У `run_tests`, `run_test_method` так
-скрыт только `foreignSessionErrors`; сообщения тестов и текст ошибки компиляции идут через
-regex-сеть, причина падения видна. Снимать флаг ради них не нужно.
+В этом режиме при включённой защите базы маскируются в том числе сообщения об ошибках и значения переменных отладчика без надёжной классификации. Признак `maskedBecause` поясняет причину скрытия.
 
 ## xUnit (8)
 | Tool | Args |

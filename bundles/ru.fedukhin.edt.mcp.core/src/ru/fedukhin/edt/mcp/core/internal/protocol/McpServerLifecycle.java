@@ -149,6 +149,11 @@ public class McpServerLifecycle {
      * clients re-fetch on every session start.
      */
     private static final String POLICY = """
+        Проверьте alwaysHidePersonalData через get_workspace_info. При включённой защите работайте
+        с базами, изменениями, деплоем, отладкой и журналами как обычно. Используйте обезличенные
+        результаты и агрегаты. Не извлекайте и не восстанавливайте личности, названия и реквизиты
+        из базы. Не выводите их в файлы, диагностику или исходники. Не обходите маскирование.
+
         EDT_MCP serves 1C:EDT IDE state and lets the client mutate projects,
         BSL modules, MdObjects, forms, infobases, and run xUnitFor1C tests.
 

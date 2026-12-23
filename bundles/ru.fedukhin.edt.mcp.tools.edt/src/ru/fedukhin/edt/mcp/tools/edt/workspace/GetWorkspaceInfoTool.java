@@ -16,6 +16,7 @@ import org.eclipse.core.runtime.IPath;
 import ru.fedukhin.edt.mcp.core.api.IMcpTool;
 import ru.fedukhin.edt.mcp.core.api.IProjectReadiness;
 import ru.fedukhin.edt.mcp.core.api.ToolException;
+import ru.fedukhin.edt.mcp.core.privacy.AlwaysHidePersonalData;
 
 public class GetWorkspaceInfoTool implements IMcpTool {
 
@@ -105,6 +106,7 @@ public class GetWorkspaceInfoTool implements IMcpTool {
         out.put("syncFlowActive", active);
         out.put("port", portSupplier.getAsInt());
         out.put("pid", ProcessHandle.current().pid());
+        out.put("alwaysHidePersonalData", AlwaysHidePersonalData.isEnabled());
         var core = org.osgi.framework.FrameworkUtil.getBundle(IMcpTool.class);
         out.put("serverVersion", core == null ? "0.0.0.unknown" : core.getVersion().toString());
         var context = core == null ? null : core.getBundleContext();

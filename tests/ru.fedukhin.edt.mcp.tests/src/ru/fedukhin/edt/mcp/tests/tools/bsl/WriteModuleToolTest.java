@@ -36,6 +36,9 @@ import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 import ru.fedukhin.edt.mcp.core.api.ToolException;
+import ru.fedukhin.edt.mcp.core.internal.protocol.ToolSpecAdapter;
+import ru.fedukhin.edt.mcp.core.ipc.McpHome;
+import ru.fedukhin.edt.mcp.core.privacy.AlwaysHidePersonalData;
 import ru.fedukhin.edt.mcp.tools.bsl.WriteModuleTool;
 import ru.fedukhin.edt.mcp.tools.bsl.internal.BslAstReader;
 import ru.fedukhin.edt.mcp.tools.infobase.internal.EdtSyncSnapshot;
@@ -47,6 +50,34 @@ import ru.fedukhin.edt.mcp.tools.md.internal.EditorBuffers;
 
 public class WriteModuleToolTest {
     @Rule public TemporaryFolder temp = new TemporaryFolder();
+
+    @Test public void privacyDoesNotRewriteSourceOrStopModuleChanges() throws Exception {
+        String oldHome = System.getProperty(McpHome.SYS_PROP);
+        try {
+            System.setProperty(McpHome.SYS_PROP, temp.getRoot().getAbsolutePath());
+            AlwaysHidePersonalData.setEnabled(true);
+            var destination = temp.newFile("M.bsl").toPath();
+            Files.writeString(destination, "// old\r\n");
+            var file = bslFile("UTF-8");
+            when(file.getContents()).thenAnswer(inv -> Files.newInputStream(destination));
+            doAnswer(inv -> {
+                Files.write(destination, ((java.io.InputStream) inv.getArgument(0)).readAllBytes());
+                return null;
+            }).when(file).setContents(any(java.io.InputStream.class), anyBoolean(), anyBoolean(), any(IProgressMonitor.class));
+            var root = rootWith(file);
+            var tool = new WriteModuleTool(runImmediately(), () -> root, mock(BslAstReader.class));
+            String source = "// Тестовый ИНН = 123456789012\r\nПроцедура Тест()\r\nКонецПроцедуры\r\n";
+            var parameters = args(source);
+            parameters.put("validate", false);
+            var result = new ToolSpecAdapter(null).invoke(tool, parameters);
+            assertFalse(result.toString(), result.isError());
+            assertTrue(result.content().toString().contains("\"written\":true"));
+            assertEquals(source, Files.readString(destination));
+        } finally {
+            if (oldHome == null) System.clearProperty(McpHome.SYS_PROP);
+            else System.setProperty(McpHome.SYS_PROP, oldHome);
+        }
+    }
 
     @Test public void flowActive_warnsAndBacksUp() throws Exception {
         var directory = temp.newFolder("project").toPath();

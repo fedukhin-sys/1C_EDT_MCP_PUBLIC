@@ -14,8 +14,11 @@ import ru.fedukhin.edt.mcp.core.api.EdtErrorChain;
 import ru.fedukhin.edt.mcp.core.api.InfobaseTextToolException;
 import ru.fedukhin.edt.mcp.core.api.ToolException;
 import ru.fedukhin.edt.mcp.core.api.ToolWarnings;
+import ru.fedukhin.edt.mcp.core.privacy.AlwaysHidePersonalData;
 import ru.fedukhin.edt.mcp.core.privacy.ContentPatterns;
 import ru.fedukhin.edt.mcp.core.privacy.IPrivacyFilter;
+import ru.fedukhin.edt.mcp.core.privacy.PersonalText;
+import ru.fedukhin.edt.mcp.core.privacy.ProtectedResult;
 
 public class ToolSpecAdapter {
 
@@ -90,6 +93,7 @@ public class ToolSpecAdapter {
 
     /** Выполняет вызов инструмента и собирает ответ MCP; сбой инструмента уходит ответом с isError. */
     public McpSchema.CallToolResult invoke(IMcpTool tool, Map<String, Object> rawArgs) {
+        boolean strict = AlwaysHidePersonalData.isEnabled();
         // Клиент вправе не прислать arguments вовсе; инструменты без обязательных
         // аргументов на null падали NPE вместо честной работы.
         Map<String, Object> rawOrEmpty = rawArgs != null ? rawArgs : Map.of();
@@ -97,11 +101,29 @@ public class ToolSpecAdapter {
         try {
             // Схема инструмента — источник истины: неизвестное имя отклоняется, а не теряется молча,
             // типы приводятся в копии, поэтому инструмент и privacyInfobaseKey видят уже верный тип.
-            checkedArgs = ArgumentGuard.prepare(tool.inputSchema(), rawOrEmpty, tool::unknownArgumentHint);
-            String refusal = privacyRefusal(tool, checkedArgs);
-            if (refusal != null) return errorResult(tool.name(), refusal);
-            Object result = applyPrivacy(tool, checkedArgs, callCollectingWarnings(tool, checkedArgs));
-            String json = MAPPER.writeValueAsString(result);
+            try {
+                checkedArgs = ArgumentGuard.prepare(tool.inputSchema(), rawOrEmpty, tool::unknownArgumentHint);
+            } catch (ToolException invalidArgument) {
+                // Здесь ещё нет диагностики EDT. Оставляем имена, ожидаемые типы и подсказки схемы.
+                String message = describe(invalidArgument);
+                return errorResult(tool.name(), strict || AlwaysHidePersonalData.isEnabled()
+                    ? PersonalText.mask(message) : maskError(tool, message));
+            }
+            if (!strict) {
+                String refusal = privacyRefusal(tool, checkedArgs);
+                if (refusal != null) return errorResult(tool.name(), refusal);
+            }
+            Object result = callCollectingWarnings(tool, checkedArgs);
+            String json = null;
+            if (!strict && !AlwaysHidePersonalData.isEnabled()) {
+                json = MAPPER.writeValueAsString(applyPrivacy(tool, checkedArgs, result));
+            }
+            // Режим мог измениться во время операции или сериализации. Сохраняем итог записи
+            // и защищаем тот же ответ, не запуская инструмент повторно.
+            if (json == null || AlwaysHidePersonalData.isEnabled()) {
+                ProtectedResult protection = privacyFilter == null ? new ProtectedResult() : privacyFilter.newProtectedResult();
+                json = MAPPER.writeValueAsString(protection.redact(tool, checkedArgs, MAPPER.valueToTree(result)));
+            }
             String sizeRefusal = OutputGuard.refusal(tool.name(), json);
             if (sizeRefusal != null) return errorResult(tool.name(), sizeRefusal);
             return McpSchema.CallToolResult.builder()
@@ -109,7 +131,8 @@ public class ToolSpecAdapter {
                 .isError(false)
                 .build();
         } catch (ToolException te) {
-            String message = describeForClient(tool, checkedArgs, te);
+            String message = strict || AlwaysHidePersonalData.isEnabled()
+                ? protectedDescription(te) : describeForClient(tool, checkedArgs, te);
             String sizeRefusal = OutputGuard.refusal(tool.name(), message);
             if (sizeRefusal != null) return errorResult(tool.name(), sizeRefusal);
             var result = McpSchema.CallToolResult.builder();
@@ -126,9 +149,24 @@ public class ToolSpecAdapter {
             if (t instanceof InterruptedException) {
                 Thread.currentThread().interrupt();
             }
+            if (strict || AlwaysHidePersonalData.isEnabled()) {
+                return errorResult(tool.name(), "internal error: " + protectedDescription(t));
+            }
             LOG.log(Status.error("MCP tool '" + tool.name() + "' threw", t));
             return errorResult(tool.name(), "internal error: " + maskError(tool, describe(t)));
         }
+    }
+
+    /** Сохраняем код и техническую часть ошибки, включая причину внутри исключения EDT. */
+    private static String protectedDescription(Throwable error) {
+        String message = describe(error);
+        for (Throwable cause : EdtErrorChain.causes(error)) {
+            if (cause instanceof InfobaseTextToolException marked && !marked.getMessage().isEmpty()) {
+                String safe = marked.render(PersonalText::mask);
+                message = message.replace(EdtErrorChain.maskSecrets(marked.getMessage()), safe);
+            }
+        }
+        return PersonalText.mask(message);
     }
 
     /**

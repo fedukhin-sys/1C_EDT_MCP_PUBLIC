@@ -6,6 +6,7 @@ import java.util.List;
 import java.util.Map;
 import ru.fedukhin.edt.mcp.core.api.IMcpTool;
 import ru.fedukhin.edt.mcp.core.api.ToolException;
+import ru.fedukhin.edt.mcp.core.privacy.AlwaysHidePersonalData;
 import ru.fedukhin.edt.mcp.core.privacy.AuditLog;
 import ru.fedukhin.edt.mcp.core.privacy.InfobaseFlagStore;
 import ru.fedukhin.edt.mcp.core.privacy.Sensitivity;
@@ -30,7 +31,8 @@ public final class SetInfobasePiiFlagTool implements IMcpTool {
     @Override public String name() { return "set_infobase_pii_flag"; }
 
     @Override public String description() {
-        return "Установить флаг containsRealPersonalData у инфобазы (снятие = объявить тестовую БД без ПДн, логируется)";
+        return "Сохранить флаг containsRealPersonalData для базы. При включённой общей защите "
+            + "данные остаются обезличенными. Действующий режим показывает redactionEnabled.";
     }
 
     @Override public Map<String, Object> inputSchema() {
@@ -58,6 +60,7 @@ public final class SetInfobasePiiFlagTool implements IMcpTool {
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("infobase", ib);
         out.put("containsRealPersonalData", flag);
+        out.put("redactionEnabled", flag || AlwaysHidePersonalData.isEnabled());
         return out;
     }
 }

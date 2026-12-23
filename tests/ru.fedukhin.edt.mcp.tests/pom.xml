@@ -18,6 +18,26 @@
     -->
     <build>
         <plugins>
+            <!-- Старые сценарии проверяют обычный режим с флагами отдельных баз.
+                 Профиль только для surefire. Тесты строгого режима создают свой временный McpHome. -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-resources-plugin</artifactId>
+                <version>3.3.1</version>
+                <executions>
+                    <execution>
+                        <id>regular-privacy-profile</id>
+                        <phase>process-test-resources</phase>
+                        <goals><goal>copy-resources</goal></goals>
+                        <configuration>
+                            <outputDirectory>${project.build.directory}/mcp-home</outputDirectory>
+                            <resources>
+                                <resource><directory>fixtures/regular-profile</directory></resource>
+                            </resources>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
             <plugin>
                 <groupId>org.eclipse.tycho</groupId>
                 <artifactId>tycho-compiler-plugin</artifactId>

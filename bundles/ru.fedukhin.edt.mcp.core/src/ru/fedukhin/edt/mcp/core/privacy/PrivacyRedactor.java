@@ -37,6 +37,11 @@ public final class PrivacyRedactor implements IPrivacyFilter {
     }
 
     @Override
+    public ProtectedResult newProtectedResult() {
+        return new ProtectedResult(catalogSupplier, pseudo, audit);
+    }
+
+    @Override
     public Object redact(String toolName, String infobaseKey, Object result) {
         return redact(toolName, infobaseKey, result, null);
     }
@@ -204,7 +209,7 @@ public final class PrivacyRedactor implements IPrivacyFilter {
      * поэтому незнакомое имя считается свободным текстом. Тип, опознанный как объект метаданных,
      * остаётся на слое 1.
      */
-    private static boolean mayBeFreeText(String type) {
+    static boolean mayBeFreeText(String type) {
         if (type == null) return true;
         String name = type.strip().toLowerCase(Locale.ROOT);
         return !CONFIRMED_NON_STRING.contains(name) && BslTypeNames.objectFullName(type.strip()).isEmpty();
@@ -215,7 +220,7 @@ public final class PrivacyRedactor implements IPrivacyFilter {
      * Строка берёт самый строгий класс из всех идентификаторов: {@code Сотрудник.Диагноз.Наименование}
      * обязан скрыться целиком. Нестрока — только последний: {@code МассивТелефонов.Количество()} это число.
      */
-    private static Sensitivity classifyExpression(String expression, boolean text) {
+    static Sensitivity classifyExpression(String expression, boolean text) {
         if (expression == null) return Sensitivity.NONE;
         String code = INDEX_LITERAL.matcher(expression).replaceAll(".$1");
         Matcher id = IDENTIFIER.matcher(STRING_LITERAL.matcher(code).replaceAll(" "));
