@@ -8,6 +8,8 @@
 повторять, пока `status = RUNNING`. Задания живут в памяти инстанции EDT: после её
 перезапуска `get_job_status` ответит «не найдено».
 
+Замените обозначения в угловых скобках фактическими значениями. Для каталогов используйте абсолютные пути в окружении EDT. Учётные данные не храните в файлах примеров.
+
 ```jsonc
 [
   // 1. Новый проект конфигурации создан в EDT руками → новая база из .dt (выгрузка реальной
@@ -16,15 +18,15 @@
   //    есть, 1С подключает к ней новую базу — задание остановится сразу после создания, до
   //    загрузки .dt; удалить регистрацию в кластере (rac infobase drop БЕЗ --drop-database)
   //    и повторить с новым dbName.
-  { "tool": "create_infobase_from_dt", "args": { "project": "Demo", "dtFile": "E:/dumps/demo.dt",
-      "type": "SERVER", "dbUser": "postgres", "dbPassword": "...", "user": "Администратор", "password": "..." } },
-  { "tool": "get_job_status", "args": { "jobId": "j1a2b3c4d", "waitSeconds": 240 } },
+  { "tool": "create_infobase_from_dt", "args": { "project": "Demo", "dtFile": "<каталог-выгрузок>/demo.dt",
+      "type": "SERVER", "dbUser": "<пользователь-СУБД>", "dbPassword": "...", "user": "<пользователь-ИБ>", "password": "..." } },
+  { "tool": "get_job_status", "args": { "jobId": "<jobId>", "waitSeconds": 240 } },
   // 2. Расширения из .cfe в связанную базу и в проекты расширений:
   { "tool": "update_extensions_from_cfe", "args": { "project": "Demo",
-      "extensions": [ { "file": "E:/ext/Demo_Склад.cfe" }, { "file": "E:/ext/x.cfe", "name": "Demo_Логистика" } ] } },
+      "extensions": [ { "file": "<каталог-расширений>/Demo_A.cfe" }, { "file": "<каталог-расширений>/x.cfe", "name": "Demo_B" } ] } },
   // 3. Перезаливка связанной базы из .dt (ТОЛЬКО по явной просьбе пользователя):
-  { "tool": "restore_infobase_from_dt", "args": { "project": "Demo", "dtFile": "E:/dumps/demo.dt",
-      "backupTo": "E:/dumps/demo-before.dt" } },
+  { "tool": "restore_infobase_from_dt", "args": { "project": "Demo", "dtFile": "<каталог-выгрузок>/demo.dt",
+      "backupTo": "<каталог-выгрузок>/demo-before.dt" } },
   // Примитив: проект ← база. Новый проект, ещё не синхронизирован с базой — без флага откажет:
   { "tool": "update_project_from_infobase", "args": { "project": "МояКонфигурация", "discardProjectChanges": true } }
 ]
@@ -133,8 +135,7 @@
 - `.dt` для сценария 1 — выгрузка базы с реальной конфигурацией: у базы с пустой
   конфигурацией по умолчанию EDT не сохраняет состояние синхронизации, и `verify-project`
   останется `WARNING`.
-- Перед загрузкой `.dt` флаг ПДн базы снова `true` (по имени и по UUID базы) — снимать
-  `set_infobase_pii_flag` только для баз без реальных данных.
+- Перед загрузкой `.dt` флаг ПДн базы снова `true` (по имени и по UUID базы). Общая настройка `alwaysHidePersonalData` имеет приоритет над флагом отдельной базы.
 - Клиентские сеансы базы мешают загрузке `.dt`/`.cfe` — перед запуском `list_running_clients includeForeign: true`.
 
 ### Ещё о сценариях загрузки (1.26.0, пункты dep.E3, dep.E4, dep.F2 исправлены в 1.28.0)
